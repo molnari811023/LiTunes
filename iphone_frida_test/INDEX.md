@@ -10,7 +10,7 @@
 
 ## 1. Test Capture Index (`00` → `16`)
 
-Each folder contains a detailed `NOTES.md` specification along with the full raw Frida captures (`readable.log`, `events.jsonl`, `raw_plists/`, `afc_written_files/`):
+Each folder contains a detailed `NOTES.md` specification. The raw Frida captures (`readable.log`, `events.jsonl`, `raw_plists/`, `afc_written_files/`) are archived in [`raw_frida_captures.tar.zst`](./raw_frida_captures.tar.zst) (extract with `tar --zstd -xf raw_frida_captures.tar.zst`):
 
 | # | Folder | Topic | Protocol / Key Discovery |
 |---|---|---|---|
