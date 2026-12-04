@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+backups/
+backup_extracted/
+pkg/src/
+pkg/pkg/
+*.log

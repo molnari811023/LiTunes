@@ -1,0 +1,62 @@
+# Maintainer: István Molnár <molnari811023@gmail.com>
+# Upstream: https://github.com/fbiba/rustunes
+
+pkgname=rustunes_patched
+_pkgname=rustunes
+pkgver=0.3.0
+pkgrel=4
+pkgdesc="Sync music, EPUB/PDF books, audiobooks, Apple TV movies, podcasts, ringtones, and photos to stock iPhone apps from Linux over USB or Wi-Fi"
+arch=('x86_64')
+url="https://github.com/fbiba/rustunes"
+license=('MIT')
+depends=(
+  'glibc'
+  'usbmuxd'
+  'ffmpeg'
+)
+makedepends=(
+  'cargo'
+)
+optdepends=(
+  'libimobiledevice: idevicepair fallback if Trust prompt does not appear'
+)
+provides=("${_pkgname}=${pkgver}")
+conflicts=("${_pkgname}" "${_pkgname}-bin" "${_pkgname}-git")
+options=('!lto')
+source=(
+  "${_pkgname}-${pkgver}.tar.gz::https://github.com/fbiba/rustunes/archive/refs/tags/v${pkgver}.tar.gz"
+  "litunes-media-types.patch"
+)
+sha256sums=('9fe453f4ece15f020eee155f555a675dc0010b8e9fb0e502333bf348dfd48589'
+            '7b67cb8a41dd2ad535b9d0d290b206dc0fa57869551802925b894023488b9be2')
+
+prepare() {
+  cd "${srcdir}/${_pkgname}-${pkgver}"
+  patch -Np1 -i "${srcdir}/litunes-media-types.patch"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "${srcdir}/${_pkgname}-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release --package rustunes
+}
+
+package() {
+  cd "${srcdir}/${_pkgname}-${pkgver}"
+  install -Dm755 "target/release/rustunes" "${pkgdir}/usr/bin/rustunes"
+
+  if [ -f "LICENSE" ]; then
+    install -Dm644 "LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  fi
+  if [ -f "THIRD_PARTY_LICENSES.txt" ]; then
+    install -Dm644 "THIRD_PARTY_LICENSES.txt" "${pkgdir}/usr/share/licenses/${pkgname}/THIRD_PARTY_LICENSES.txt"
+  fi
+
+  # Shell completions
+  "${pkgdir}/usr/bin/rustunes" completions bash | install -Dm644 /dev/stdin "${pkgdir}/usr/share/bash-completion/completions/rustunes"
+  "${pkgdir}/usr/bin/rustunes" completions zsh | install -Dm644 /dev/stdin "${pkgdir}/usr/share/zsh/site-functions/_rustunes"
+  "${pkgdir}/usr/bin/rustunes" completions fish | install -Dm644 /dev/stdin "${pkgdir}/usr/share/fish/vendor_completions.d/rustunes.fish"
+}

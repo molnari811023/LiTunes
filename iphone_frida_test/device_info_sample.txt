@@ -1,0 +1,144 @@
+Status: Connected via USB
+Name: <DEVICE_NAME>
+Model: iPhone 15 Pro Max
+Operating System: iOS 27.2.1
+Serial Number: <SERIAL_NUMBER>
+Unique Device ID: <UDID>
+Device Class: iPhone
+Model Product Type: iPhone16,2
+Model Number: MU793
+Regulatory Model Number: A3106
+Latest Backup Total Time: 00:00:54
+Estimated Backup Size (Initial Snapshot): 10.86 GB
+Backup Location: iMazing Backup Location
+Backup Path: C:\Users\<USER>\AppData\Roaming\iMazing\Backups\<UDID>
+Current Backup Encrypted: No
+Backup Encryption Enabled: Yes
+Enforced Backup Encryption (by a Configuration):: No
+Last iMazing Backup Checksum: <BACKUP_CHECKSUM>
+iCloud Backup Enabled: No
+Passcode Enabled: Yes
+Passcode Locked: Yes
+Jailbroken: No
+Apple Account: <APPLE_ID>
+Apple Account Person ID: <PERSON_ID>
+MDM Enrollment is not Removable: No
+MDM Setup Assistant must Wait Until Device is Configured: No
+MDM Enrollment is Mandatory: No
+Supervised by an Organization: No
+Pairing with Computers is Allowed without the Supervision Identity: Yes
+Shared iPad (Multi-User): No
+MDM tvOS Setup Assistant Is Automatic: No
+Find My iPhone Enabled: No
+Single App Mode Enabled: No
+Airplane Mode Enabled: No
+Developer Mode Enabled: No
+Battery Percentage: 100%
+Battery Current Charge: 4293 mAh
+Battery Design Max. Charge: 4395 mAh
+Battery Effective Max. Charge: 4490 mAh (+2.2%)
+Battery Charge Cycles: 12
+Battery State: Charging (3.0 Watt)
+Battery Instant Amperage: 665 mA
+Battery Instant Voltage: 4469 mV
+Battery At Critical Level: No
+Battery Serial Number: <BATTERY_SERIAL>
+Charger: usb brick
+Charger Watts: 8
+Charger Voltage: 5000 mV
+Charger Amperage: 665 mA
+Accessibility Use Voice Over: No
+Accessibility Zoom: No
+Accessibility Invert colours: No
+Accessibility Speak Auto-text: No
+Accessibility Use Mono audio: No
+Accessibility Show closed caption when available: No
+Accessibility AssistiveTouch: No
+Device Color: 1
+Device Enclosure Color: 5
+Language: hu-HU
+Locale: hu_HU
+Region: ZD/A
+Time Zone: Europe/Berlin
+Carrier: <CARRIER>
+IMEI 1: <IMEI_1>
+IMEI 2: <IMEI_2>
+IMSI Override: No
+Telephony Capability: Yes
+SIM Status: kCTSIMSupportSIMStatusNotReady
+SIM Tray Status: kCTSIMSupportSIMTrayStatusUnknown
+SIM 1 Is eSIM: No
+SIM 2 Is eSIM: No
+CPU Architecture: arm64e
+Hardware Model: D84AP
+Hardware Platform: t8130
+Chip ID: 33072
+Chip Serial Number: <CHIP_SERIAL>
+Main Logic Board Serial Number: <MLB_SERIAL>
+ECID: <ECID_HEX>
+Activation State: Activated
+Unique Chip ID: <UNIQUE_CHIP_ID>
+Die ID: <UNIQUE_CHIP_ID>
+Board ID: 6
+Cert ID: <CERT_ID>
+KTRR / AMCC - SiDP: Yes
+Production SOC: Yes
+Fusing Status: 3
+Brick State: No
+Use Raptor Certs: Yes
+iOS Build Version: 24B156
+Firmware Version: mBoot-20457.42.5
+Protocol Version: 2
+Software Behavior: BQQAAAAAAAAAAAAAAAAAAA==
+Boot Session ID: <BOOT_SESSION_ID>
+Partition Type: GUID_partition_scheme
+Pk Hash: <PK_HASH>
+Baseband Version: 4.02.05
+Baseband Status: BBInfoAvailable
+Baseband Serial Number: <CHIP_SERIAL>
+Wireless Board Serial Number: <WIRELESS_BOARD_SERIAL>
+Wi-Fi MAC Address: <WIFI_MAC>
+Bluetooth MAC Address: <BT_MAC>
+Ethernet MAC Address: <ETH_MAC>
+Bonjour Unique ID: <BONJOUR_UID>
+USB Device ID: 4
+USB Product ID: 4
+Host Attached: Yes
+Trusted Host Attached: Yes
+Storage - Total: 238.42 GB
+Storage - Used: 38.97 GB
+Storage - Free: 199.45 GB
+Storage - Purgeable: 4.98 GB
+Storage - Available (including Purgeable): 204.43 GB
+Storage - Photos: 85.06 MB
+Storage - Purgeable Photos: 56.03 MB
+Storage - Audio: 1.68 GB
+Storage - Purgeable Audio: 0 Bytes
+Storage - Video: 0 Bytes
+Storage - Purgeable Video: 0 Bytes
+Storage - Podcasts: 0 Bytes
+Storage - Purgeable Podcasts: 0 Bytes
+Storage - Books: 2.41 MB
+Storage - Purgeable Books: 0 Bytes
+Storage - Apps: 2.38 GB
+Storage - Purgeable Apps: 0 Bytes
+Storage - Documents & Data: 10.78 GB
+Storage - Purgeable Documents & Data: 2.05 GB
+Storage - Logs: 33.70 MB
+Storage - OS: 8.60 GB
+Storage - Other: 16.36 GB
+Storage - Purgeable Other: 2.88 GB
+
+
+Apps:
+<APP_LABEL_1> (Version: 4.2.3 - Bundle ID: <APP_BUNDLE_ID_1> - Apple ID:<APPLE_ID> - App Path: /private/var/containers/Bundle/Application/201B1409-EA6B-4A98-9C1D-69187A44B1F4/<APP_NAME_1>.app - Data Path: /private/var/mobile/Containers/Data/Application/764D49BE-B868-4BCC-9FDB-9D0C762FFEC8)
+MDX Reader (Version: 1.5 - Bundle ID: com.LeviSG.MDXiOS - Apple ID:<APPLE_ID> - App Path: /private/var/containers/Bundle/Application/AD0FE584-E561-484D-9C14-8732C9C94130/MDX Reader.app - Data Path: /private/var/mobile/Containers/Data/Application/5FA919F5-C637-49DA-B392-85E29BB3EB7B)
+Brave (Version: 1.99 - Bundle ID: com.brave.ios.browser - Apple ID:<APPLE_ID> - App Path: /private/var/containers/Bundle/Application/A119F842-DA6C-419C-9AAB-33F05F503227/Client.app - Data Path: /private/var/mobile/Containers/Data/Application/C2894F72-5C31-40A7-A0C8-0D89750DC98F)
+DB Navigator (Version: 26.22.0 - Bundle ID: com.deutschebahn.navigator - Apple ID:<APPLE_ID> - App Path: /private/var/containers/Bundle/Application/60F0093E-12FA-4B7F-88B5-9B5065291713/Vendigator.app - Data Path: /private/var/mobile/Containers/Data/Application/746EA9D0-1A3E-4F54-A891-C61DA0608135)
+FlixBus (Version: 10.12.0 - Bundle ID: com.flixbus.ios.Flixbus - Apple ID:<APPLE_ID> - App Path: /private/var/containers/Bundle/Application/63AD25D0-653A-4A2F-B32D-BE354B196550/flixapp.app - Data Path: /private/var/mobile/Containers/Data/Application/76CB5FF7-FC9E-4CFF-8662-E2FF217A4593)
+Gemini (Version: 1.2026.4570305 - Bundle ID: com.google.gemini - Apple ID:<APPLE_ID> - App Path: /private/var/containers/Bundle/Application/5A0A5F64-2F88-41BD-A0AE-A40F022DBD07/Gemini.app - Data Path: /private/var/mobile/Containers/Data/Application/634C7974-9C7B-41C5-812A-77CF4D247C40)
+PaysafeCard (Version: 26.22.0 - Bundle ID: com.paysafecard.paysafecard - Apple ID:<APPLE_ID> - App Path: /private/var/containers/Bundle/Application/546248DA-ED13-407E-B82B-15EE11118DF0/PaysafeCard.app - Data Path: /private/var/mobile/Containers/Data/Application/D96DCF37-F250-4579-8B2E-865854DCEA16)
+Revolut (Version: 10.158 - Bundle ID: com.revolut.revolut - Apple ID:<APPLE_ID> - App Path: /private/var/containers/Bundle/Application/8296992F-3CF4-4774-A92D-5CE4A916CFC8/Revolut.app - Data Path: /private/var/mobile/Containers/Data/Application/5118689A-4ADC-4435-9C5F-F69451B6ACF3)
+Tether (Version: 1.5.2 - Bundle ID: net.jeedup.Tether - Apple ID:<APPLE_ID> - App Path: /private/var/containers/Bundle/Application/64D34F11-F765-467E-80C2-22ECFDF03760/Tether.app - Data Path: /private/var/mobile/Containers/Data/Application/E4DAAF99-96CC-4BE6-ABEE-EFADF8127EED)
+VLC (Version: 3.7.4 - Bundle ID: org.videolan.vlc-ios - Apple ID:<APPLE_ID> - App Path: /private/var/containers/Bundle/Application/0C93F8E9-FFC8-42A8-8745-88201480FA35/VLC for iOS.app - Data Path: /private/var/mobile/Containers/Data/Application/30C2C52A-5436-4526-B251-C93A07D80A51)
+Sakk (Version: 6.6.9 - Bundle ID: sakk.tanky.hu - Apple ID:<APPLE_ID> - App Path: /private/var/containers/Bundle/Application/63058266-09CD-4BD2-B4A4-E5048791B8DA/Sakk.app - Data Path: /private/var/mobile/Containers/Data/Application/2B37822D-1DF7-403C-ADBE-1EFB5C0DBBA5)
