@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """
-LiTunes - Phone Screen Preview via `com.apple.springboardservices` (`getWallpaperPreviewImage`).
+LiTunes - Phone Screen Preview, App Icons & Home Screen Layout (`com.apple.springboardservices`).
 
-Captures full native-resolution (e.g., 1290x2796) PNG previews of either the
-iPhone `homescreen` or `lockscreen` WITHOUT requiring Developer Mode or a
-mounted DeveloperDiskImage (unlike `idevicescreenshot`).
+Uses `com.apple.springboardservices` WITHOUT requiring Developer Mode or a
+mounted DeveloperDiskImage:
+  - `getWallpaperPreviewImage` : Capture full native-resolution PNG (`homescreen` / `lockscreen`)
+  - `getIconPNGData`           : Export any installed app's PNG icon by bundle ID
+  - `getIconState`             : Dump the iPhone's home screen pages, folders, and icon layout
 
 Uses `ctypes` bindings directly against `libimobiledevice-1.0.so.6` and
 `libplist-2.0.so.4`.
@@ -16,6 +18,8 @@ Requirements:
 Examples:
   ./litunes_springboard.py -m homescreen -o /tmp/homescreen.png
   ./litunes_springboard.py -m lockscreen -o /tmp/lockscreen.png
+  ./litunes_springboard.py --icon org.videolan.vlc-ios -o /tmp/vlc_icon.png
+  ./litunes_springboard.py --layout
 """
 
 from __future__ import annotations
@@ -101,15 +105,8 @@ class _LibImobileDevice:
         self.plist.plist_free.restype = None
 
 
-def capture_screen_preview(
-    output_path: Path,
-    mode: str = "homescreen",
-    udid: str | None = None,
-) -> tuple[str, int]:
-    """
-    Capture lockscreen or homescreen preview PNG via com.apple.springboardservices.
-    Returns (resolved_mode, bytes_written).
-    """
+def _springboard_request(payload: dict, udid: str | None = None):
+    """Send a binary plist request to com.apple.springboardservices and return the parsed plist."""
     lib = _LibImobileDevice()
     dev = ctypes.c_void_p()
     lockdown = ctypes.c_void_p()
@@ -128,17 +125,6 @@ def capture_screen_preview(
         if rc != 0 or not lockdown:
             raise RuntimeError(f"lockdownd_client_new_with_handshake failed (rc={rc})")
 
-        resolved_mode = mode
-        if mode == "auto":
-            # Check PasswordProtected / lock state if needed; default to homescreen if unlocked
-            val_node = ctypes.c_void_p()
-            rc_val = lib.imob.lockdownd_get_value(
-                lockdown, None, b"PasswordProtected", ctypes.byref(val_node)
-            )
-            resolved_mode = "homescreen"
-            if rc_val == 0 and val_node:
-                lib.plist.plist_free(val_node)
-
         rc = lib.imob.lockdownd_start_service(
             lockdown, b"com.apple.springboardservices", ctypes.byref(svc_desc)
         )
@@ -153,13 +139,7 @@ def capture_screen_preview(
         if rc != 0 or not plist_client:
             raise RuntimeError(f"property_list_service_client_new failed (rc={rc})")
 
-        req_bytes = plistlib.dumps(
-            {
-                "command": "getWallpaperPreviewImage",
-                "wallpaperName": resolved_mode,
-            },
-            fmt=plistlib.FMT_BINARY,
-        )
+        req_bytes = plistlib.dumps(payload, fmt=plistlib.FMT_BINARY)
         req_node = ctypes.c_void_p()
         lib.plist.plist_from_bin(req_bytes, len(req_bytes), ctypes.byref(req_node))
         try:
@@ -193,14 +173,7 @@ def capture_screen_preview(
         finally:
             lib.plist.plist_free(resp_node)
 
-        resp = plistlib.loads(raw_resp)
-        png_data = resp.get("pngData") if isinstance(resp, dict) else None
-        if not png_data:
-            raise RuntimeError(f"No pngData in springboardservices response: {resp}")
-
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_bytes(png_data)
-        return resolved_mode, len(png_data)
+        return plistlib.loads(raw_resp)
     finally:
         if plist_client:
             lib.imob.property_list_service_client_free(plist_client)
@@ -212,14 +185,62 @@ def capture_screen_preview(
             lib.imob.idevice_free(dev)
 
 
+def capture_screen_preview(
+    output_path: Path,
+    mode: str = "homescreen",
+    udid: str | None = None,
+) -> tuple[str, int]:
+    """
+    Capture lockscreen or homescreen preview PNG via com.apple.springboardservices.
+    Returns (resolved_mode, bytes_written).
+    """
+    resolved_mode = "homescreen" if mode == "auto" else mode
+    resp = _springboard_request(
+        {"command": "getWallpaperPreviewImage", "wallpaperName": resolved_mode},
+        udid=udid,
+    )
+    png_data = resp.get("pngData") if isinstance(resp, dict) else None
+    if not png_data:
+        raise RuntimeError(f"No pngData in springboardservices response: {resp}")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_bytes(png_data)
+    return resolved_mode, len(png_data)
+
+
+def fetch_app_icon(bundle_id: str, output_path: Path, udid: str | None = None) -> int:
+    """Download an app's PNG icon by bundle ID via getIconPNGData."""
+    resp = _springboard_request(
+        {"command": "getIconPNGData", "bundleId": bundle_id},
+        udid=udid,
+    )
+    png_data = resp.get("pngData") if isinstance(resp, dict) else None
+    if not png_data:
+        raise RuntimeError(f"No pngData returned for bundle ID '{bundle_id}': {resp}")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_bytes(png_data)
+    return len(png_data)
+
+
+def fetch_icon_state(udid: str | None = None):
+    """Fetch the home screen icon layout (pages, folders, app bundle IDs)."""
+    return _springboard_request(
+        {"command": "getIconState", "formatVersion": "2"},
+        udid=udid,
+    )
+
+
 def main() -> int:
+    import json
+
     p = argparse.ArgumentParser(
-        description="Capture iPhone homescreen/lockscreen PNG preview via SpringBoardServices (no Developer Mode required).",
+        description="Capture iPhone homescreen/lockscreen PNG preview, app icons, and layout via SpringBoardServices (no Developer Mode required).",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Examples:\n"
             "  litunes_springboard.py -m homescreen -o /tmp/home.png\n"
-            "  litunes_springboard.py -m lockscreen -o /tmp/lock.png"
+            "  litunes_springboard.py -m lockscreen -o /tmp/lock.png\n"
+            "  litunes_springboard.py --icon org.videolan.vlc-ios -o /tmp/vlc.png\n"
+            "  litunes_springboard.py --layout"
         ),
     )
     p.add_argument("-u", "--udid", help="Target device UDID (optional)")
@@ -230,8 +251,20 @@ def main() -> int:
         default="homescreen",
         help="Wallpaper preview target (default: %(default)s)",
     )
+    p.add_argument("--icon", metavar="BUNDLE_ID", help="Export PNG icon for an app bundle ID instead of wallpaper preview")
+    p.add_argument("--layout", action="store_true", help="Print home screen icon layout JSON instead of image capture")
     p.add_argument("-o", "--output", default="/tmp/iphone_preview.png", help="Output PNG path (default: %(default)s)")
     args = p.parse_args()
+
+    if args.layout:
+        state = fetch_icon_state(udid=args.udid)
+        print(json.dumps(state, indent=2, default=str))
+        return 0
+    if args.icon:
+        size = fetch_app_icon(args.icon, Path(args.output), udid=args.udid)
+        print(f"Saved icon for {args.icon}: {args.output} ({size:,} bytes)")
+        return 0
+
     mode, size = capture_screen_preview(Path(args.output), mode=args.mode, udid=args.udid)
     print(f"Saved {mode} preview: {args.output} ({size:,} bytes)")
     return 0

@@ -11,6 +11,8 @@ Subcommands:
   - `pull`       : Download all files or a single `--remote-path` via AFC
   - `ptp-delete` : Delete Camera Roll items by PTP number/range via `gphoto2` (`--yes`)
 
+Also exposes `AfcSession` (including `benchmark_transfer` used by `litunes_diagnose.py speedtest`).
+
 Requirements:
   - `libimobiledevice-1.0.so.6` & `libplist-2.0.so.4`
   - `gphoto2` (optional, only needed for `ptp-delete`; unlock screen first for PTP)
@@ -96,6 +98,18 @@ class _AfcLib:
         self.imob.afc_file_read.restype = c_int
         self.imob.afc_file_close.argtypes = [c_void_p, c_uint64]
         self.imob.afc_file_close.restype = c_int
+        self.imob.afc_file_write.argtypes = [
+            c_void_p,
+            c_uint64,
+            c_char_p,
+            c_uint32,
+            ctypes.POINTER(c_uint32),
+        ]
+        self.imob.afc_file_write.restype = c_int
+        self.imob.afc_make_directory.argtypes = [c_void_p, c_char_p]
+        self.imob.afc_make_directory.restype = c_int
+        self.imob.afc_remove_path.argtypes = [c_void_p, c_char_p]
+        self.imob.afc_remove_path.restype = c_int
 
         self.plist.plist_to_bin.argtypes = [
             c_void_p,
@@ -206,6 +220,62 @@ class AfcSession:
             return total
         finally:
             self.lib.imob.afc_file_close(self.afc, handle)
+
+    def benchmark_transfer(self, size_mb: int = 16) -> tuple[float, float]:
+        """Write and read back a temporary file in /PublicStaging, then delete it.
+        Returns (upload_mib_s, download_mib_s).
+        """
+        import time
+
+        self.lib.imob.afc_make_directory(self.afc, b"/PublicStaging")
+        remote = b"/PublicStaging/.litunes_speedtest.bin"
+        self.lib.imob.afc_remove_path(self.afc, remote)
+
+        chunk = b"\x55" * (1024 * 1024)
+        total_bytes = size_mb * 1024 * 1024
+
+        # Upload (AFC_FOPEN_WR = 3)
+        handle = ctypes.c_uint64()
+        rc = self.lib.imob.afc_file_open(self.afc, remote, 3, ctypes.byref(handle))
+        if rc != 0:
+            raise RuntimeError(f"afc_file_open(write) failed (rc={rc})")
+        written = ctypes.c_uint32()
+        t0 = time.monotonic()
+        try:
+            for _ in range(size_mb):
+                rc = self.lib.imob.afc_file_write(
+                    self.afc, handle, chunk, len(chunk), ctypes.byref(written)
+                )
+                if rc != 0 or written.value != len(chunk):
+                    raise RuntimeError(f"afc_file_write failed (rc={rc})")
+        finally:
+            self.lib.imob.afc_file_close(self.afc, handle)
+        up_secs = max(time.monotonic() - t0, 1e-6)
+
+        # Download (AFC_FOPEN_RDONLY = 1)
+        rc = self.lib.imob.afc_file_open(self.afc, remote, AFC_FOPEN_RDONLY, ctypes.byref(handle))
+        if rc != 0:
+            self.lib.imob.afc_remove_path(self.afc, remote)
+            raise RuntimeError(f"afc_file_open(read) failed (rc={rc})")
+        buf = ctypes.create_string_buffer(1024 * 1024)
+        got = ctypes.c_uint32()
+        t1 = time.monotonic()
+        try:
+            while True:
+                rc = self.lib.imob.afc_file_read(
+                    self.afc, handle, buf, 1024 * 1024, ctypes.byref(got)
+                )
+                if rc != 0:
+                    raise RuntimeError(f"afc_file_read failed (rc={rc})")
+                if got.value == 0:
+                    break
+        finally:
+            self.lib.imob.afc_file_close(self.afc, handle)
+            self.lib.imob.afc_remove_path(self.afc, remote)
+        down_secs = max(time.monotonic() - t1, 1e-6)
+
+        mib = total_bytes / (1024 * 1024)
+        return mib / up_secs, mib / down_secs
 
 
 def _walk_media(afc: AfcSession, root: str) -> list[dict[str, Any]]:
