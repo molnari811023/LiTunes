@@ -2,7 +2,7 @@
   <img src="./logo_github.png" alt="LiTunes Logo" width="240" />
   <h1>LiTunes</h1>
   <p><strong>An Open-Source Linux Alternative for Managing iPhone Media, Books, Photos, Backups, and Diagnostics</strong></p>
-  <p><em>Work in Progress — CLI &amp; Protocol Backend Active | GTK3 + mpv GUI Under Development</em></p>
+  <p><em>Work in Progress — CLI &amp; Protocol Backend Active | Desktop GUI (GTK / Qt + mpv) Under Design</em></p>
 </div>
 
 ---
@@ -58,9 +58,9 @@ This is **not** a theoretical prototype. Every low-level protocol documented and
 
 ### Under Development (Next Up)
 
-- **Unified GTK3 + `mpv` Graphical Interface (GUI):**
-  - The GUI layer is currently in design/development.
-  - UI/UX designers, layout ideas, and GTK3/Python contributors are very welcome!
+- **Unified Desktop GUI (GTK or Qt / PyQt6 + `mpv`):**
+  - The GUI layer is currently in design (evaluating GTK vs. Qt / PyQt6 on top of a shared Python backend).
+  - UI/UX designers, layout ideas, and Python (GTK/Qt) contributors are very welcome!
 
 ---
 
@@ -71,7 +71,7 @@ We are actively looking for **Linux + iOS users, testers, and contributors** to 
 - Different **iOS / iPadOS** versions
 - Different **Linux distributions** (Arch, Debian/Ubuntu, Fedora, NixOS, etc.)
 
-If you want to test the CLI tools, build `rustunes_patched`, share bug reports, or help design the GTK3 + `mpv` interface, feel free to open an issue or reach out!
+If you want to test the CLI tools, build `rustunes_patched`, share bug reports, or help design the desktop GUI (GTK/Qt + `mpv`), feel free to open an issue or reach out!
 
 ---
 
