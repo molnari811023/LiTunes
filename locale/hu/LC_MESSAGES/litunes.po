@@ -1,0 +1,526 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: LiTunes 1.0\n"
+"Language: hu\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+msgid "Devices"
+msgstr "Eszközök"
+
+msgid "Wi-Fi Devices"
+msgstr "Wi-Fi eszközök"
+
+msgid "Recovery / DFU"
+msgstr "Recovery / DFU"
+
+msgid "Toolbox"
+msgstr "Eszköztár"
+
+msgid "Backups"
+msgstr "Mentések"
+
+msgid "Firmware / IPSW"
+msgstr "Firmware / IPSW"
+
+msgid "Diagnostics"
+msgstr "Diagnosztika"
+
+msgid "iCloud"
+msgstr "iCloud"
+
+msgid "Settings"
+msgstr "Beállítások"
+
+msgid "Language"
+msgstr "Nyelv"
+
+msgid "System Default"
+msgstr "Rendszer alapértelmezett"
+
+msgid "Theme"
+msgstr "Téma"
+
+msgid "Refresh"
+msgstr "Frissítés"
+
+msgid "Search..."
+msgstr "Keresés..."
+
+msgid "About"
+msgstr "Névjegy"
+
+msgid "Quit"
+msgstr "Kilépés"
+
+msgid "Info"
+msgstr "Infó"
+
+msgid "Media"
+msgstr "Média"
+
+msgid "Photos"
+msgstr "Fotók"
+
+msgid "Apps"
+msgstr "Appok"
+
+msgid "Files"
+msgstr "Fájlok"
+
+msgid "Backup"
+msgstr "Mentés"
+
+msgid "More"
+msgstr "Egyéb"
+
+msgid "Lockwatch"
+msgstr "Zárképernyő-figyelő"
+
+msgid "App Icons & Layout"
+msgstr "App ikonok & Elrendezés"
+
+msgid "Mount Music Drive"
+msgstr "Zene meghajtó csatolása"
+
+msgid "Syslog & Crashlogs"
+msgstr "Syslog & Crashlogok"
+
+msgid "Export Backup Data"
+msgstr "Mentés adatexport"
+
+msgid "Cable & Speedtest"
+msgstr "Kábel & Sebességteszt"
+
+msgid "Restart"
+msgstr "Újraindítás"
+
+msgid "Shutdown"
+msgstr "Kikapcsolás"
+
+msgid "Sleep"
+msgstr "Alvó mód"
+
+msgid "Device Info"
+msgstr "Eszközadatok"
+
+msgid "Model"
+msgstr "Modell"
+
+msgid "iOS Version"
+msgstr "iOS verzió"
+
+msgid "Build"
+msgstr "Build"
+
+msgid "Serial Number"
+msgstr "Sorozatszám"
+
+msgid "Connection"
+msgstr "Kapcsolat"
+
+msgid "USB"
+msgstr "USB"
+
+msgid "Wi-Fi"
+msgstr "Wi-Fi"
+
+msgid "Paired"
+msgstr "Párosítva"
+
+msgid "Not Paired"
+msgstr "Nincs párosítva"
+
+msgid "Battery"
+msgstr "Akkumulátor"
+
+msgid "Battery Health"
+msgstr "Akku egészsége"
+
+msgid "Cycle Count"
+msgstr "Töltési ciklus"
+
+msgid "Storage"
+msgstr "Tárhely"
+
+msgid "Total Capacity"
+msgstr "Teljes kapacitás"
+
+msgid "Used"
+msgstr "Foglalt"
+
+msgid "Free"
+msgstr "Szabad"
+
+msgid "System"
+msgstr "Rendszer"
+
+msgid "Other"
+msgstr "Egyéb"
+
+msgid "Quick Actions"
+msgstr "Gyorsműveletek"
+
+msgid "Homescreen"
+msgstr "Kezdőképernyő"
+
+msgid "Lockscreen"
+msgstr "Zárolt képernyő"
+
+msgid "Capture Screen"
+msgstr "Képernyőkép"
+
+msgid "Save Image"
+msgstr "Kép mentése"
+
+msgid "Music"
+msgstr "Zene"
+
+msgid "Books & Audiobooks"
+msgstr "Könyvek & Hangoskönyvek"
+
+msgid "Movies"
+msgstr "Filmek"
+
+msgid "Podcasts"
+msgstr "Podcastok"
+
+msgid "Ringtones"
+msgstr "Csengőhangok"
+
+msgid "Library Directory"
+msgstr "Könyvtár mappája"
+
+msgid "Choose Folder"
+msgstr "Mappa kiválasztása"
+
+msgid "Sync"
+msgstr "Szinkronizálás"
+
+msgid "Push"
+msgstr "Feltöltés"
+
+msgid "Pull"
+msgstr "Letöltés"
+
+msgid "Add Files"
+msgstr "Fájlok hozzáadása"
+
+msgid "Remove Selected"
+msgstr "Kijelöltek törlése"
+
+msgid "Clear All"
+msgstr "Összes törlése"
+
+msgid "Export"
+msgstr "Exportálás"
+
+msgid "Update Artwork"
+msgstr "Borító frissítése"
+
+msgid "Edit Metadata"
+msgstr "Metaadatok szerkesztése"
+
+msgid "Title"
+msgstr "Cím"
+
+msgid "Artist"
+msgstr "Előadó"
+
+msgid "Album"
+msgstr "Album"
+
+msgid "Duration"
+msgstr "Hossz"
+
+msgid "Genre"
+msgstr "Műfaj"
+
+msgid "Year"
+msgstr "Év"
+
+msgid "Format"
+msgstr "Formátum"
+
+msgid "Size"
+msgstr "Méret"
+
+msgid "Now Playing"
+msgstr "Most játszva"
+
+msgid "Play"
+msgstr "Lejátszás"
+
+msgid "Pause"
+msgstr "Szünet"
+
+msgid "Stop"
+msgstr "Leállítás"
+
+msgid "Previous"
+msgstr "Előző"
+
+msgid "Next"
+msgstr "Következő"
+
+msgid "Volume"
+msgstr "Hangerő"
+
+msgid "Mute"
+msgstr "Némítás"
+
+msgid "Camera Roll"
+msgstr "Kamera (DCIM)"
+
+msgid "Synced Photos"
+msgstr "Szinkronizált fotók"
+
+msgid "Albums"
+msgstr "Albumok"
+
+msgid "Export Selected"
+msgstr "Kijelöltek mentése"
+
+msgid "Export All"
+msgstr "Összes mentése"
+
+msgid "Delete Selected (PTP)"
+msgstr "Kijelöltek törlése (PTP)"
+
+msgid "Unlock iPhone screen for PTP access"
+msgstr "Oldd fel az iPhone képernyőjét a PTP eléréshez"
+
+msgid "Filename"
+msgstr "Fájlnév"
+
+msgid "Date"
+msgstr "Dátum"
+
+msgid "Installed Apps"
+msgstr "Telepített appok"
+
+msgid "User Apps"
+msgstr "Felhasználói appok"
+
+msgid "System Apps"
+msgstr "Rendszerappok"
+
+msgid "File Sharing"
+msgstr "Fájlmegosztás"
+
+msgid "App Store"
+msgstr "App Store"
+
+msgid "Search App Store..."
+msgstr "Keresés az App Store-ban..."
+
+msgid "Install .ipa"
+msgstr ".ipa telepítése"
+
+msgid "Upgrade .ipa"
+msgstr ".ipa frissítése"
+
+msgid "Uninstall"
+msgstr "Eltávolítás"
+
+msgid "Download .ipa"
+msgstr ".ipa letöltése"
+
+msgid "Download & Install"
+msgstr "Letöltés és telepítés"
+
+msgid "Obtain Free License"
+msgstr "Ingyenes licenc igénylése"
+
+msgid "Apple ID Login"
+msgstr "Apple ID bejelentkezés"
+
+msgid "Email"
+msgstr "E-mail"
+
+msgid "Password"
+msgstr "Jelszó"
+
+msgid "2FA Code"
+msgstr "2FA kód"
+
+msgid "Sign Out"
+msgstr "Kijelentkezés"
+
+msgid "Bundle ID"
+msgstr "Csomagazonosító"
+
+msgid "Version"
+msgstr "Verzió"
+
+msgid "Price"
+msgstr "Ár"
+
+msgid "Seller"
+msgstr "Fejlesztő"
+
+msgid "Free (App)"
+msgstr "Ingyenes"
+
+msgid "Upload File"
+msgstr "Fájl feltöltése"
+
+msgid "Download File"
+msgstr "Fájl letöltése"
+
+msgid "Create Backup"
+msgstr "Mentés készítése"
+
+msgid "Full Backup"
+msgstr "Teljes mentés"
+
+msgid "Incremental Backup"
+msgstr "Inkrementális mentés"
+
+msgid "Backup Directory"
+msgstr "Mentés mappája"
+
+msgid "Encryption Password"
+msgstr "Titkosítási jelszó"
+
+msgid "Extract Backup"
+msgstr "Mentés kicsomagolása"
+
+msgid "Output Directory"
+msgstr "Célmappa"
+
+msgid "Contacts"
+msgstr "Névjegyek"
+
+msgid "Messages"
+msgstr "Üzenetek"
+
+msgid "Call History"
+msgstr "Híváslista"
+
+msgid "Notes"
+msgstr "Jegyzetek"
+
+msgid "Encrypted Backup"
+msgstr "Titkosított mentés"
+
+msgid "Plain Backup"
+msgstr "Titkosítatlan mentés"
+
+msgid "Run Diagnostics"
+msgstr "Diagnosztika futtatása"
+
+msgid "Cable & Charger"
+msgstr "Kábel és töltő"
+
+msgid "Transfer Speedtest"
+msgstr "Átviteli sebességteszt"
+
+msgid "Upload Speed"
+msgstr "Feltöltési sebesség"
+
+msgid "Download Speed"
+msgstr "Letöltési sebesség"
+
+msgid "Signed Only"
+msgstr "Csak aláírtak"
+
+msgid "Download IPSW"
+msgstr "IPSW letöltése"
+
+msgid "Update (Keep Data)"
+msgstr "Frissítés (adatok megtartása)"
+
+msgid "Restore (Erase Device)"
+msgstr "Visszaállítás (eszköz törlése)"
+
+msgid "Start Watching"
+msgstr "Figyelés indítása"
+
+msgid "Stop Watching"
+msgstr "Figyelés leállítása"
+
+msgid "Unmount"
+msgstr "Leválasztás"
+
+msgid "Find My"
+msgstr "Lokátor"
+
+msgid "Drive"
+msgstr "Drive"
+
+msgid "Calendar"
+msgstr "Naptár"
+
+msgid "Reminders"
+msgstr "Emlékeztetők"
+
+msgid "OK"
+msgstr "OK"
+
+msgid "Cancel"
+msgstr "Mégse"
+
+msgid "Yes"
+msgstr "Igen"
+
+msgid "No"
+msgstr "Nem"
+
+msgid "Close"
+msgstr "Bezárás"
+
+msgid "Browse..."
+msgstr "Tallózás..."
+
+msgid "Apply"
+msgstr "Alkalmaz"
+
+msgid "Confirm"
+msgstr "Megerősítés"
+
+msgid "Warning"
+msgstr "Figyelmeztetés"
+
+msgid "Error"
+msgstr "Hiba"
+
+msgid "Success"
+msgstr "Sikeres"
+
+msgid "Are you sure?"
+msgstr "Biztos vagy benne?"
+
+msgid "This action will erase all data on the device!"
+msgstr "Ez a művelet az összes adatot törli az eszközről!"
+
+msgid "No device connected"
+msgstr "Nincs csatlakoztatott eszköz"
+
+msgid "Please unlock your iPhone and tap Trust"
+msgstr "Oldd fel az iPhone-t és koppints a Megbízom gombra"
+
+msgid "Ready"
+msgstr "Kész"
+
+msgid "Running..."
+msgstr "Folyamatban..."
+
+msgid "Operation completed successfully"
+msgstr "A művelet sikeresen befejeződött"
+
+msgid "Operation failed"
+msgstr "A művelet sikertelen"
+
+msgid "Cancelled by user"
+msgstr "Felhasználó által megszakítva"
+
+msgid "Tooling"
+msgstr "Eszközkészlet"
+
+msgid "available"
+msgstr "elérhető"
+
+msgid "missing"
+msgstr "hiányzik"

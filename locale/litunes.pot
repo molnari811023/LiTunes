@@ -1,0 +1,534 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: LiTunes 1.0\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+# --- Navigation & Global ---
+msgid "Devices"
+msgstr ""
+
+msgid "Wi-Fi Devices"
+msgstr ""
+
+msgid "Recovery / DFU"
+msgstr ""
+
+msgid "Toolbox"
+msgstr ""
+
+msgid "Backups"
+msgstr ""
+
+msgid "Firmware / IPSW"
+msgstr ""
+
+msgid "Diagnostics"
+msgstr ""
+
+msgid "iCloud"
+msgstr ""
+
+msgid "Settings"
+msgstr ""
+
+msgid "Language"
+msgstr ""
+
+msgid "System Default"
+msgstr ""
+
+msgid "Theme"
+msgstr ""
+
+msgid "Refresh"
+msgstr ""
+
+msgid "Search..."
+msgstr ""
+
+msgid "About"
+msgstr ""
+
+msgid "Quit"
+msgstr ""
+
+# --- Device Tabs & Dropdown ---
+msgid "Info"
+msgstr ""
+
+msgid "Media"
+msgstr ""
+
+msgid "Photos"
+msgstr ""
+
+msgid "Apps"
+msgstr ""
+
+msgid "Files"
+msgstr ""
+
+msgid "Backup"
+msgstr ""
+
+msgid "More"
+msgstr ""
+
+msgid "Lockwatch"
+msgstr ""
+
+msgid "App Icons & Layout"
+msgstr ""
+
+msgid "Mount Music Drive"
+msgstr ""
+
+msgid "Syslog & Crashlogs"
+msgstr ""
+
+msgid "Export Backup Data"
+msgstr ""
+
+msgid "Cable & Speedtest"
+msgstr ""
+
+msgid "Restart"
+msgstr ""
+
+msgid "Shutdown"
+msgstr ""
+
+msgid "Sleep"
+msgstr ""
+
+# --- Device Overview & Storage ---
+msgid "Device Info"
+msgstr ""
+
+msgid "Model"
+msgstr ""
+
+msgid "iOS Version"
+msgstr ""
+
+msgid "Build"
+msgstr ""
+
+msgid "Serial Number"
+msgstr ""
+
+msgid "Connection"
+msgstr ""
+
+msgid "USB"
+msgstr ""
+
+msgid "Wi-Fi"
+msgstr ""
+
+msgid "Paired"
+msgstr ""
+
+msgid "Not Paired"
+msgstr ""
+
+msgid "Battery"
+msgstr ""
+
+msgid "Battery Health"
+msgstr ""
+
+msgid "Cycle Count"
+msgstr ""
+
+msgid "Storage"
+msgstr ""
+
+msgid "Total Capacity"
+msgstr ""
+
+msgid "Used"
+msgstr ""
+
+msgid "Free"
+msgstr ""
+
+msgid "System"
+msgstr ""
+
+msgid "Other"
+msgstr ""
+
+msgid "Quick Actions"
+msgstr ""
+
+msgid "Homescreen"
+msgstr ""
+
+msgid "Lockscreen"
+msgstr ""
+
+msgid "Capture Screen"
+msgstr ""
+
+msgid "Save Image"
+msgstr ""
+
+# --- Media & Player ---
+msgid "Music"
+msgstr ""
+
+msgid "Books & Audiobooks"
+msgstr ""
+
+msgid "Movies"
+msgstr ""
+
+msgid "Podcasts"
+msgstr ""
+
+msgid "Ringtones"
+msgstr ""
+
+msgid "Library Directory"
+msgstr ""
+
+msgid "Choose Folder"
+msgstr ""
+
+msgid "Sync"
+msgstr ""
+
+msgid "Push"
+msgstr ""
+
+msgid "Pull"
+msgstr ""
+
+msgid "Add Files"
+msgstr ""
+
+msgid "Remove Selected"
+msgstr ""
+
+msgid "Clear All"
+msgstr ""
+
+msgid "Export"
+msgstr ""
+
+msgid "Update Artwork"
+msgstr ""
+
+msgid "Edit Metadata"
+msgstr ""
+
+msgid "Title"
+msgstr ""
+
+msgid "Artist"
+msgstr ""
+
+msgid "Album"
+msgstr ""
+
+msgid "Duration"
+msgstr ""
+
+msgid "Genre"
+msgstr ""
+
+msgid "Year"
+msgstr ""
+
+msgid "Format"
+msgstr ""
+
+msgid "Size"
+msgstr ""
+
+msgid "Now Playing"
+msgstr ""
+
+msgid "Play"
+msgstr ""
+
+msgid "Pause"
+msgstr ""
+
+msgid "Stop"
+msgstr ""
+
+msgid "Previous"
+msgstr ""
+
+msgid "Next"
+msgstr ""
+
+msgid "Volume"
+msgstr ""
+
+msgid "Mute"
+msgstr ""
+
+# --- Camera & Gallery ---
+msgid "Camera Roll"
+msgstr ""
+
+msgid "Synced Photos"
+msgstr ""
+
+msgid "Albums"
+msgstr ""
+
+msgid "Export Selected"
+msgstr ""
+
+msgid "Export All"
+msgstr ""
+
+msgid "Delete Selected (PTP)"
+msgstr ""
+
+msgid "Unlock iPhone screen for PTP access"
+msgstr ""
+
+msgid "Filename"
+msgstr ""
+
+msgid "Date"
+msgstr ""
+
+# --- Apps & App Store ---
+msgid "Installed Apps"
+msgstr ""
+
+msgid "User Apps"
+msgstr ""
+
+msgid "System Apps"
+msgstr ""
+
+msgid "File Sharing"
+msgstr ""
+
+msgid "App Store"
+msgstr ""
+
+msgid "Search App Store..."
+msgstr ""
+
+msgid "Install .ipa"
+msgstr ""
+
+msgid "Upgrade .ipa"
+msgstr ""
+
+msgid "Uninstall"
+msgstr ""
+
+msgid "Download .ipa"
+msgstr ""
+
+msgid "Download & Install"
+msgstr ""
+
+msgid "Obtain Free License"
+msgstr ""
+
+msgid "Apple ID Login"
+msgstr ""
+
+msgid "Email"
+msgstr ""
+
+msgid "Password"
+msgstr ""
+
+msgid "2FA Code"
+msgstr ""
+
+msgid "Sign Out"
+msgstr ""
+
+msgid "Bundle ID"
+msgstr ""
+
+msgid "Version"
+msgstr ""
+
+msgid "Price"
+msgstr ""
+
+msgid "Seller"
+msgstr ""
+
+msgid "Free (App)"
+msgstr ""
+
+msgid "Upload File"
+msgstr ""
+
+msgid "Download File"
+msgstr ""
+
+# --- Backup & Export ---
+msgid "Create Backup"
+msgstr ""
+
+msgid "Full Backup"
+msgstr ""
+
+msgid "Incremental Backup"
+msgstr ""
+
+msgid "Backup Directory"
+msgstr ""
+
+msgid "Encryption Password"
+msgstr ""
+
+msgid "Extract Backup"
+msgstr ""
+
+msgid "Output Directory"
+msgstr ""
+
+msgid "Contacts"
+msgstr ""
+
+msgid "Messages"
+msgstr ""
+
+msgid "Call History"
+msgstr ""
+
+msgid "Notes"
+msgstr ""
+
+msgid "Encrypted Backup"
+msgstr ""
+
+msgid "Plain Backup"
+msgstr ""
+
+# --- Diagnostics, Firmware & iCloud ---
+msgid "Run Diagnostics"
+msgstr ""
+
+msgid "Cable & Charger"
+msgstr ""
+
+msgid "Transfer Speedtest"
+msgstr ""
+
+msgid "Upload Speed"
+msgstr ""
+
+msgid "Download Speed"
+msgstr ""
+
+msgid "Signed Only"
+msgstr ""
+
+msgid "Download IPSW"
+msgstr ""
+
+msgid "Update (Keep Data)"
+msgstr ""
+
+msgid "Restore (Erase Device)"
+msgstr ""
+
+msgid "Start Watching"
+msgstr ""
+
+msgid "Stop Watching"
+msgstr ""
+
+msgid "Unmount"
+msgstr ""
+
+msgid "Find My"
+msgstr ""
+
+msgid "Drive"
+msgstr ""
+
+msgid "Calendar"
+msgstr ""
+
+msgid "Reminders"
+msgstr ""
+
+# --- Common Dialogs & Status ---
+msgid "OK"
+msgstr ""
+
+msgid "Cancel"
+msgstr ""
+
+msgid "Yes"
+msgstr ""
+
+msgid "No"
+msgstr ""
+
+msgid "Close"
+msgstr ""
+
+msgid "Browse..."
+msgstr ""
+
+msgid "Apply"
+msgstr ""
+
+msgid "Confirm"
+msgstr ""
+
+msgid "Warning"
+msgstr ""
+
+msgid "Error"
+msgstr ""
+
+msgid "Success"
+msgstr ""
+
+msgid "Are you sure?"
+msgstr ""
+
+msgid "This action will erase all data on the device!"
+msgstr ""
+
+msgid "No device connected"
+msgstr ""
+
+msgid "Please unlock your iPhone and tap Trust"
+msgstr ""
+
+msgid "Ready"
+msgstr ""
+
+msgid "Running..."
+msgstr ""
+
+msgid "Operation completed successfully"
+msgstr ""
+
+msgid "Operation failed"
+msgstr ""
+
+msgid "Cancelled by user"
+msgstr ""
+
+msgid "Tooling"
+msgstr ""
+
+msgid "available"
+msgstr ""
+
+msgid "missing"
+msgstr ""

@@ -1,0 +1,526 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: LiTunes 1.0\n"
+"Language: de\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+msgid "Devices"
+msgstr "Geräte"
+
+msgid "Wi-Fi Devices"
+msgstr "WLAN-Geräte"
+
+msgid "Recovery / DFU"
+msgstr "Wiederherstellung / DFU"
+
+msgid "Toolbox"
+msgstr "Werkzeuge"
+
+msgid "Backups"
+msgstr "Backups"
+
+msgid "Firmware / IPSW"
+msgstr "Firmware / IPSW"
+
+msgid "Diagnostics"
+msgstr "Diagnose"
+
+msgid "iCloud"
+msgstr "iCloud"
+
+msgid "Settings"
+msgstr "Einstellungen"
+
+msgid "Language"
+msgstr "Sprache"
+
+msgid "System Default"
+msgstr "Systemstandard"
+
+msgid "Theme"
+msgstr "Design"
+
+msgid "Refresh"
+msgstr "Aktualisieren"
+
+msgid "Search..."
+msgstr "Suchen..."
+
+msgid "About"
+msgstr "Über"
+
+msgid "Quit"
+msgstr "Beenden"
+
+msgid "Info"
+msgstr "Info"
+
+msgid "Media"
+msgstr "Medien"
+
+msgid "Photos"
+msgstr "Fotos"
+
+msgid "Apps"
+msgstr "Apps"
+
+msgid "Files"
+msgstr "Dateien"
+
+msgid "Backup"
+msgstr "Backup"
+
+msgid "More"
+msgstr "Mehr"
+
+msgid "Lockwatch"
+msgstr "Sperrbildschirm-Überwachung"
+
+msgid "App Icons & Layout"
+msgstr "App-Symbole & Layout"
+
+msgid "Mount Music Drive"
+msgstr "Musik-Laufwerk einhängen"
+
+msgid "Syslog & Crashlogs"
+msgstr "Syslog & Absturzberichte"
+
+msgid "Export Backup Data"
+msgstr "Backup-Daten exportieren"
+
+msgid "Cable & Speedtest"
+msgstr "Kabel & Geschwindigkeitstest"
+
+msgid "Restart"
+msgstr "Neustart"
+
+msgid "Shutdown"
+msgstr "Ausschalten"
+
+msgid "Sleep"
+msgstr "Ruhezustand"
+
+msgid "Device Info"
+msgstr "Geräteinformationen"
+
+msgid "Model"
+msgstr "Modell"
+
+msgid "iOS Version"
+msgstr "iOS-Version"
+
+msgid "Build"
+msgstr "Build"
+
+msgid "Serial Number"
+msgstr "Seriennummer"
+
+msgid "Connection"
+msgstr "Verbindung"
+
+msgid "USB"
+msgstr "USB"
+
+msgid "Wi-Fi"
+msgstr "WLAN"
+
+msgid "Paired"
+msgstr "Gekoppelt"
+
+msgid "Not Paired"
+msgstr "Nicht gekoppelt"
+
+msgid "Battery"
+msgstr "Akku"
+
+msgid "Battery Health"
+msgstr "Batteriezustand"
+
+msgid "Cycle Count"
+msgstr "Ladezyklen"
+
+msgid "Storage"
+msgstr "Speicher"
+
+msgid "Total Capacity"
+msgstr "Gesamtkapazität"
+
+msgid "Used"
+msgstr "Belegt"
+
+msgid "Free"
+msgstr "Frei"
+
+msgid "System"
+msgstr "System"
+
+msgid "Other"
+msgstr "Andere"
+
+msgid "Quick Actions"
+msgstr "Schnellaktionen"
+
+msgid "Homescreen"
+msgstr "Startbildschirm"
+
+msgid "Lockscreen"
+msgstr "Sperrbildschirm"
+
+msgid "Capture Screen"
+msgstr "Bildschirm erfassen"
+
+msgid "Save Image"
+msgstr "Bild speichern"
+
+msgid "Music"
+msgstr "Musik"
+
+msgid "Books & Audiobooks"
+msgstr "Bücher & Hörbücher"
+
+msgid "Movies"
+msgstr "Filme"
+
+msgid "Podcasts"
+msgstr "Podcasts"
+
+msgid "Ringtones"
+msgstr "Klingeltöne"
+
+msgid "Library Directory"
+msgstr "Mediathek-Ordner"
+
+msgid "Choose Folder"
+msgstr "Ordner wählen"
+
+msgid "Sync"
+msgstr "Synchronisieren"
+
+msgid "Push"
+msgstr "Senden"
+
+msgid "Pull"
+msgstr "Abrufen"
+
+msgid "Add Files"
+msgstr "Dateien hinzufügen"
+
+msgid "Remove Selected"
+msgstr "Auswahl entfernen"
+
+msgid "Clear All"
+msgstr "Alle löschen"
+
+msgid "Export"
+msgstr "Exportieren"
+
+msgid "Update Artwork"
+msgstr "Cover aktualisieren"
+
+msgid "Edit Metadata"
+msgstr "Metadaten bearbeiten"
+
+msgid "Title"
+msgstr "Titel"
+
+msgid "Artist"
+msgstr "Interpret"
+
+msgid "Album"
+msgstr "Album"
+
+msgid "Duration"
+msgstr "Dauer"
+
+msgid "Genre"
+msgstr "Genre"
+
+msgid "Year"
+msgstr "Jahr"
+
+msgid "Format"
+msgstr "Format"
+
+msgid "Size"
+msgstr "Größe"
+
+msgid "Now Playing"
+msgstr "Aktuelle Wiedergabe"
+
+msgid "Play"
+msgstr "Wiedergabe"
+
+msgid "Pause"
+msgstr "Pause"
+
+msgid "Stop"
+msgstr "Stopp"
+
+msgid "Previous"
+msgstr "Zurück"
+
+msgid "Next"
+msgstr "Weiter"
+
+msgid "Volume"
+msgstr "Lautstärke"
+
+msgid "Mute"
+msgstr "Stumm"
+
+msgid "Camera Roll"
+msgstr "Aufnahmen"
+
+msgid "Synced Photos"
+msgstr "Synchronisierte Fotos"
+
+msgid "Albums"
+msgstr "Alben"
+
+msgid "Export Selected"
+msgstr "Auswahl exportieren"
+
+msgid "Export All"
+msgstr "Alle exportieren"
+
+msgid "Delete Selected (PTP)"
+msgstr "Auswahl löschen (PTP)"
+
+msgid "Unlock iPhone screen for PTP access"
+msgstr "iPhone-Bildschirm für PTP-Zugriff entsperren"
+
+msgid "Filename"
+msgstr "Dateiname"
+
+msgid "Date"
+msgstr "Datum"
+
+msgid "Installed Apps"
+msgstr "Installierte Apps"
+
+msgid "User Apps"
+msgstr "Benutzer-Apps"
+
+msgid "System Apps"
+msgstr "System-Apps"
+
+msgid "File Sharing"
+msgstr "Dateifreigabe"
+
+msgid "App Store"
+msgstr "App Store"
+
+msgid "Search App Store..."
+msgstr "Im App Store suchen..."
+
+msgid "Install .ipa"
+msgstr ".ipa installieren"
+
+msgid "Upgrade .ipa"
+msgstr ".ipa aktualisieren"
+
+msgid "Uninstall"
+msgstr "Deinstallieren"
+
+msgid "Download .ipa"
+msgstr ".ipa herunterladen"
+
+msgid "Download & Install"
+msgstr "Herunterladen & Installieren"
+
+msgid "Obtain Free License"
+msgstr "Kostenlose Lizenz abrufen"
+
+msgid "Apple ID Login"
+msgstr "Apple-ID-Anmeldung"
+
+msgid "Email"
+msgstr "E-Mail"
+
+msgid "Password"
+msgstr "Passwort"
+
+msgid "2FA Code"
+msgstr "2FA-Code"
+
+msgid "Sign Out"
+msgstr "Abmelden"
+
+msgid "Bundle ID"
+msgstr "Bundle-ID"
+
+msgid "Version"
+msgstr "Version"
+
+msgid "Price"
+msgstr "Preis"
+
+msgid "Seller"
+msgstr "Anbieter"
+
+msgid "Free (App)"
+msgstr "Kostenlos"
+
+msgid "Upload File"
+msgstr "Datei hochladen"
+
+msgid "Download File"
+msgstr "Datei herunterladen"
+
+msgid "Create Backup"
+msgstr "Backup erstellen"
+
+msgid "Full Backup"
+msgstr "Vollständiges Backup"
+
+msgid "Incremental Backup"
+msgstr "Inkrementelles Backup"
+
+msgid "Backup Directory"
+msgstr "Backup-Ordner"
+
+msgid "Encryption Password"
+msgstr "Verschlüsselungspasswort"
+
+msgid "Extract Backup"
+msgstr "Backup extrahieren"
+
+msgid "Output Directory"
+msgstr "Zielordner"
+
+msgid "Contacts"
+msgstr "Kontakte"
+
+msgid "Messages"
+msgstr "Nachrichten"
+
+msgid "Call History"
+msgstr "Anrufliste"
+
+msgid "Notes"
+msgstr "Notizen"
+
+msgid "Encrypted Backup"
+msgstr "Verschlüsseltes Backup"
+
+msgid "Plain Backup"
+msgstr "Unverschlüsseltes Backup"
+
+msgid "Run Diagnostics"
+msgstr "Diagnose starten"
+
+msgid "Cable & Charger"
+msgstr "Kabel & Ladegerät"
+
+msgid "Transfer Speedtest"
+msgstr "Übertragungs-Speedtest"
+
+msgid "Upload Speed"
+msgstr "Upload-Geschwindigkeit"
+
+msgid "Download Speed"
+msgstr "Download-Geschwindigkeit"
+
+msgid "Signed Only"
+msgstr "Nur signierte"
+
+msgid "Download IPSW"
+msgstr "IPSW herunterladen"
+
+msgid "Update (Keep Data)"
+msgstr "Aktualisieren (Daten behalten)"
+
+msgid "Restore (Erase Device)"
+msgstr "Wiederherstellen (Gerät löschen)"
+
+msgid "Start Watching"
+msgstr "Überwachung starten"
+
+msgid "Stop Watching"
+msgstr "Überwachung stoppen"
+
+msgid "Unmount"
+msgstr "Aushängen"
+
+msgid "Find My"
+msgstr "Wo ist?"
+
+msgid "Drive"
+msgstr "Drive"
+
+msgid "Calendar"
+msgstr "Kalender"
+
+msgid "Reminders"
+msgstr "Erinnerungen"
+
+msgid "OK"
+msgstr "OK"
+
+msgid "Cancel"
+msgstr "Abbrechen"
+
+msgid "Yes"
+msgstr "Ja"
+
+msgid "No"
+msgstr "Nein"
+
+msgid "Close"
+msgstr "Schließen"
+
+msgid "Browse..."
+msgstr "Durchsuchen..."
+
+msgid "Apply"
+msgstr "Anwenden"
+
+msgid "Confirm"
+msgstr "Bestätigen"
+
+msgid "Warning"
+msgstr "Warnung"
+
+msgid "Error"
+msgstr "Fehler"
+
+msgid "Success"
+msgstr "Erfolg"
+
+msgid "Are you sure?"
+msgstr "Sind Sie sicher?"
+
+msgid "This action will erase all data on the device!"
+msgstr "Diese Aktion löscht alle Daten auf dem Gerät!"
+
+msgid "No device connected"
+msgstr "Kein Gerät verbunden"
+
+msgid "Please unlock your iPhone and tap Trust"
+msgstr "Bitte entsperren Sie Ihr iPhone und tippen Sie auf Vertrauen"
+
+msgid "Ready"
+msgstr "Bereit"
+
+msgid "Running..."
+msgstr "Wird ausgeführt..."
+
+msgid "Operation completed successfully"
+msgstr "Vorgang erfolgreich abgeschlossen"
+
+msgid "Operation failed"
+msgstr "Vorgang fehlgeschlagen"
+
+msgid "Cancelled by user"
+msgstr "Vom Benutzer abgebrochen"
+
+msgid "Tooling"
+msgstr "Werkzeuge"
+
+msgid "available"
+msgstr "verfügbar"
+
+msgid "missing"
+msgstr "fehlt"
