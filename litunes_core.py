@@ -329,7 +329,7 @@ class LiTunesBackend:
             )
         cmd = [bin_path]
         if udid:
-            cmd.extend(["--udid", udid])
+            cmd.extend(["--device", udid])
         cmd.extend(args)
         return run_streaming(cmd, on_output=on_output, cancel_event=cancel_event)
 
@@ -344,7 +344,16 @@ class LiTunesBackend:
     ) -> list[dict[str, Any]]:
         from litunes_apps import _list_apps_xml
 
-        apps = _list_apps_xml(udid=udid, network=network, app_type=app_type)
+        raw_type = "all" if app_type == "removable" else app_type
+        apps = _list_apps_xml(udid=udid, network=network, app_type=raw_type)
+        if app_type == "removable":
+            apps = [
+                a
+                for a in apps
+                if str(a.get("Path", "")).startswith(
+                    "/private/var/containers/Bundle/Application/"
+                )
+            ]
         if file_sharing_only:
             apps = [a for a in apps if a.get("UIFileSharingEnabled")]
         return sorted(

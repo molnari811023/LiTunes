@@ -50,7 +50,7 @@ def set_language(lang: str | None = None) -> str:
     _translation = gettext.translation(
         DOMAIN,
         localedir=str(LOCALE_DIR),
-        languages=[chosen],
+        languages=[chosen, "en"],
         fallback=True,
     )
     return _current_lang
