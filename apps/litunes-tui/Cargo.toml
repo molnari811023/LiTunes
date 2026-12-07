@@ -1,0 +1,21 @@
+[package]
+name = "litunes-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "litunes-tui"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+crossterm.workspace = true
+litunes-apps = { path = "../../crates/litunes-apps" }
+litunes-core = { path = "../../crates/litunes-core" }
+litunes-icloud = { path = "../../crates/litunes-icloud" }
+litunes-media = { path = "../../crates/litunes-media" }
+litunes-service = { path = "../../crates/litunes-service" }
+ratatui.workspace = true
+tokio.workspace = true

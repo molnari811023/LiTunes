@@ -1,7 +1,12 @@
+target/
+/src/
+/pkg/
 __pycache__/
 *.py[cod]
 backups/
 backup_extracted/
 pkg/src/
 pkg/pkg/
+python-pyicloud/src/
+python-pyicloud/pkg/
 *.log

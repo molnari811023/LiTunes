@@ -1,0 +1,1847 @@
+//! Interactive 2. Service & 4. iCloud panels for `litunes-tui` with sidebar focus switching (`Enter` / `b` / `Backspace`),
+//! live async diagnostics (`test-all`, `speedtest`, `cable`, `gallery`, `syslog`, `crashlogs`, `firmware-status`),
+//! and live iCloud + Find My (OSM street-level address & map PNG) actions.
+
+use litunes_core::Section;
+use litunes_icloud::{
+    DriveEntry, DriveListing, IcloudFetchReport, IcloudPhotoEntry, IcloudStorageInfo,
+    drive_delete, drive_download, drive_list, drive_push_paths, fetch_icloud, photo_delete,
+    photo_download, photos_list, photos_push_paths, play_findmy_sound, run_subcommand,
+    status as icloud_status, storage_info,
+};
+use litunes_service::{
+    CableInfo, GallerySummary, IpswRelease, PairCheckReport, SpeedtestReport, TestAllReport,
+    afc_speedtest, capture_syslog, crashlogs, download_ipsw_url_cancellable,
+    erase_device_factory_reset, export_backup_data, extract_backup, firmware_status,
+    inspect_backup_dir, list_ipsw_firmwares, pair_check, preview_wallpaper, read_cable_info,
+    read_gallery_summary, read_icon_layout, run_backup_restore_streaming, run_backup_streaming,
+    run_idevicerestore_streaming, run_test_all, search_ipsw_device_catalog, udev_rule,
+};
+use ratatui::{
+    Frame,
+    layout::{Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
+};
+use std::{
+    collections::BTreeSet,
+    path::PathBuf,
+    sync::{Arc, atomic::AtomicBool},
+};
+use tokio::sync::mpsc;
+
+#[derive(Debug)]
+pub enum ServiceAsyncMsg {
+    PairCheck(Result<PairCheckReport, String>),
+    Cable(Result<CableInfo, String>),
+    Gallery(Result<GallerySummary, String>),
+    TestAll(Result<TestAllReport, String>),
+    Speedtest(Result<SpeedtestReport, String>),
+    Syslog(Result<Vec<String>, String>),
+    Crashlogs(Result<String, String>),
+    Springboard(Result<String, String>),
+    Firmware {
+        model: String,
+        status: Result<String, String>,
+        releases: Result<Vec<IpswRelease>, String>,
+    },
+    FirmwareDlProgress {
+        downloaded: u64,
+        total: u64,
+    },
+    FirmwareDlDone(Result<String, String>),
+    BackupProgress(String),
+    ActionText(Result<String, String>),
+}
+
+pub const BACKUP_MENU_ITEMS: [(&str, Option<&str>, Option<&str>); 10] = [
+    ("💾 Start Incremental Backup (XDG_DOCUMENTS_DIR/iPhone_Backup)", None, None),
+    ("👤 Contacts (Contacts → VCF + CSV) — Extract + Export", Some("contacts"), Some("contacts")),
+    ("💬 Messages (Messages / SMS → CSV/JSON/TXT) — Extract + Export", Some("messages"), Some("messages")),
+    ("📞 Call History (Calls → CSV/JSON) — Extract + Export", Some("calls"), Some("calls")),
+    ("📝 Notes (Notes → TXT/JSON) — Extract + Export", Some("notes"), Some("notes")),
+    ("🎙️ Voice Memos (Voice Memos → .m4a) — Extract", Some("voicememos"), None),
+    ("💚 WhatsApp Database — Extract", Some("whatsapp"), None),
+    ("📦 All Categories (All → VCF/CSV/TXT/M4A) — Full Export", Some("all"), Some("all")),
+    ("♻️ Restore Backup (Restore → iPhone)", None, None),
+    ("⚠️ Factory Reset (Erase All Content & Settings)", None, None),
+];
+
+#[derive(Clone, Debug)]
+pub enum ServiceDangerKind {
+    RestoreBackup,
+    EraseDevice,
+    IpswFlash {
+        ipsw_path: PathBuf,
+        erase: bool,
+        version: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct ServiceDangerModal {
+    pub kind: ServiceDangerKind,
+    pub required_word: &'static str,
+    pub typed: String,
+    pub warning: String,
+}
+
+pub struct ServiceUiState {
+    pub focus_sidebar: bool,
+    pub busy_msg: Option<String>,
+    pub scroll: u16,
+    pub pair_info: Option<PairCheckReport>,
+    pub cable: Option<CableInfo>,
+    pub gallery: Option<GallerySummary>,
+    pub test_all: Option<TestAllReport>,
+    pub speedtest: Option<SpeedtestReport>,
+    pub syslog_lines: Vec<String>,
+    pub crashlogs_text: Option<String>,
+    pub springboard_text: Option<String>,
+    pub backup_text: Option<String>,
+    pub backup_ready: bool,
+    pub backup_idx: usize,
+    pub backup_password: Option<String>,
+    pub backup_password_prompt: Option<String>,
+    pub firmware_model: String,
+    pub firmware_status_text: Option<String>,
+    pub firmware_releases: Vec<IpswRelease>,
+    pub firmware_idx: usize,
+    pub firmware_model_prompt: Option<String>,
+    pub firmware_dl_cancel: Option<Arc<AtomicBool>>,
+    pub firmware_dl_status: Option<String>,
+    pub danger_modal: Option<ServiceDangerModal>,
+    pub last_action_note: Option<String>,
+}
+
+impl ServiceUiState {
+    pub fn new() -> Self {
+        Self {
+            focus_sidebar: true,
+            busy_msg: None,
+            scroll: 0,
+            pair_info: None,
+            cable: None,
+            gallery: None,
+            test_all: None,
+            speedtest: None,
+            syslog_lines: Vec::new(),
+            crashlogs_text: None,
+            springboard_text: None,
+            backup_text: None,
+            backup_ready: find_backup_source_dir(&documents_dir().join("iPhone_Backup"), None)
+                .is_some(),
+            backup_idx: 0,
+            backup_password: None,
+            backup_password_prompt: None,
+            firmware_model: "iPhone16,2".into(),
+            firmware_status_text: None,
+            firmware_releases: Vec::new(),
+            firmware_idx: 0,
+            firmware_model_prompt: None,
+            firmware_dl_cancel: None,
+            firmware_dl_status: None,
+            danger_modal: None,
+            last_action_note: None,
+        }
+    }
+
+    pub fn handle_async(&mut self, msg: ServiceAsyncMsg) -> Option<String> {
+        if !matches!(
+            msg,
+            ServiceAsyncMsg::FirmwareDlProgress { .. } | ServiceAsyncMsg::BackupProgress(_)
+        ) {
+            self.busy_msg = None;
+        }
+        match msg {
+            ServiceAsyncMsg::PairCheck(Ok(r)) => {
+                self.pair_info = Some(r);
+                Some("Pairing verified".into())
+            }
+            ServiceAsyncMsg::PairCheck(Err(e)) => Some(format!("Pair error: {e}")),
+            ServiceAsyncMsg::Cable(Ok(c)) => {
+                self.cable = Some(c);
+                Some("Cable diagnostics complete".into())
+            }
+            ServiceAsyncMsg::Cable(Err(e)) => Some(format!("Cable error: {e}")),
+            ServiceAsyncMsg::Gallery(Ok(g)) => {
+                self.gallery = Some(g);
+                Some("Gallery summary loaded".into())
+            }
+            ServiceAsyncMsg::Gallery(Err(e)) => Some(format!("Gallery error: {e}")),
+            ServiceAsyncMsg::TestAll(Ok(t)) => {
+                let s = format!("test-all: {}/{} OK", t.passed, t.total);
+                self.test_all = Some(t);
+                Some(s)
+            }
+            ServiceAsyncMsg::TestAll(Err(e)) => Some(format!("test-all error: {e}")),
+            ServiceAsyncMsg::Speedtest(Ok(sp)) => {
+                let s = format!("Speedtest: write {:.1} / read {:.1} MiB/s", sp.write_mib_s, sp.read_mib_s);
+                self.speedtest = Some(sp);
+                Some(s)
+            }
+            ServiceAsyncMsg::Speedtest(Err(e)) => Some(format!("Speedtest error: {e}")),
+            ServiceAsyncMsg::Syslog(Ok(lines)) => {
+                let n = lines.len();
+                self.syslog_lines = lines;
+                Some(format!("Syslog: {n} lines"))
+            }
+            ServiceAsyncMsg::Syslog(Err(e)) => Some(format!("Syslog error: {e}")),
+            ServiceAsyncMsg::Crashlogs(Ok(s)) => {
+                self.crashlogs_text = Some(s);
+                Some("Crashlogs loaded".into())
+            }
+            ServiceAsyncMsg::Crashlogs(Err(e)) => Some(format!("Crashlogs error: {e}")),
+            ServiceAsyncMsg::Springboard(Ok(s)) => {
+                self.springboard_text = Some(s);
+                Some("SpringBoard data loaded".into())
+            }
+            ServiceAsyncMsg::Springboard(Err(e)) => Some(format!("SpringBoard error: {e}")),
+            ServiceAsyncMsg::Firmware {
+                model,
+                status,
+                releases,
+            } => {
+                self.firmware_model = model.clone();
+                self.firmware_status_text = Some(status.unwrap_or_else(|e| format!("Error: {e}")));
+                match releases {
+                    Ok(list) => {
+                        let n = list.len();
+                        self.firmware_releases = list;
+                        self.firmware_idx = 0;
+                        Some(format!("IPSW ({model}): {n} signed releases"))
+                    }
+                    Err(e) => {
+                        self.firmware_releases.clear();
+                        Some(format!("IPSW search error ({model}): {e}"))
+                    }
+                }
+            }
+            ServiceAsyncMsg::FirmwareDlProgress { downloaded, total } => {
+                let dl_mb = downloaded as f64 / 1_048_576.0;
+                let msg = if total > 0 {
+                    let tot_gb = total as f64 / 1_073_741_824.0;
+                    let pct = (downloaded as f64 / total as f64) * 100.0;
+                    format!("Downloading: {dl_mb:.1} MB / {tot_gb:.2} GB ({pct:.1}%) — [c/Esc: Cancel]")
+                } else {
+                    format!("Downloading: {dl_mb:.1} MB — [c/Esc: Cancel]")
+                };
+                self.firmware_dl_status = Some(msg);
+                None
+            }
+            ServiceAsyncMsg::FirmwareDlDone(res) => {
+                self.firmware_dl_cancel = None;
+                match res {
+                    Ok(msg) => {
+                        self.firmware_dl_status = Some(msg.clone());
+                        Some(msg)
+                    }
+                    Err(e) => {
+                        self.firmware_dl_status = Some(e.clone());
+                        Some(e)
+                    }
+                }
+            }
+            ServiceAsyncMsg::BackupProgress(line) => {
+                self.busy_msg = Some(format!("Backup: {line}"));
+                self.backup_text = Some(format!("In progress:\n  {line}"));
+                None
+            }
+            ServiceAsyncMsg::ActionText(Ok(s)) => {
+                self.last_action_note = Some(s.clone());
+                self.backup_text = Some(s.clone());
+                self.backup_ready =
+                    find_backup_source_dir(&documents_dir().join("iPhone_Backup"), None).is_some();
+                Some(s)
+            }
+            ServiceAsyncMsg::ActionText(Err(e)) => {
+                let s = format!("Error: {e}");
+                self.last_action_note = Some(s.clone());
+                self.backup_text = Some(s.clone());
+                if (s.contains("titkosított") || s.to_lowercase().contains("encrypted"))
+                    && self.backup_password.is_none()
+                {
+                    self.backup_password_prompt = Some(String::new());
+                }
+                Some(s)
+            }
+        }
+    }
+}
+
+fn documents_dir() -> PathBuf {
+    if let Some(p) = std::env::var_os("XDG_DOCUMENTS_DIR") {
+        let pb = PathBuf::from(p);
+        if !pb.as_os_str().is_empty() {
+            return pb;
+        }
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let cfg = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"));
+    if let Ok(raw) = std::fs::read_to_string(cfg.join("user-dirs.dirs")) {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if let Some(val) = trimmed.strip_prefix("XDG_DOCUMENTS_DIR=") {
+                let unquoted = val.trim().trim_matches('"');
+                if let Some(rel) = unquoted.strip_prefix("$HOME/") {
+                    return home.join(rel);
+                }
+                if !unquoted.is_empty() {
+                    return PathBuf::from(unquoted);
+                }
+            }
+        }
+    }
+    let hu = home.join("Dokumentumok");
+    if hu.is_dir() {
+        return hu;
+    }
+    let en = home.join("Documents");
+    if en.is_dir() {
+        return en;
+    }
+    home
+}
+
+pub fn spawn_service_load(
+    udid: Option<String>,
+    sidebar_idx: usize,
+    tx: mpsc::UnboundedSender<ServiceAsyncMsg>,
+) {
+    match sidebar_idx {
+        0 => {
+            let u1 = udid.clone();
+            let tx1 = tx.clone();
+            tokio::spawn(async move {
+                let res = pair_check(u1.as_deref()).await.map_err(|e| format!("{e:#}"));
+                let _ = tx1.send(ServiceAsyncMsg::PairCheck(res));
+            });
+            tokio::spawn(async move {
+                let res = read_cable_info(udid.as_deref()).await.map_err(|e| format!("{e:#}"));
+                let _ = tx.send(ServiceAsyncMsg::Cable(res));
+            });
+        }
+        1 => {
+            let u1 = udid.clone();
+            let tx1 = tx.clone();
+            tokio::spawn(async move {
+                let res = read_gallery_summary(u1.as_deref()).await.map_err(|e| format!("{e:#}"));
+                let _ = tx1.send(ServiceAsyncMsg::Gallery(res));
+            });
+            tokio::spawn(async move {
+                let res = Ok(run_test_all(udid.as_deref()).await);
+                let _ = tx.send(ServiceAsyncMsg::TestAll(res));
+            });
+        }
+        2 => {
+            tokio::spawn(async move {
+                let out_png = std::env::temp_dir().join("litunes_tui_wallpaper.png");
+                let prev = preview_wallpaper(udid.as_deref(), litunes_service::PreviewMode::Auto, &out_png).await;
+                let lay = read_icon_layout(udid.as_deref()).await;
+                let res = match (prev, lay) {
+                    (Ok(p), Ok(l)) => Ok(format!(
+                        "Wallpaper preview saved: {} ({} B)\nSpringBoard pages: {}",
+                        p.output, p.bytes, l.page_count
+                    )),
+                    (Err(e), _) => Err(format!("{e:#}")),
+                    (_, Err(e)) => Err(format!("{e:#}")),
+                };
+                let _ = tx.send(ServiceAsyncMsg::Springboard(res));
+            });
+        }
+        3 => {
+            let u1 = udid.clone();
+            let tx1 = tx.clone();
+            tokio::spawn(async move {
+                let res = capture_syslog(u1.as_deref(), 40, None)
+                    .await
+                    .map(|s| s.lines)
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx1.send(ServiceAsyncMsg::Syslog(res));
+            });
+            tokio::spawn(async move {
+                let res = crashlogs(udid.as_deref(), None)
+                    .await
+                    .map(|c| format!("Crash reports ({} files):\n{}", c.count, c.files.join("\n")))
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(ServiceAsyncMsg::Crashlogs(res));
+            });
+        }
+        4 => {
+            let backup_base = documents_dir().join("iPhone_Backup");
+            let status_line = match find_backup_source_dir(&backup_base, udid.as_deref()) {
+                Some(dir) => {
+                    let info = inspect_backup_dir(&dir);
+                    format!(
+                        "Existing backup: {}\nManifest.db: {} | Info.plist: {} | Status.plist: {}",
+                        info.path,
+                        if info.has_manifest_db { "OK" } else { "-" },
+                        if info.has_info_plist { "OK" } else { "-" },
+                        if info.has_status_plist { "OK" } else { "-" }
+                    )
+                }
+                None => format!(
+                    "No backup found yet at: {}\nSelect item 1 (Start Incremental Backup) first.",
+                    backup_base.display()
+                ),
+            };
+            let udef = udev_rule();
+            let _ = tx.send(ServiceAsyncMsg::ActionText(Ok(format!(
+                "{status_line}\n\nLinux udev rule path: {}",
+                udef.target_file
+            ))));
+        }
+        _ => {
+            spawn_ipsw_search("iPhone16,2".into(), tx);
+        }
+    }
+}
+
+pub fn spawn_ipsw_search(query: String, tx: mpsc::UnboundedSender<ServiceAsyncMsg>) {
+    tokio::spawn(async move {
+        let q = query.trim().to_string();
+        let st = firmware_status()
+            .await
+            .map(|r| r.output)
+            .map_err(|e| format!("{e:#}"));
+        let resolved_model = if q.contains(',') && !q.contains(' ') {
+            q.clone()
+        } else {
+            match search_ipsw_device_catalog(&q).await {
+                Ok(matches) => matches
+                    .into_iter()
+                    .next()
+                    .map(|m| m.identifier)
+                    .unwrap_or_else(|| q.clone()),
+                Err(_) => q.clone(),
+            }
+        };
+        let rel = list_ipsw_firmwares(&resolved_model, true)
+            .await
+            .map(|c| c.firmwares)
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(ServiceAsyncMsg::Firmware {
+            model: resolved_model,
+            status: st,
+            releases: rel,
+        });
+    });
+}
+
+pub fn ipsw_download_dir() -> PathBuf {
+    std::env::var_os("XDG_DOWNLOAD_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Downloads")))
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("litunes_ipsw")
+}
+
+pub fn local_ipsw_path_for_url(url: &str) -> Option<PathBuf> {
+    let fname = url.split('/').next_back().filter(|s| !s.is_empty())?;
+    let p = ipsw_download_dir().join(fname);
+    p.is_file().then_some(p)
+}
+
+pub fn spawn_ipsw_download(
+    url: String,
+    cancel: Arc<AtomicBool>,
+    tx: mpsc::UnboundedSender<ServiceAsyncMsg>,
+) {
+    tokio::spawn(async move {
+        let dest_dir = ipsw_download_dir();
+        let mut last_sent = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap_or_else(std::time::Instant::now);
+        let tx_prog = tx.clone();
+        let res = download_ipsw_url_cancellable(&url, &dest_dir, cancel, move |dl, tot| {
+            if last_sent.elapsed() >= std::time::Duration::from_millis(200) {
+                last_sent = std::time::Instant::now();
+                let _ = tx_prog.send(ServiceAsyncMsg::FirmwareDlProgress {
+                    downloaded: dl,
+                    total: tot,
+                });
+            }
+        })
+        .await
+        .map(|p| format!("IPSW downloaded: {}", p.display()))
+        .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(ServiceAsyncMsg::FirmwareDlDone(res));
+    });
+}
+
+pub fn spawn_speedtest_action(udid: Option<String>, tx: mpsc::UnboundedSender<ServiceAsyncMsg>) {
+    tokio::spawn(async move {
+        let res = afc_speedtest(udid.as_deref(), 8)
+            .await
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(ServiceAsyncMsg::Speedtest(res));
+    });
+}
+
+pub fn spawn_backup_action(udid: Option<String>, tx: mpsc::UnboundedSender<ServiceAsyncMsg>) {
+    tokio::spawn(async move {
+        let dest = documents_dir().join("iPhone_Backup");
+        let tx_prog = tx.clone();
+        let res = run_backup_streaming(udid.as_deref(), &dest, false, move |line| {
+            let _ = tx_prog.send(ServiceAsyncMsg::BackupProgress(line));
+        })
+        .await
+        .map(|r| format!("Backup complete ({}):\n{}", dest.display(), r.output))
+        .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(ServiceAsyncMsg::ActionText(res));
+    });
+}
+
+fn find_backup_source_dir(base: &std::path::Path, udid: Option<&str>) -> Option<PathBuf> {
+    if inspect_backup_dir(base).has_manifest_db {
+        return Some(base.to_path_buf());
+    }
+    if let Some(u) = udid {
+        let candidate = base.join(u);
+        if inspect_backup_dir(&candidate).has_manifest_db {
+            return Some(candidate);
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(base) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_dir() && inspect_backup_dir(&p).has_manifest_db {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+pub fn spawn_backup_category_export(
+    udid: Option<String>,
+    category: &'static str,
+    export_kind: Option<&'static str>,
+    password: Option<String>,
+    tx: mpsc::UnboundedSender<ServiceAsyncMsg>,
+) {
+    tokio::spawn(async move {
+        let docs = documents_dir();
+        let backup_base = docs.join("iPhone_Backup");
+        let backup_dir = match find_backup_source_dir(&backup_base, udid.as_deref()) {
+            Some(dir) => dir,
+            None => {
+                let tx_prog = tx.clone();
+                if let Err(e) = run_backup_streaming(udid.as_deref(), &backup_base, false, move |line| {
+                    let _ = tx_prog.send(ServiceAsyncMsg::BackupProgress(line));
+                })
+                .await
+                {
+                    let _ = tx.send(ServiceAsyncMsg::ActionText(Err(format!(
+                        "Auto-backup failed ({}): {e:#}",
+                        backup_base.display()
+                    ))));
+                    return;
+                }
+                let Some(dir) = find_backup_source_dir(&backup_base, udid.as_deref()) else {
+                    let _ = tx.send(ServiceAsyncMsg::ActionText(Err(format!(
+                        "Backup finished, but Manifest.db not found at: {}",
+                        backup_base.display()
+                    ))));
+                    return;
+                };
+                dir
+            }
+        };
+
+        let export_dir = docs.join("iPhone_Backup_Export");
+        let extracted_dir = if export_kind.is_some() {
+            std::env::temp_dir().join("litunes_backup_extracted")
+        } else {
+            export_dir.clone()
+        };
+        let res = match extract_backup(
+            &backup_dir,
+            &extracted_dir,
+            Some(category),
+            password.as_deref(),
+        )
+        .await
+        {
+            Ok(ext_res) => {
+                if let Some(kind) = export_kind {
+                    match export_backup_data(kind, &extracted_dir, &export_dir).await {
+                        Ok(exp_res) => Ok(format!(
+                            "Exported to: {}\n{}\n\n{}",
+                            export_dir.display(),
+                            ext_res.output,
+                            exp_res.output
+                        )),
+                        Err(e) => Err(format!("Export error ({kind}): {e:#}")),
+                    }
+                } else {
+                    Ok(format!(
+                        "Category ({category}) saved to: {}\n{}",
+                        export_dir.display(),
+                        ext_res.output
+                    ))
+                }
+            }
+            Err(e) => Err(format!("Extraction error ({category}): {e:#}")),
+        };
+        let _ = tx.send(ServiceAsyncMsg::ActionText(res));
+    });
+}
+
+pub fn spawn_backup_restore_action(
+    udid: Option<String>,
+    password: Option<String>,
+    tx: mpsc::UnboundedSender<ServiceAsyncMsg>,
+) {
+    tokio::spawn(async move {
+        let backup_base = documents_dir().join("iPhone_Backup");
+        let Some(backup_dir) = find_backup_source_dir(&backup_base, udid.as_deref()) else {
+            let _ = tx.send(ServiceAsyncMsg::ActionText(Err(format!(
+                "No valid backup found at: {}",
+                backup_base.display()
+            ))));
+            return;
+        };
+        let tx_prog = tx.clone();
+        let res = run_backup_restore_streaming(
+            udid.as_deref(),
+            &backup_dir,
+            password.as_deref(),
+            true,
+            true,
+            move |line| {
+                let _ = tx_prog.send(ServiceAsyncMsg::BackupProgress(line));
+            },
+        )
+        .await
+        .map(|r| format!("Backup restore complete:\n{}", r.output))
+        .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(ServiceAsyncMsg::ActionText(res));
+    });
+}
+
+pub fn spawn_erase_device_action(udid: Option<String>, tx: mpsc::UnboundedSender<ServiceAsyncMsg>) {
+    tokio::spawn(async move {
+        let res = erase_device_factory_reset(udid.as_deref(), true)
+            .await
+            .map(|r| r.output)
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(ServiceAsyncMsg::ActionText(res));
+    });
+}
+
+pub fn spawn_ipsw_flash_action(
+    udid: Option<String>,
+    ipsw_path: PathBuf,
+    erase: bool,
+    tx: mpsc::UnboundedSender<ServiceAsyncMsg>,
+) {
+    tokio::spawn(async move {
+        let tx_prog = tx.clone();
+        let res = run_idevicerestore_streaming(udid.as_deref(), &ipsw_path, erase, move |line| {
+            let _ = tx_prog.send(ServiceAsyncMsg::BackupProgress(line));
+        })
+        .await
+        .map(|r| format!("iOS restore/update complete:\n{}", r.output))
+        .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(ServiceAsyncMsg::ActionText(res));
+    });
+}
+
+pub fn render_service_pane(
+    f: &mut Frame,
+    area: Rect,
+    sidebar_idx: usize,
+    battery: Option<&litunes_service::BatteryInfo>,
+    storage: Option<&litunes_service::StorageInfo>,
+    state: &ServiceUiState,
+) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(6), Constraint::Length(3)])
+        .split(area);
+
+    let title = Section::Service
+        .sidebar_items()
+        .get(sidebar_idx)
+        .map_or("Szerviz", |s| s.label);
+
+    let mut lines: Vec<String> = Vec::new();
+    match sidebar_idx {
+        0 => {
+            if let Some(p) = &state.pair_info {
+                lines.push(format!("Pairing ({}): {} ({})", p.udid, p.paired, p.message));
+            }
+            if let Some(b) = battery {
+                lines.push(format!(
+                    "Battery: {}% | cycles: {} | health: {:.1}% | temp: {:.1}°C",
+                    b.current_capacity.unwrap_or(0),
+                    b.cycle_count.unwrap_or(0),
+                    b.health_percent.unwrap_or(0.0),
+                    b.temperature_c.unwrap_or(0.0)
+                ));
+            }
+            if let Some(c) = &state.cable {
+                lines.push(format!(
+                    "Cable/Charger: {} ({} W, {} mV, {} mA)",
+                    c.description.as_deref().unwrap_or("-"),
+                    c.watts.unwrap_or(0),
+                    c.voltage_mv.unwrap_or(0),
+                    c.current_ma.unwrap_or(0)
+                ));
+            }
+            if lines.is_empty() {
+                lines.push("Press 'r' or Enter to load diagnostics.".into());
+            }
+        }
+        1 => {
+            if let Some(st) = storage {
+                let total = st.total_disk_capacity.unwrap_or(0) as f64 / 1e9;
+                let avail = st.total_data_available.unwrap_or(0) as f64 / 1e9;
+                lines.push(format!("Storage: {:.1} GB free / {:.1} GB", avail, total));
+            }
+            if let Some(g) = &state.gallery {
+                lines.push(format!("Gallery: {} assets ({} albums)", g.total_assets, g.album_count));
+            }
+            if let Some(sp) = &state.speedtest {
+                lines.push(format!(
+                    "AFC Speedtest ({} MB): write {:.2} MiB/s | read {:.2} MiB/s",
+                    sp.size_mb, sp.write_mib_s, sp.read_mib_s
+                ));
+            }
+            if let Some(ta) = &state.test_all {
+                lines.push(format!("\nService self-check ({}/{} OK):", ta.passed, ta.total));
+                for chk in &ta.checks {
+                    lines.push(format!("  [{}] {}: {}", if chk.ok { "OK" } else { "ERR" }, chk.name, chk.detail));
+                }
+            }
+            if lines.is_empty() {
+                lines.push("Press 'r' or 's' (AFC Speedtest) to run.".into());
+            }
+        }
+        2 => {
+            lines.push(
+                state
+                    .springboard_text
+                    .clone()
+                    .unwrap_or_else(|| "Press 'r' to read SpringBoard wallpaper & icon layout.".into()),
+            );
+        }
+        3 => {
+            if let Some(c) = &state.crashlogs_text {
+                lines.push(c.clone());
+                lines.push(String::new());
+            }
+            if !state.syslog_lines.is_empty() {
+                lines.push("=== Recent Syslog Lines ===".into());
+                for l in &state.syslog_lines {
+                    lines.push(l.clone());
+                }
+            } else {
+                lines.push("Press 'r' to load syslog + crashlogs.".into());
+            }
+        }
+        4 => {
+            let sub_chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(10), Constraint::Length(8)])
+                .split(chunks[0]);
+
+            let items: Vec<ListItem> = BACKUP_MENU_ITEMS
+                .iter()
+                .enumerate()
+                .map(|(idx, (label, _, _))| {
+                    let needs_backup = (1..=8).contains(&idx);
+                    if needs_backup && !state.backup_ready {
+                        ListItem::new(Line::from(Span::styled(
+                            format!("🔒 {label}  [Backup required first]"),
+                            Style::default().fg(Color::DarkGray),
+                        )))
+                    } else {
+                        ListItem::new(*label)
+                    }
+                })
+                .collect();
+            let mut ls = ListState::default();
+            ls.select(Some(state.backup_idx.min(items.len() - 1)));
+            let pw_badge = if state.backup_password.is_some() {
+                "Password: set"
+            } else {
+                "Password: none (press 'p' for encrypted)"
+            };
+            let list = List::new(items)
+                .block(Block::default().borders(Borders::ALL).title(format!(
+                    " Backup & Category Export ({pw_badge}) "
+                )))
+                .highlight_style(
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                );
+            f.render_stateful_widget(list, sub_chunks[0], &mut ls);
+
+            let info_text = state.backup_text.clone().unwrap_or_else(|| {
+                "Select an action (Enter: Run) — Contacts (.vcf), Messages, Calls, Notes, Voice Memos, WhatsApp".into()
+            });
+            f.render_widget(
+                Paragraph::new(info_text)
+                    .scroll((state.scroll, 0))
+                    .wrap(Wrap { trim: false })
+                    .block(Block::default().borders(Borders::ALL).title(" Status / Output ")),
+                sub_chunks[1],
+            );
+
+            if let Some(pw) = &state.backup_password_prompt {
+                let popup_w = area.width.min(54).max(32);
+                let popup = Rect {
+                    x: area.x + area.width.saturating_sub(popup_w) / 2,
+                    y: area.y + area.height.saturating_sub(7) / 2,
+                    width: popup_w,
+                    height: 7,
+                };
+                let masked: String = "*".repeat(pw.chars().count());
+                f.render_widget(Clear, popup);
+                f.render_widget(
+                    Paragraph::new(format!(
+                        "Encrypted iTunes backup password (empty = clear):\n\n> {masked}_\n\n[Enter: Save]   [Esc: Cancel]"
+                    ))
+                    .wrap(Wrap { trim: false })
+                    .block(
+                        Block::default()
+                            .borders(Borders::ALL)
+                            .border_style(Style::default().fg(Color::Yellow))
+                            .title(" Backup Password "),
+                    ),
+                    popup,
+                );
+            }
+        }
+        _ => {
+            let sub_chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(5), Constraint::Min(5)])
+                .split(chunks[0]);
+            let mut hdr_lines = vec![format!("Target model: {}", state.firmware_model)];
+            if let Some(fs) = &state.firmware_status_text {
+                hdr_lines.push(fs.lines().next().unwrap_or(fs).to_string());
+            }
+            if let Some(dl) = &state.firmware_dl_status {
+                hdr_lines.push(dl.clone());
+            }
+            f.render_widget(
+                Paragraph::new(hdr_lines.join("\n"))
+                    .wrap(Wrap { trim: false })
+                    .block(
+                        Block::default()
+                            .borders(Borders::ALL)
+                            .title(format!(" ipsw.me Search ({}) ", state.firmware_model)),
+                    ),
+                sub_chunks[0],
+            );
+
+            let items: Vec<ListItem> = if state.firmware_releases.is_empty() {
+                vec![ListItem::new(
+                    "Press 'f' to search a model (e.g. iPhone16,2 or iPhone 15 Pro) or 'r'!",
+                )]
+            } else {
+                state
+                    .firmware_releases
+                    .iter()
+                    .map(|r| {
+                        let gb = r.filesize as f64 / 1_073_741_824.0;
+                        let local_tag = if local_ipsw_path_for_url(&r.url).is_some() {
+                            "[LOCAL] "
+                        } else {
+                            ""
+                        };
+                        ListItem::new(format!(
+                            "✅ {local_tag}iOS {:<8}  [{:<8}]  {:>5.2} GB   {}",
+                            r.version, r.buildid, gb, r.url
+                        ))
+                    })
+                    .collect()
+            };
+            let mut ls = ListState::default();
+            if !state.firmware_releases.is_empty() {
+                ls.select(Some(
+                    state.firmware_idx.min(state.firmware_releases.len() - 1),
+                ));
+            }
+            let list = List::new(items)
+                .block(Block::default().borders(Borders::ALL).title(format!(
+                    " Signed IPSW Releases ({}) ",
+                    state.firmware_releases.len()
+                )))
+                .highlight_style(
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                );
+            f.render_stateful_widget(list, sub_chunks[1], &mut ls);
+
+            if let Some(prompt) = &state.firmware_model_prompt {
+                let popup_w = area.width.min(60).max(36);
+                let popup = Rect {
+                    x: area.x + area.width.saturating_sub(popup_w) / 2,
+                    y: area.y + area.height.saturating_sub(7) / 2,
+                    width: popup_w,
+                    height: 7,
+                };
+                f.render_widget(Clear, popup);
+                f.render_widget(
+                    Paragraph::new(format!(
+                        "Model identifier or name (e.g. iPhone16,2 / iPhone 15 Pro):\n\n> {prompt}_\n\n[Enter: Search]   [Esc: Cancel]"
+                    ))
+                    .wrap(Wrap { trim: false })
+                    .block(
+                        Block::default()
+                            .borders(Borders::ALL)
+                            .border_style(Style::default().fg(Color::Cyan))
+                            .title(" ipsw.me Model Search "),
+                    ),
+                    popup,
+                );
+            }
+        }
+    }
+
+    if sidebar_idx < 4 {
+        let p = Paragraph::new(lines.join("\n"))
+            .scroll((state.scroll, 0))
+            .wrap(Wrap { trim: false })
+            .block(Block::default().borders(Borders::ALL).title(format!(" {title} ")));
+        f.render_widget(p, chunks[0]);
+    }
+
+    let bar = if state.firmware_dl_cancel.is_some() {
+        Line::from(Span::styled(
+            " ⏳ IPSW download in progress...  [c / Esc: Cancel immediately] ",
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ))
+    } else if let Some(b) = &state.busy_msg {
+        Line::from(Span::styled(format!(" ⏳ {b} "), Style::default().fg(Color::Yellow)))
+    } else if state.focus_sidebar {
+        Line::from(vec![
+            Span::styled(" ↑↓/jk: Left sidebar  ", Style::default().fg(Color::Cyan)),
+            Span::styled("Enter: Enter / Load", Style::default().fg(Color::Green)),
+        ])
+    } else if sidebar_idx == 4 {
+        Line::from(vec![
+            Span::styled(" b: Sidebar  ", Style::default().fg(Color::Yellow)),
+            Span::styled("↑↓: Category  ", Style::default().fg(Color::Cyan)),
+            Span::styled("Enter: Run / Export  ", Style::default().fg(Color::Magenta)),
+            Span::styled("p: Backup password  ", Style::default().fg(Color::Yellow)),
+            Span::styled("r: Status", Style::default().fg(Color::Green)),
+        ])
+    } else if sidebar_idx >= 5 {
+        Line::from(vec![
+            Span::styled(" b: Sidebar  ", Style::default().fg(Color::Yellow)),
+            Span::styled("↑↓: Release  ", Style::default().fg(Color::Cyan)),
+            Span::styled("f / /: Model  ", Style::default().fg(Color::Green)),
+            Span::styled("Enter/d: Download  ", Style::default().fg(Color::Magenta)),
+            Span::styled("u: Update  ", Style::default().fg(Color::Yellow)),
+            Span::styled("e: Erase+Restore  ", Style::default().fg(Color::Red)),
+            Span::styled("r: Refresh", Style::default().fg(Color::Green)),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(" b/Bksp: Sidebar  ", Style::default().fg(Color::Yellow)),
+            Span::styled("↑↓: Scroll  ", Style::default().fg(Color::Cyan)),
+            Span::styled("r: Refresh  ", Style::default().fg(Color::Green)),
+            Span::styled("s: Speedtest  ", Style::default().fg(Color::Cyan)),
+            Span::styled("m: Start Backup", Style::default().fg(Color::Magenta)),
+        ])
+    };
+    f.render_widget(
+        Paragraph::new(bar).block(Block::default().borders(Borders::ALL).title(" Actions ")),
+        chunks[1],
+    );
+
+    if let Some(modal) = &state.danger_modal {
+        let popup_w = area.width.min(64).max(38);
+        let popup = Rect {
+            x: area.x + area.width.saturating_sub(popup_w) / 2,
+            y: area.y + area.height.saturating_sub(9) / 2,
+            width: popup_w,
+            height: 9,
+        };
+        f.render_widget(Clear, popup);
+        f.render_widget(
+            Paragraph::new(format!(
+                "{}\n\nType exactly: {}   →   > {}_\n\n[Enter: Execute]    [Esc: Cancel]",
+                modal.warning, modal.required_word, modal.typed
+            ))
+            .wrap(Wrap { trim: false })
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Red).add_modifier(Modifier::BOLD))
+                    .title(" ⚠️ Confirm Dangerous Action "),
+            ),
+            popup,
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IcloudViewPane {
+    Cloud,
+    Local,
+}
+
+#[derive(Clone, Debug)]
+pub struct IcloudLocalEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub is_parent: bool,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct DriveUploadTargetModal {
+    pub paths: Vec<PathBuf>,
+    pub options: Vec<String>,
+    pub selected_idx: usize,
+    pub custom_input: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub enum IcloudDeleteTarget {
+    Drive {
+        remote_path: String,
+        reload_dir: String,
+        label: String,
+    },
+    Photo {
+        id: String,
+        filename: String,
+    },
+}
+
+#[derive(Debug)]
+pub enum IcloudAsyncMsg {
+    StorageLoaded(Result<IcloudStorageInfo, String>),
+    FetchLoaded(Result<IcloudFetchReport, String>),
+    DriveLoaded(Result<DriveListing, String>),
+    DriveOpened(Result<String, String>),
+    DriveDeleted {
+        reload_dir: String,
+        res: Result<String, String>,
+    },
+    PhotosLoaded(Result<Vec<IcloudPhotoEntry>, String>),
+    PhotoDeleted(Result<String, String>),
+    UploadDone(Result<String, String>),
+    TextOutput {
+        kind: usize,
+        res: Result<String, String>,
+    },
+    ActionNote(Result<String, String>),
+}
+
+pub struct IcloudUiState {
+    pub focus_sidebar: bool,
+    pub busy_msg: Option<String>,
+    pub scroll: u16,
+    pub storage: Option<IcloudStorageInfo>,
+    pub fetch_report: Option<IcloudFetchReport>,
+    pub device_idx: usize,
+    pub drive_path: String,
+    pub drive_entries: Vec<DriveEntry>,
+    pub drive_idx: usize,
+    pub photos: Vec<IcloudPhotoEntry>,
+    pub photo_idx: usize,
+    pub confirm_delete: Option<IcloudDeleteTarget>,
+    pub upload_target_modal: Option<DriveUploadTargetModal>,
+    pub pane: IcloudViewPane,
+    pub local_dir: PathBuf,
+    pub local_entries: Vec<IcloudLocalEntry>,
+    pub local_idx: usize,
+    pub local_selected: BTreeSet<PathBuf>,
+    pub pim_text: Option<String>,
+}
+
+impl IcloudUiState {
+    pub fn new() -> Self {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let mut st = Self {
+            focus_sidebar: true,
+            busy_msg: None,
+            scroll: 0,
+            storage: None,
+            fetch_report: None,
+            device_idx: 0,
+            drive_path: "/".into(),
+            drive_entries: Vec::new(),
+            drive_idx: 0,
+            photos: Vec::new(),
+            photo_idx: 0,
+            confirm_delete: None,
+            upload_target_modal: None,
+            pane: IcloudViewPane::Cloud,
+            local_dir: home,
+            local_entries: Vec::new(),
+            local_idx: 0,
+            local_selected: BTreeSet::new(),
+            pim_text: None,
+        };
+        st.reload_local_dir();
+        st
+    }
+
+    pub fn reload_local_dir(&mut self) {
+        let mut entries = Vec::new();
+        if let Some(parent) = self.local_dir.parent() {
+            entries.push(IcloudLocalEntry {
+                name: "..".into(),
+                path: parent.to_path_buf(),
+                is_dir: true,
+                is_parent: true,
+                size: 0,
+            });
+        }
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&self.local_dir) {
+            for ent in rd.flatten() {
+                let path = ent.path();
+                let name = ent.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') {
+                    continue;
+                }
+                let Ok(meta) = ent.metadata() else {
+                    continue;
+                };
+                if meta.is_dir() {
+                    dirs.push(IcloudLocalEntry {
+                        name,
+                        path,
+                        is_dir: true,
+                        is_parent: false,
+                        size: 0,
+                    });
+                } else if meta.is_file() {
+                    files.push(IcloudLocalEntry {
+                        name,
+                        path,
+                        is_dir: false,
+                        is_parent: false,
+                        size: meta.len(),
+                    });
+                }
+            }
+        }
+        dirs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        entries.extend(dirs);
+        entries.extend(files);
+        self.local_entries = entries;
+        if self.local_idx >= self.local_entries.len() {
+            self.local_idx = 0;
+        }
+    }
+
+    pub fn toggle_local_select(&mut self) {
+        if let Some(ent) = self.local_entries.get(self.local_idx)
+            && !ent.is_parent
+        {
+            if !self.local_selected.remove(&ent.path) {
+                self.local_selected.insert(ent.path.clone());
+            }
+        }
+    }
+
+    pub fn toggle_local_select_all(&mut self) {
+        let selectable: Vec<PathBuf> = self
+            .local_entries
+            .iter()
+            .filter(|e| !e.is_parent)
+            .map(|e| e.path.clone())
+            .collect();
+        if selectable.is_empty() {
+            return;
+        }
+        let all_selected = selectable.iter().all(|p| self.local_selected.contains(p));
+        if all_selected {
+            for p in selectable {
+                self.local_selected.remove(&p);
+            }
+        } else {
+            for p in selectable {
+                self.local_selected.insert(p);
+            }
+        }
+    }
+
+    pub fn selected_or_current_local_paths(&self) -> Vec<PathBuf> {
+        if !self.local_selected.is_empty() {
+            return self.local_selected.iter().cloned().collect();
+        }
+        if let Some(ent) = self.local_entries.get(self.local_idx)
+            && !ent.is_parent
+        {
+            return vec![ent.path.clone()];
+        }
+        Vec::new()
+    }
+
+    pub fn handle_async(&mut self, msg: IcloudAsyncMsg) -> Option<String> {
+        self.busy_msg = None;
+        match msg {
+            IcloudAsyncMsg::StorageLoaded(Ok(st)) => {
+                self.storage = Some(st);
+                Some("iCloud storage loaded".into())
+            }
+            IcloudAsyncMsg::StorageLoaded(Err(e)) => Some(format!("iCloud storage error: {e}")),
+            IcloudAsyncMsg::FetchLoaded(Ok(rep)) => {
+                let n = rep.devices.len();
+                self.fetch_report = Some(rep);
+                self.device_idx = 0;
+                Some(format!("Find My + Address + Map updated ({n} devices)"))
+            }
+            IcloudAsyncMsg::FetchLoaded(Err(e)) => Some(format!("Find My error: {e}")),
+            IcloudAsyncMsg::DriveLoaded(Ok(listing)) => {
+                let n = listing.entries.len();
+                self.drive_path = listing.path;
+                self.drive_entries = listing.entries;
+                self.drive_idx = 0;
+                Some(format!("iCloud Drive: {} ({n} items)", self.drive_path))
+            }
+            IcloudAsyncMsg::DriveLoaded(Err(e)) => Some(format!("iCloud Drive error: {e}")),
+            IcloudAsyncMsg::DriveOpened(Ok(msg)) => Some(msg),
+            IcloudAsyncMsg::DriveOpened(Err(e)) => Some(format!("Open error: {e}")),
+            IcloudAsyncMsg::DriveDeleted { reload_dir: _, res } => match res {
+                Ok(s) => Some(s),
+                Err(e) => Some(format!("Delete error: {e}")),
+            },
+            IcloudAsyncMsg::PhotosLoaded(Ok(items)) => {
+                let n = items.len();
+                self.photos = items;
+                self.photo_idx = 0;
+                Some(format!("iCloud Photos loaded ({n} items)"))
+            }
+            IcloudAsyncMsg::PhotosLoaded(Err(e)) => Some(format!("Photos error: {e}")),
+            IcloudAsyncMsg::PhotoDeleted(Ok(s)) => Some(s),
+            IcloudAsyncMsg::PhotoDeleted(Err(e)) => Some(format!("Photo delete error: {e}")),
+            IcloudAsyncMsg::UploadDone(Ok(s)) => {
+                self.local_selected.clear();
+                Some(s)
+            }
+            IcloudAsyncMsg::UploadDone(Err(e)) => Some(format!("Upload error: {e}")),
+            IcloudAsyncMsg::TextOutput { kind: _, res } => match res {
+                Ok(txt) => {
+                    self.pim_text = Some(txt);
+                    Some("iCloud data loaded".into())
+                }
+                Err(e) => Some(format!("iCloud error: {e}")),
+            },
+            IcloudAsyncMsg::ActionNote(Ok(s)) => Some(s),
+            IcloudAsyncMsg::ActionNote(Err(e)) => Some(format!("iCloud error: {e}")),
+        }
+    }
+}
+
+pub fn spawn_drive_ls(path: String, tx: mpsc::UnboundedSender<IcloudAsyncMsg>) {
+    let tx_sto = tx.clone();
+    tokio::spawn(async move {
+        if let Ok(sto) = storage_info(None).await {
+            let _ = tx_sto.send(IcloudAsyncMsg::StorageLoaded(Ok(sto)));
+        }
+    });
+    tokio::spawn(async move {
+        let res = drive_list(None, &path).await.map_err(|e| format!("{e:#}"));
+        let _ = tx.send(IcloudAsyncMsg::DriveLoaded(res));
+    });
+}
+
+fn open_with_xdg(path: &std::path::Path) -> String {
+    match std::process::Command::new("xdg-open")
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(_) => format!("Downloaded and opened: {}", path.display()),
+        Err(e) => format!("Downloaded to: {} (xdg-open error: {e})", path.display()),
+    }
+}
+
+pub fn spawn_drive_open(
+    remote_path: String,
+    file_name: String,
+    tx: mpsc::UnboundedSender<IcloudAsyncMsg>,
+) {
+    tokio::spawn(async move {
+        let safe_name = file_name.replace(['/', '\\'], "_");
+        let dest = std::env::temp_dir()
+            .join("litunes_icloud_drive")
+            .join(safe_name);
+        let res = drive_download(None, &remote_path, &dest)
+            .await
+            .map(|p| open_with_xdg(&p))
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(IcloudAsyncMsg::DriveOpened(res));
+    });
+}
+
+pub fn spawn_drive_delete(
+    remote_path: String,
+    reload_dir: String,
+    tx: mpsc::UnboundedSender<IcloudAsyncMsg>,
+) {
+    tokio::spawn(async move {
+        let res = drive_delete(None, &remote_path, true)
+            .await
+            .map_err(|e| format!("{e:#}"));
+        let ok = res.is_ok();
+        let _ = tx.send(IcloudAsyncMsg::DriveDeleted {
+            reload_dir: reload_dir.clone(),
+            res,
+        });
+        if ok {
+            let ls_res = drive_list(None, &reload_dir)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(IcloudAsyncMsg::DriveLoaded(ls_res));
+        }
+    });
+}
+
+pub fn spawn_photo_open(
+    photo_id: String,
+    filename: String,
+    tx: mpsc::UnboundedSender<IcloudAsyncMsg>,
+) {
+    tokio::spawn(async move {
+        let safe_name = filename.replace(['/', '\\'], "_");
+        let dest = std::env::temp_dir()
+            .join("litunes_icloud_photos")
+            .join(safe_name);
+        let res = photo_download(None, &photo_id, &dest)
+            .await
+            .map(|p| open_with_xdg(&p))
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(IcloudAsyncMsg::DriveOpened(res));
+    });
+}
+
+pub fn spawn_photo_delete(photo_id: String, tx: mpsc::UnboundedSender<IcloudAsyncMsg>) {
+    tokio::spawn(async move {
+        let res = photo_delete(None, &photo_id, true)
+            .await
+            .map_err(|e| format!("{e:#}"));
+        let ok = res.is_ok();
+        let _ = tx.send(IcloudAsyncMsg::PhotoDeleted(res));
+        if ok {
+            let list_res = photos_list(None, 30).await.map_err(|e| format!("{e:#}"));
+            let _ = tx.send(IcloudAsyncMsg::PhotosLoaded(list_res));
+        }
+    });
+}
+
+pub fn spawn_drive_upload(
+    paths: Vec<PathBuf>,
+    remote_dir: String,
+    tx: mpsc::UnboundedSender<IcloudAsyncMsg>,
+) {
+    tokio::spawn(async move {
+        let res = drive_push_paths(None, &paths, &remote_dir)
+            .await
+            .map_err(|e| format!("{e:#}"));
+        let ok = res.is_ok();
+        let _ = tx.send(IcloudAsyncMsg::UploadDone(res));
+        if ok {
+            let ls_res = drive_list(None, &remote_dir)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(IcloudAsyncMsg::DriveLoaded(ls_res));
+        }
+    });
+}
+
+pub fn spawn_photos_upload(paths: Vec<PathBuf>, tx: mpsc::UnboundedSender<IcloudAsyncMsg>) {
+    tokio::spawn(async move {
+        let res = photos_push_paths(None, &paths)
+            .await
+            .map_err(|e| format!("{e:#}"));
+        let ok = res.is_ok();
+        let _ = tx.send(IcloudAsyncMsg::UploadDone(res));
+        if ok {
+            let list_res = photos_list(None, 30).await.map_err(|e| format!("{e:#}"));
+            let _ = tx.send(IcloudAsyncMsg::PhotosLoaded(list_res));
+        }
+    });
+}
+
+pub fn spawn_icloud_load(sidebar_idx: usize, force_map: bool, tx: mpsc::UnboundedSender<IcloudAsyncMsg>) {
+    match sidebar_idx {
+        0 => {
+            tokio::spawn(async move {
+                let res = storage_info(None).await.map_err(|e| format!("{e:#}"));
+                let _ = tx.send(IcloudAsyncMsg::StorageLoaded(res));
+            });
+        }
+        1 => {
+            tokio::spawn(async move {
+                let map_out = std::env::temp_dir().join("litunes_iphone_map.png");
+                let res = fetch_icloud(None, force_map, Some(&map_out), 16, None)
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(IcloudAsyncMsg::FetchLoaded(res));
+            });
+        }
+        2 => {
+            spawn_drive_ls("/".into(), tx);
+        }
+        3 => {
+            tokio::spawn(async move {
+                let res = photos_list(None, 30)
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(IcloudAsyncMsg::PhotosLoaded(res));
+            });
+        }
+        _ => {
+            tokio::spawn(async move {
+                let cal_args = vec!["--days".to_string(), "14".to_string()];
+                let (ct, ca, re) = tokio::join!(
+                    run_subcommand(None, "contacts", &[]),
+                    run_subcommand(None, "calendar", &cal_args),
+                    run_subcommand(None, "reminders", &[]),
+                );
+                let mut parts = Vec::new();
+                for (label, res) in [("Contacts", ct), ("Calendar", ca), ("Reminders", re)] {
+                    match res {
+                        Ok(out) => parts.push(out.output),
+                        Err(e) => parts.push(format!("{label} error: {e:#}")),
+                    }
+                }
+                let _ = tx.send(IcloudAsyncMsg::TextOutput {
+                    kind: 4,
+                    res: Ok(parts.join("\n\n")),
+                });
+            });
+        }
+    }
+}
+
+pub fn spawn_icloud_sound(device_idx: usize, tx: mpsc::UnboundedSender<IcloudAsyncMsg>) {
+    tokio::spawn(async move {
+        let res = play_findmy_sound(None, device_idx, true)
+            .await
+            .map(|o| o.output)
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(IcloudAsyncMsg::ActionNote(res));
+    });
+}
+
+pub fn render_icloud_pane(f: &mut Frame, area: Rect, sidebar_idx: usize, state: &IcloudUiState) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(6), Constraint::Length(3)])
+        .split(area);
+
+    let title = Section::Icloud
+        .sidebar_items()
+        .get(sidebar_idx)
+        .map_or("iCloud", |s| s.label);
+
+    if sidebar_idx == 1 {
+        if let Some(rep) = &state.fetch_report {
+            let items: Vec<ListItem> = rep
+                .devices
+                .iter()
+                .map(|d| {
+                    let bat = d
+                        .battery_percent
+                        .map_or("?".into(), |b| format!("{b}%"));
+                    let full_addr = d
+                        .address
+                        .as_ref()
+                        .map(|a| {
+                            let mut parts = Vec::new();
+                            if let Some(s) = &a.street_full {
+                                parts.push(s.clone());
+                            } else if let Some(s) = &a.short {
+                                parts.push(s.clone());
+                            }
+                            let city_part = match (&a.postcode, &a.city) {
+                                (Some(pc), Some(c)) => Some(format!("{pc} {c}")),
+                                (None, Some(c)) => Some(c.clone()),
+                                _ => None,
+                            };
+                            if let Some(cp) = city_part {
+                                parts.push(cp);
+                            }
+                            if let Some(country) = &a.country {
+                                parts.push(country.clone());
+                            }
+                            if parts.is_empty() {
+                                a.display_name
+                                    .clone()
+                                    .unwrap_or_else(|| "No address data".into())
+                            } else {
+                                parts.join(", ")
+                            }
+                        })
+                        .unwrap_or_else(|| "No GPS data".into());
+                    let gps_line = match (d.latitude, d.longitude) {
+                        (Some(lat), Some(lon)) => {
+                            let acc = d
+                                .accuracy
+                                .map_or(String::new(), |m| format!("  (±{m:.0} m)"));
+                            let ptype = d
+                                .position_type
+                                .as_deref()
+                                .map(|t| format!("  [{t}]"))
+                                .unwrap_or_default();
+                            format!("   GPS: {lat:.5}, {lon:.5}{acc}{ptype}")
+                        }
+                        _ => "   GPS: -".into(),
+                    };
+                    ListItem::new(vec![
+                        Line::from(Span::styled(
+                            format!("{} ({})  •  Battery: {}", d.name, d.model, bat),
+                            Style::default().add_modifier(Modifier::BOLD),
+                        )),
+                        Line::from(format!("   Address: {full_addr}")),
+                        Line::from(Span::styled(
+                            gps_line,
+                            Style::default().fg(Color::DarkGray),
+                        )),
+                        Line::from(""),
+                    ])
+                })
+                .collect();
+            let mut ls = ListState::default();
+            if !items.is_empty() {
+                ls.select(Some(state.device_idx.min(items.len() - 1)));
+            }
+            let list = List::new(items)
+                .block(Block::default().borders(Borders::ALL).title(" Find My Devices + Street Address "))
+                .highlight_style(
+                    Style::default().fg(Color::Black).bg(Color::Green).add_modifier(Modifier::BOLD),
+                );
+            f.render_stateful_widget(list, chunks[0], &mut ls);
+        } else {
+            f.render_widget(
+                Paragraph::new("Press 'r' or Enter to fetch Find My + Nominatim address + OSM map.")
+                    .block(Block::default().borders(Borders::ALL).title(format!(" {title} "))),
+                chunks[0],
+            );
+        }
+    } else if (sidebar_idx == 2 || sidebar_idx == 3) && state.pane == IcloudViewPane::Local {
+        let items: Vec<ListItem> = state
+            .local_entries
+            .iter()
+            .map(|e| {
+                if e.is_parent {
+                    ListItem::new("    📁 .. (Parent folder)")
+                } else {
+                    let mark = if state.local_selected.contains(&e.path) {
+                        "[✓]"
+                    } else {
+                        "[ ]"
+                    };
+                    if e.is_dir {
+                        ListItem::new(format!("{mark} 📁 {}/", e.name))
+                    } else {
+                        let sz = if e.size >= 1_048_576 {
+                            format!("{:.2} MB", e.size as f64 / 1_048_576.0)
+                        } else if e.size >= 1024 {
+                            format!("{:.1} KB", e.size as f64 / 1024.0)
+                        } else {
+                            format!("{} B", e.size)
+                        };
+                        ListItem::new(format!("{mark} 📄 {} ({sz})", e.name))
+                    }
+                }
+            })
+            .collect();
+        let mut ls = ListState::default();
+        if !items.is_empty() {
+            ls.select(Some(state.local_idx.min(items.len() - 1)));
+        }
+        let target_label = if sidebar_idx == 2 {
+            format!("iCloud Drive: {}", state.drive_path)
+        } else {
+            "iCloud Photos".into()
+        };
+        let list = List::new(items)
+            .block(Block::default().borders(Borders::ALL).title(format!(
+                " Local Files: {}  →  {}  ({} selected) ",
+                state.local_dir.display(),
+                target_label,
+                state.local_selected.len()
+            )))
+            .highlight_style(
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            );
+        f.render_stateful_widget(list, chunks[0], &mut ls);
+    } else if sidebar_idx == 2 {
+        let mut items: Vec<ListItem> = Vec::new();
+        if state.drive_path != "/" {
+            items.push(ListItem::new("📁 .. (Parent folder)"));
+        }
+        for e in &state.drive_entries {
+            if e.kind == "folder" || e.kind == "app_library" {
+                items.push(ListItem::new(format!("📁 {}/", e.name)));
+            } else {
+                let sz = e.size.map_or_else(String::new, |b| {
+                    if b >= 1_048_576 {
+                        format!(" ({:.2} MB)", b as f64 / 1_048_576.0)
+                    } else if b >= 1024 {
+                        format!(" ({:.1} KB)", b as f64 / 1024.0)
+                    } else {
+                        format!(" ({b} B)")
+                    }
+                });
+                items.push(ListItem::new(format!("📄 {}{}", e.name, sz)));
+            }
+        }
+        if items.is_empty() {
+            items.push(ListItem::new("(Empty folder or press 'r' to refresh)"));
+        }
+        let mut ls = ListState::default();
+        ls.select(Some(state.drive_idx.min(items.len() - 1)));
+        let storage_suffix = state.storage.as_ref().map_or_else(String::new, |sto| {
+            const GIB: f64 = 1_073_741_824.0;
+            format!(
+                " | {:.2} / {:.2} GB ({:.2} GB free)",
+                sto.used_bytes as f64 / GIB,
+                sto.total_bytes as f64 / GIB,
+                sto.available_bytes as f64 / GIB,
+            )
+        });
+        let list = List::new(items)
+            .block(Block::default().borders(Borders::ALL).title(format!(
+                " iCloud Drive: {} ({} items){} ",
+                state.drive_path,
+                state.drive_entries.len(),
+                storage_suffix
+            )))
+            .highlight_style(
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            );
+        f.render_stateful_widget(list, chunks[0], &mut ls);
+    } else if sidebar_idx == 3 {
+        let items: Vec<ListItem> = if state.photos.is_empty() {
+            vec![ListItem::new("Press 'r' to list recent iCloud Photos.")]
+        } else {
+            state
+                .photos
+                .iter()
+                .map(|p| {
+                    let sz = if p.size >= 1_048_576 {
+                        format!("{:.2} MB", p.size as f64 / 1_048_576.0)
+                    } else if p.size >= 1024 {
+                        format!("{:.1} KB", p.size as f64 / 1024.0)
+                    } else {
+                        format!("{} B", p.size)
+                    };
+                    let date_short = p.created.get(..19).unwrap_or(&p.created);
+                    let icon = if p.item_type == "movie" { "🎬" } else { "🖼" };
+                    ListItem::new(format!("{icon} {:<28}  {:>9}  {}", p.filename, sz, date_short))
+                })
+                .collect()
+        };
+        let mut ls = ListState::default();
+        if !state.photos.is_empty() {
+            ls.select(Some(state.photo_idx.min(state.photos.len() - 1)));
+        }
+        let list = List::new(items)
+            .block(Block::default().borders(Borders::ALL).title(format!(
+                " iCloud Photos ({} items) ",
+                state.photos.len()
+            )))
+            .highlight_style(
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            );
+        f.render_stateful_widget(list, chunks[0], &mut ls);
+    } else {
+        let text = match sidebar_idx {
+            0 => {
+                let st = icloud_status();
+                let mut s = format!(
+                    "Account status: {}\nApple ID: {}\nCookie directory: {}",
+                    if st.signed_in { "Signed in" } else { "Not signed in" },
+                    st.apple_id.as_deref().unwrap_or("-"),
+                    st.conky_cookie_dir
+                );
+                if !st.signed_in {
+                    s.push_str("\n\nTo sign in from terminal:\n  litunes icloud login\n  (or: icloud auth login)");
+                }
+                if let Some(sto) = &state.storage {
+                    const GIB: f64 = 1_073_741_824.0;
+                    s.push_str(&format!(
+                        "\n\nStorage: {:.2} GB used / {:.2} GB ({:.2} GB free)",
+                        sto.used_bytes as f64 / GIB,
+                        sto.total_bytes as f64 / GIB,
+                        sto.available_bytes as f64 / GIB
+                    ));
+                }
+                s
+            }
+            _ => state
+                .pim_text
+                .clone()
+                .unwrap_or_else(|| "Press 'r' to fetch Contacts + Calendar + Reminders.".into()),
+        };
+        f.render_widget(
+            Paragraph::new(text)
+                .scroll((state.scroll, 0))
+                .wrap(Wrap { trim: false })
+                .block(Block::default().borders(Borders::ALL).title(format!(" {title} "))),
+            chunks[0],
+        );
+    }
+
+    let bar = if let Some(b) = &state.busy_msg {
+        Line::from(Span::styled(format!(" ⏳ {b} "), Style::default().fg(Color::Yellow)))
+    } else if state.focus_sidebar {
+        Line::from(vec![
+            Span::styled(" ↑↓/jk: Left sidebar  ", Style::default().fg(Color::Cyan)),
+            Span::styled("Enter: Enter / Load", Style::default().fg(Color::Green)),
+        ])
+    } else {
+        let mut spans = vec![
+            Span::styled(" b: Sidebar  ", Style::default().fg(Color::Yellow)),
+            Span::styled("↑↓: List/Scroll  ", Style::default().fg(Color::Cyan)),
+            Span::styled("r: Refresh  ", Style::default().fg(Color::Green)),
+        ];
+        if sidebar_idx == 1 {
+            spans.push(Span::styled("p: Play Sound (Find My)", Style::default().fg(Color::Red)));
+        } else if (sidebar_idx == 2 || sidebar_idx == 3) && state.pane == IcloudViewPane::Local {
+            spans.clear();
+            spans.push(Span::styled(" v: iCloud view  ", Style::default().fg(Color::Cyan)));
+            spans.push(Span::styled("Space: Select  a: All  ", Style::default().fg(Color::Green)));
+            spans.push(Span::styled("Enter: Folder  ", Style::default().fg(Color::Yellow)));
+            spans.push(Span::styled(
+                format!("u: Upload ({})  ", state.local_selected.len()),
+                Style::default().fg(Color::Magenta),
+            ));
+            spans.push(Span::styled("b: Sidebar", Style::default().fg(Color::DarkGray)));
+        } else if sidebar_idx == 2 {
+            spans.push(Span::styled("v: Local files  ", Style::default().fg(Color::Cyan)));
+            spans.push(Span::styled("Enter: Open  ", Style::default().fg(Color::Magenta)));
+            spans.push(Span::styled("x/Del: Delete  ", Style::default().fg(Color::Red)));
+            spans.push(Span::styled("Bksp/←: Parent", Style::default().fg(Color::Yellow)));
+        } else if sidebar_idx == 3 {
+            spans.push(Span::styled("v: Local files  ", Style::default().fg(Color::Cyan)));
+            spans.push(Span::styled("Enter: Open (xdg-open)  ", Style::default().fg(Color::Magenta)));
+            spans.push(Span::styled("x/Del: Delete", Style::default().fg(Color::Red)));
+        }
+        Line::from(spans)
+    };
+    f.render_widget(
+        Paragraph::new(bar).block(Block::default().borders(Borders::ALL).title(" Actions ")),
+        chunks[1],
+    );
+
+    if let Some(modal) = &state.upload_target_modal {
+        let popup_w = area.width.min(64).max(38);
+        let popup_h = if modal.custom_input.is_some() {
+            8
+        } else {
+            (modal.options.len() as u16 + 6).clamp(8, 16)
+        };
+        let popup = Rect {
+            x: area.x + area.width.saturating_sub(popup_w) / 2,
+            y: area.y + area.height.saturating_sub(popup_h) / 2,
+            width: popup_w,
+            height: popup_h,
+        };
+        f.render_widget(Clear, popup);
+        if let Some(input) = &modal.custom_input {
+            f.render_widget(
+                Paragraph::new(format!(
+                    "Target folder path in iCloud Drive:\n(created automatically if missing)\n\n> {input}_\n\n[Enter: Upload]   [Esc: Back]"
+                ))
+                .wrap(Wrap { trim: false })
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(Color::Cyan))
+                        .title(format!(" New / Custom Folder ({} items) ", modal.paths.len())),
+                ),
+                popup,
+            );
+        } else {
+            let items: Vec<ListItem> = modal
+                .options
+                .iter()
+                .map(|opt| ListItem::new(format!("📁 {opt}")))
+                .collect();
+            let mut ls = ListState::default();
+            if !items.is_empty() {
+                ls.select(Some(modal.selected_idx.min(items.len() - 1)));
+            }
+            let list = List::new(items)
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(Color::Cyan))
+                        .title(format!(
+                            " Select Target Folder ({} items) — Enter: OK | n: New | Esc: Cancel ",
+                            modal.paths.len()
+                        )),
+                )
+                .highlight_style(
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                );
+            f.render_stateful_widget(list, popup, &mut ls);
+        }
+    }
+
+    if let Some(target) = &state.confirm_delete {
+        let label = match target {
+            IcloudDeleteTarget::Drive { label, .. } => format!("iCloud Drive item:\n{label}"),
+            IcloudDeleteTarget::Photo { filename, .. } => format!("iCloud photo/video:\n{filename}"),
+        };
+        let popup_w = area.width.min(56).max(34);
+        let popup_h = 7;
+        let popup = Rect {
+            x: area.x + area.width.saturating_sub(popup_w) / 2,
+            y: area.y + area.height.saturating_sub(popup_h) / 2,
+            width: popup_w,
+            height: popup_h,
+        };
+        f.render_widget(Clear, popup);
+        f.render_widget(
+            Paragraph::new(format!(
+                "Move to Trash (Recently Deleted)?\n\n{label}\n\n[Enter / y: Delete]    [Esc / n: Cancel]"
+            ))
+            .wrap(Wrap { trim: false })
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Red))
+                    .title(" Confirm Delete "),
+            ),
+            popup,
+        );
+    }
+}

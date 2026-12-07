@@ -1,0 +1,1543 @@
+//! Single-panel Media File Manager for `litunes-tui` with full-width Local <-> iPhone quick-switch (`v`),
+//! hierarchical iPhone browsing (Categories -> Music Artists -> Albums -> Tracks, Audiobook/Podcast Groups, App Documents folders),
+//! multi-select (`Space`/`a`) + folder/artist/album/multi-file download (`d`) into `XDG_DOCUMENTS_DIR/iPhone_<Category|App>`,
+//! Smart Send dialog (unified sync + App Documents targets + ID3 tag warnings),
+//! capability-aware metadata/artwork editing (`e` / `c`), and delete (`x`).
+
+use litunes_apps::InstalledApp;
+use litunes_core::Section;
+use litunes_media::{
+    GroupedMediaListing, MediaEditPatch, MediaKind, MusicLibrary, PhoneBrowseItem,
+    PhoneItemCapabilities, SmartSendAssignment, SmartSendPlan, browse_app_documents,
+    browse_phone_category, edit_media_item, execute_smart_send, list_app_documents,
+    list_audiobooks, list_file_sharing_apps, list_music, list_podcasts, plan_smart_send,
+    pull_afc_file, pull_app_document, remove_app_document, remove_dcim_gphoto2,
+    remove_media_items,
+};
+use ratatui::{
+    Frame,
+    layout::{Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
+};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use tokio::sync::mpsc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaViewPane {
+    Local,
+    Phone,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PhoneLevel {
+    Categories,
+    MusicArtists,
+    MusicAlbums { artist: String },
+    MusicTracks { artist: String, album: String },
+    GroupedCollections { kind: MediaKind },
+    GroupedItems { kind: MediaKind, album: String },
+    AppDocsApps,
+    AppDocsFiles { bundle_id: String, dir: Option<String> },
+    CategoryItems { kind: MediaKind },
+}
+
+#[derive(Clone, Debug)]
+pub struct LocalEntry {
+    pub path: PathBuf,
+    pub name: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+}
+
+#[derive(Clone, Debug)]
+pub enum MediaModal {
+    None,
+    SmartSend {
+        plan: SmartSendPlan,
+        group_idx: usize,
+        selected_options: Vec<usize>,
+        album_input: String,
+        artist_input: String,
+        editing_field: Option<u8>,
+    },
+    ConfirmDelete {
+        item: PhoneBrowseItem,
+        kind: MediaKind,
+        app_bundle: Option<String>,
+    },
+}
+
+#[derive(Debug)]
+pub enum MediaAsyncMsg {
+    SmartPlanReady(Result<SmartSendPlan, String>),
+    SmartSendDone(Result<String, String>),
+    MusicLoaded(Result<MusicLibrary, String>),
+    GroupedLoaded {
+        kind: MediaKind,
+        listing: Result<GroupedMediaListing, String>,
+    },
+    PhoneLoaded {
+        category_label: String,
+        kind: MediaKind,
+        app_bundle: Option<String>,
+        app_dir: Option<String>,
+        items: Result<Vec<PhoneBrowseItem>, String>,
+    },
+    AppDocsAppsLoaded(Result<Vec<InstalledApp>, String>),
+    ActionDone {
+        msg: Result<String, String>,
+        refresh_after: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum DownloadEntry {
+    AfcFile {
+        afc_path: String,
+        rel_dest: PathBuf,
+    },
+    BookItem {
+        id: String,
+        rel_dest: PathBuf,
+    },
+    AppDocFile {
+        bundle_id: String,
+        remote_path: String,
+        rel_dest: PathBuf,
+    },
+    AppDocDir {
+        bundle_id: String,
+        remote_dir: String,
+        rel_dest_prefix: PathBuf,
+    },
+}
+
+pub struct MediaManagerState {
+    pub pane: MediaViewPane,
+    pub local_dir: PathBuf,
+    pub local_entries: Vec<LocalEntry>,
+    pub local_idx: usize,
+    pub local_selected: BTreeSet<PathBuf>,
+
+    pub phone_level: PhoneLevel,
+    pub phone_category_idx: usize,
+    pub phone_idx: usize,
+    pub phone_selected: BTreeSet<usize>,
+    pub phone_loaded_label: String,
+    pub music_lib: Option<MusicLibrary>,
+    pub grouped_lib: Option<GroupedMediaListing>,
+    pub sharing_apps: Vec<InstalledApp>,
+    pub phone_items: Vec<PhoneBrowseItem>,
+
+    pub modal: MediaModal,
+    pub busy_msg: Option<String>,
+}
+
+impl MediaManagerState {
+    pub fn new() -> Self {
+        let start_dir = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let mut st = Self {
+            pane: MediaViewPane::Local,
+            local_dir: start_dir,
+            local_entries: Vec::new(),
+            local_idx: 0,
+            local_selected: BTreeSet::new(),
+            phone_level: PhoneLevel::Categories,
+            phone_category_idx: 0,
+            phone_idx: 0,
+            phone_selected: BTreeSet::new(),
+            phone_loaded_label: "Categories".into(),
+            music_lib: None,
+            grouped_lib: None,
+            sharing_apps: Vec::new(),
+            phone_items: Vec::new(),
+            modal: MediaModal::None,
+            busy_msg: None,
+        };
+        st.reload_local_dir();
+        st
+    }
+
+    pub fn reload_local_dir(&mut self) {
+        let mut entries = Vec::new();
+        if let Some(parent) = self.local_dir.parent() {
+            entries.push(LocalEntry {
+                path: parent.to_path_buf(),
+                name: "..".to_string(),
+                is_dir: true,
+                size_bytes: 0,
+            });
+        }
+        if let Ok(rd) = fs::read_dir(&self.local_dir) {
+            let mut dirs = Vec::new();
+            let mut files = Vec::new();
+            for e in rd.flatten() {
+                let p = e.path();
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') {
+                    continue;
+                }
+                let meta = fs::metadata(&p).ok();
+                let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+                let size_bytes = if is_dir {
+                    0
+                } else {
+                    meta.as_ref().map_or(0, |m| m.len())
+                };
+                let item = LocalEntry {
+                    path: p,
+                    name,
+                    is_dir,
+                    size_bytes,
+                };
+                if is_dir {
+                    dirs.push(item);
+                } else {
+                    files.push(item);
+                }
+            }
+            dirs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+            files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+            entries.extend(dirs);
+            entries.extend(files);
+        }
+        self.local_entries = entries;
+        if self.local_idx >= self.local_entries.len() {
+            self.local_idx = 0;
+        }
+    }
+
+    pub fn toggle_pane(&mut self) {
+        self.pane = match self.pane {
+            MediaViewPane::Local => MediaViewPane::Phone,
+            MediaViewPane::Phone => MediaViewPane::Local,
+        };
+    }
+
+    pub fn phone_list_len(&self) -> usize {
+        match &self.phone_level {
+            PhoneLevel::Categories => Section::Media.sidebar_items().len(),
+            PhoneLevel::MusicArtists => self.music_lib.as_ref().map_or(0, |m| m.artists.len()),
+            PhoneLevel::MusicAlbums { artist } => self
+                .music_lib
+                .as_ref()
+                .and_then(|m| m.artists.iter().find(|a| &a.artist == artist))
+                .map_or(0, |a| a.albums.len()),
+            PhoneLevel::MusicTracks { artist, album } => self
+                .music_lib
+                .as_ref()
+                .and_then(|m| m.artists.iter().find(|a| &a.artist == artist))
+                .and_then(|a| a.albums.iter().find(|al| &al.album == album))
+                .map_or(0, |al| al.tracks.len()),
+            PhoneLevel::GroupedCollections { .. } => {
+                self.grouped_lib.as_ref().map_or(0, |g| g.groups.len())
+            }
+            PhoneLevel::GroupedItems { album, .. } => self
+                .grouped_lib
+                .as_ref()
+                .and_then(|g| g.groups.iter().find(|c| &c.album == album))
+                .map_or(0, |c| c.items.len()),
+            PhoneLevel::AppDocsApps => self.sharing_apps.len(),
+            PhoneLevel::AppDocsFiles { .. } | PhoneLevel::CategoryItems { .. } => {
+                self.phone_items.len()
+            }
+        }
+    }
+
+    pub fn move_list(&mut self, delta: isize) {
+        match self.pane {
+            MediaViewPane::Local => {
+                if !self.local_entries.is_empty() {
+                    self.local_idx =
+                        (self.local_idx as isize + delta).rem_euclid(self.local_entries.len() as isize)
+                            as usize;
+                }
+            }
+            MediaViewPane::Phone => {
+                let len = self.phone_list_len();
+                if len > 0 {
+                    self.phone_idx = (self.phone_idx as isize + delta).rem_euclid(len as isize) as usize;
+                }
+            }
+        }
+    }
+
+    pub fn toggle_phone_selection(&mut self) {
+        let len = self.phone_list_len();
+        if self.phone_idx < len && !matches!(self.phone_level, PhoneLevel::Categories | PhoneLevel::AppDocsApps) {
+            if !self.phone_selected.remove(&self.phone_idx) {
+                self.phone_selected.insert(self.phone_idx);
+            }
+        }
+    }
+
+    pub fn toggle_phone_select_all(&mut self) {
+        let len = self.phone_list_len();
+        if len == 0 || matches!(self.phone_level, PhoneLevel::Categories | PhoneLevel::AppDocsApps) {
+            return;
+        }
+        if self.phone_selected.len() == len {
+            self.phone_selected.clear();
+        } else {
+            self.phone_selected = (0..len).collect();
+        }
+    }
+
+    pub fn selected_phone_indices(&self) -> Vec<usize> {
+        if !self.phone_selected.is_empty() {
+            return self.phone_selected.iter().copied().collect();
+        }
+        if self.phone_idx < self.phone_list_len() {
+            vec![self.phone_idx]
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn selected_or_current_local_files(&self) -> Vec<PathBuf> {
+        if !self.local_selected.is_empty() {
+            return self
+                .local_selected
+                .iter()
+                .filter(|p| p.is_file() || p.is_dir())
+                .cloned()
+                .collect();
+        }
+        self.local_entries
+            .get(self.local_idx)
+            .filter(|e| e.name != ".." && (e.path.is_file() || e.path.is_dir()))
+            .map(|e| vec![e.path.clone()])
+            .unwrap_or_default()
+    }
+
+    pub fn current_phone_item(&self) -> Option<PhoneBrowseItem> {
+        match &self.phone_level {
+            PhoneLevel::MusicTracks { artist, album } => {
+                let t = self
+                    .music_lib
+                    .as_ref()?
+                    .artists
+                    .iter()
+                    .find(|a| &a.artist == artist)?
+                    .albums
+                    .iter()
+                    .find(|al| &al.album == album)?
+                    .tracks
+                    .get(self.phone_idx)?;
+                Some(PhoneBrowseItem {
+                    category: "music".to_string(),
+                    id: t.pid.to_string(),
+                    title: t.title.clone(),
+                    subtitle: format!("{} — {}", t.artist, t.album),
+                    afc_path: Some(t.location.clone()),
+                    size_bytes: Some(t.file_size),
+                    capabilities: PhoneItemCapabilities {
+                        can_edit_metadata: true,
+                        can_edit_artwork: true,
+                        can_pull: true,
+                        can_remove: true,
+                    },
+                })
+            }
+            PhoneLevel::GroupedItems { kind, album } => {
+                let t = self
+                    .grouped_lib
+                    .as_ref()?
+                    .groups
+                    .iter()
+                    .find(|c| &c.album == album)?
+                    .items
+                    .get(self.phone_idx)?;
+                Some(PhoneBrowseItem {
+                    category: format!("{kind:?}").to_ascii_lowercase(),
+                    id: t.pid.to_string(),
+                    title: t.title.clone(),
+                    subtitle: format!("{} — {}", t.artist, t.album),
+                    afc_path: Some(t.location.clone()),
+                    size_bytes: Some(t.file_size),
+                    capabilities: PhoneItemCapabilities {
+                        can_edit_metadata: true,
+                        can_edit_artwork: true,
+                        can_pull: true,
+                        can_remove: true,
+                    },
+                })
+            }
+            PhoneLevel::AppDocsFiles { .. } | PhoneLevel::CategoryItems { .. } => {
+                self.phone_items.get(self.phone_idx).cloned()
+            }
+            _ => None,
+        }
+    }
+
+    pub fn active_kind_and_bundle(&self) -> (MediaKind, Option<String>) {
+        match &self.phone_level {
+            PhoneLevel::MusicArtists
+            | PhoneLevel::MusicAlbums { .. }
+            | PhoneLevel::MusicTracks { .. } => (MediaKind::Music, None),
+            PhoneLevel::GroupedCollections { kind } | PhoneLevel::GroupedItems { kind, .. } => {
+                (*kind, None)
+            }
+            PhoneLevel::AppDocsApps => (MediaKind::AppDocuments, None),
+            PhoneLevel::AppDocsFiles { bundle_id, .. } => {
+                (MediaKind::AppDocuments, Some(bundle_id.clone()))
+            }
+            PhoneLevel::CategoryItems { kind } => (*kind, None),
+            PhoneLevel::Categories => (sidebar_idx_to_kind(self.phone_category_idx), None),
+        }
+    }
+
+    pub fn download_dest_dir(&self) -> PathBuf {
+        let base = xdg_documents_dir();
+        let sub = match &self.phone_level {
+            PhoneLevel::MusicArtists
+            | PhoneLevel::MusicAlbums { .. }
+            | PhoneLevel::MusicTracks { .. } => "iPhone_Zene".to_string(),
+            PhoneLevel::GroupedCollections { kind } | PhoneLevel::GroupedItems { kind, .. } => {
+                match kind {
+                    MediaKind::Audiobook => "iPhone_Hangoskonyvek".to_string(),
+                    MediaKind::Podcast => "iPhone_Podcastok".to_string(),
+                    _ => "iPhone".to_string(),
+                }
+            }
+            PhoneLevel::AppDocsFiles { bundle_id, .. } => {
+                let app_name = self
+                    .sharing_apps
+                    .iter()
+                    .find(|a| &a.bundle_id == bundle_id)
+                    .map(|a| a.name.as_str())
+                    .unwrap_or(bundle_id.as_str());
+                format!("iPhone_{}", safe_fs_name(app_name))
+            }
+            PhoneLevel::AppDocsApps => "iPhone_AppDocuments".to_string(),
+            PhoneLevel::CategoryItems { kind } => match kind {
+                MediaKind::Music => "iPhone_Zene".to_string(),
+                MediaKind::Audiobook => "iPhone_Hangoskonyvek".to_string(),
+                MediaKind::Book => "iPhone_Konyvek".to_string(),
+                MediaKind::Movie => "iPhone_Filmek".to_string(),
+                MediaKind::Podcast => "iPhone_Podcastok".to_string(),
+                MediaKind::Ringtone => "iPhone_Csengohangok".to_string(),
+                MediaKind::SyncedPhoto => "iPhone_Fotok".to_string(),
+                MediaKind::CameraDcim => "iPhone_Kamera".to_string(),
+                MediaKind::AppDocuments => "iPhone_AppDocuments".to_string(),
+            },
+            PhoneLevel::Categories => "iPhone".to_string(),
+        };
+        base.join(sub)
+    }
+
+    /// Collects all files for the selected (or focused) items/folders/artists/albums on the iPhone.
+    pub fn collect_download_entries(&self) -> Vec<DownloadEntry> {
+        let indices = self.selected_phone_indices();
+        let mut out = Vec::new();
+        match &self.phone_level {
+            PhoneLevel::MusicArtists => {
+                if let Some(lib) = &self.music_lib {
+                    for idx in indices {
+                        if let Some(art) = lib.artists.get(idx) {
+                            for alb in &art.albums {
+                                for t in &alb.tracks {
+                                    let fname = clean_track_filename(t.track_number, &t.title, &t.location);
+                                    out.push(DownloadEntry::AfcFile {
+                                        afc_path: t.location.clone(),
+                                        rel_dest: PathBuf::from(safe_fs_name(&art.artist))
+                                            .join(safe_fs_name(&alb.album))
+                                            .join(fname),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            PhoneLevel::MusicAlbums { artist } => {
+                if let Some(art) = self
+                    .music_lib
+                    .as_ref()
+                    .and_then(|m| m.artists.iter().find(|a| &a.artist == artist))
+                {
+                    for idx in indices {
+                        if let Some(alb) = art.albums.get(idx) {
+                            for t in &alb.tracks {
+                                let fname = clean_track_filename(t.track_number, &t.title, &t.location);
+                                out.push(DownloadEntry::AfcFile {
+                                    afc_path: t.location.clone(),
+                                    rel_dest: PathBuf::from(safe_fs_name(&art.artist))
+                                        .join(safe_fs_name(&alb.album))
+                                        .join(fname),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            PhoneLevel::MusicTracks { artist, album } => {
+                if let Some(alb) = self
+                    .music_lib
+                    .as_ref()
+                    .and_then(|m| m.artists.iter().find(|a| &a.artist == artist))
+                    .and_then(|a| a.albums.iter().find(|al| &al.album == album))
+                {
+                    for idx in indices {
+                        if let Some(t) = alb.tracks.get(idx) {
+                            let fname = clean_track_filename(t.track_number, &t.title, &t.location);
+                            out.push(DownloadEntry::AfcFile {
+                                afc_path: t.location.clone(),
+                                rel_dest: PathBuf::from(safe_fs_name(&t.artist))
+                                    .join(safe_fs_name(&t.album))
+                                    .join(fname),
+                            });
+                        }
+                    }
+                }
+            }
+            PhoneLevel::GroupedCollections { .. } => {
+                if let Some(lib) = &self.grouped_lib {
+                    for idx in indices {
+                        if let Some(grp) = lib.groups.get(idx) {
+                            let folder = if grp.artist.is_empty() {
+                                safe_fs_name(&grp.album)
+                            } else {
+                                format!("{} - {}", safe_fs_name(&grp.artist), safe_fs_name(&grp.album))
+                            };
+                            for t in &grp.items {
+                                let fname = clean_track_filename(t.track_number, &t.title, &t.location);
+                                out.push(DownloadEntry::AfcFile {
+                                    afc_path: t.location.clone(),
+                                    rel_dest: PathBuf::from(&folder).join(fname),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            PhoneLevel::GroupedItems { album, .. } => {
+                if let Some(grp) = self
+                    .grouped_lib
+                    .as_ref()
+                    .and_then(|g| g.groups.iter().find(|c| &c.album == album))
+                {
+                    let folder = if grp.artist.is_empty() {
+                        safe_fs_name(&grp.album)
+                    } else {
+                        format!("{} - {}", safe_fs_name(&grp.artist), safe_fs_name(&grp.album))
+                    };
+                    for idx in indices {
+                        if let Some(t) = grp.items.get(idx) {
+                            let fname = clean_track_filename(t.track_number, &t.title, &t.location);
+                            out.push(DownloadEntry::AfcFile {
+                                afc_path: t.location.clone(),
+                                rel_dest: PathBuf::from(&folder).join(fname),
+                            });
+                        }
+                    }
+                }
+            }
+            PhoneLevel::AppDocsFiles { bundle_id, .. } => {
+                for idx in indices {
+                    if let Some(it) = self.phone_items.get(idx) {
+                        let remote = it.afc_path.as_deref().unwrap_or(&it.id).to_string();
+                        if it.subtitle == "Mappa" {
+                            out.push(DownloadEntry::AppDocDir {
+                                bundle_id: bundle_id.clone(),
+                                remote_dir: remote,
+                                rel_dest_prefix: PathBuf::from(safe_fs_name(&it.title)),
+                            });
+                        } else {
+                            out.push(DownloadEntry::AppDocFile {
+                                bundle_id: bundle_id.clone(),
+                                remote_path: remote,
+                                rel_dest: PathBuf::from(safe_fs_name(&it.title)),
+                            });
+                        }
+                    }
+                }
+            }
+            PhoneLevel::CategoryItems { kind } => {
+                for idx in indices {
+                    if let Some(it) = self.phone_items.get(idx) {
+                        if *kind == MediaKind::Book {
+                            out.push(DownloadEntry::BookItem {
+                                id: it.id.clone(),
+                                rel_dest: PathBuf::from(format!("{}.epub", safe_fs_name(&it.title))),
+                            });
+                        } else if let Some(afc) = &it.afc_path {
+                            let fname = clean_download_filename(&it.title, afc);
+                            out.push(DownloadEntry::AfcFile {
+                                afc_path: afc.clone(),
+                                rel_dest: PathBuf::from(fname),
+                            });
+                        }
+                    }
+                }
+            }
+            PhoneLevel::Categories | PhoneLevel::AppDocsApps => {}
+        }
+        out
+    }
+
+    pub fn handle_async(
+        &mut self,
+        msg: MediaAsyncMsg,
+        udid: Option<String>,
+        tx: mpsc::UnboundedSender<MediaAsyncMsg>,
+    ) -> Option<String> {
+        self.busy_msg = None;
+        match msg {
+            MediaAsyncMsg::SmartPlanReady(Ok(plan)) => {
+                let n = plan.groups.len();
+                self.modal = MediaModal::SmartSend {
+                    plan,
+                    group_idx: 0,
+                    selected_options: vec![0; n],
+                    album_input: String::new(),
+                    artist_input: String::new(),
+                    editing_field: None,
+                };
+                Some(format!("Smart Send: {n} extension groups"))
+            }
+            MediaAsyncMsg::SmartPlanReady(Err(e)) => Some(format!("SmartPlan hiba: {e}")),
+            MediaAsyncMsg::SmartSendDone(Ok(s)) => {
+                self.modal = MediaModal::None;
+                self.local_selected.clear();
+                Some(s)
+            }
+            MediaAsyncMsg::SmartSendDone(Err(e)) => {
+                self.modal = MediaModal::None;
+                Some(format!("Send error: {e}"))
+            }
+            MediaAsyncMsg::MusicLoaded(Ok(lib)) => {
+                let artists_cnt = lib.artists.len();
+                let tracks_cnt = lib.matched_tracks;
+                self.music_lib = Some(lib);
+                self.phone_level = PhoneLevel::MusicArtists;
+                self.phone_idx = 0;
+                self.phone_selected.clear();
+                self.phone_loaded_label = format!("Music — Artists ({artists_cnt})");
+                Some(format!("Music loaded: {artists_cnt} artists, {tracks_cnt} tracks"))
+            }
+            MediaAsyncMsg::MusicLoaded(Err(e)) => Some(format!("Failed to load music: {e}")),
+            MediaAsyncMsg::GroupedLoaded { kind, listing } => match listing {
+                Ok(lib) => {
+                    let grp_cnt = lib.group_count;
+                    let cnt = lib.count;
+                    self.grouped_lib = Some(lib);
+                    self.phone_level = PhoneLevel::GroupedCollections { kind };
+                    self.phone_idx = 0;
+                    self.phone_selected.clear();
+                    self.phone_loaded_label = match kind {
+                        MediaKind::Audiobook => format!("Audiobooks ({grp_cnt})"),
+                        MediaKind::Podcast => format!("Podcastok ({grp_cnt})"),
+                        _ => format!("{kind:?} ({grp_cnt})"),
+                    };
+                    Some(format!("Loaded: {} ({cnt} items)", self.phone_loaded_label))
+                }
+                Err(e) => Some(format!("Load error: {e}")),
+            },
+            MediaAsyncMsg::PhoneLoaded {
+                category_label,
+                kind,
+                app_bundle,
+                app_dir,
+                items,
+            } => match items {
+                Ok(list) => {
+                    self.phone_items = list;
+                    self.phone_idx = 0;
+                    self.phone_selected.clear();
+                    self.phone_loaded_label = category_label;
+                    self.phone_level = if let Some(bid) = app_bundle {
+                        PhoneLevel::AppDocsFiles {
+                            bundle_id: bid,
+                            dir: app_dir,
+                        }
+                    } else {
+                        PhoneLevel::CategoryItems { kind }
+                    };
+                    Some(format!("Loaded: {} ({} items)", self.phone_loaded_label, self.phone_items.len()))
+                }
+                Err(e) => Some(format!("Telefon lista hiba: {e}")),
+            },
+            MediaAsyncMsg::AppDocsAppsLoaded(Ok(apps)) => {
+                self.sharing_apps = apps;
+                self.phone_level = PhoneLevel::AppDocsApps;
+                self.phone_idx = 0;
+                self.phone_selected.clear();
+                self.phone_loaded_label = "App Documents (select an app)".into();
+                Some(format!("{} file-sharing apps loaded", self.sharing_apps.len()))
+            }
+            MediaAsyncMsg::AppDocsAppsLoaded(Err(e)) => Some(format!("AppDocs hiba: {e}")),
+            MediaAsyncMsg::ActionDone { msg, refresh_after } => {
+                self.modal = MediaModal::None;
+                self.phone_selected.clear();
+                self.reload_local_dir();
+                if refresh_after && self.pane == MediaViewPane::Phone {
+                    match &self.phone_level {
+                        PhoneLevel::MusicArtists
+                        | PhoneLevel::MusicAlbums { .. }
+                        | PhoneLevel::MusicTracks { .. } => {
+                            spawn_phone_load(udid, 0, None, None, tx);
+                        }
+                        PhoneLevel::GroupedCollections { kind }
+                        | PhoneLevel::GroupedItems { kind, .. } => {
+                            let sidx = if *kind == MediaKind::Audiobook { 1 } else { 4 };
+                            spawn_phone_load(udid, sidx, None, None, tx);
+                        }
+                        PhoneLevel::AppDocsFiles { bundle_id, dir } => {
+                            spawn_phone_load(udid, 8, Some(bundle_id.clone()), dir.clone(), tx);
+                        }
+                        PhoneLevel::CategoryItems { .. } => {
+                            spawn_phone_load(udid, self.phone_category_idx, None, None, tx);
+                        }
+                        _ => {}
+                    }
+                }
+                match msg {
+                    Ok(s) => Some(s),
+                    Err(e) => Some(format!("Action error: {e}")),
+                }
+            }
+        }
+    }
+}
+
+pub fn sidebar_idx_to_kind(idx: usize) -> MediaKind {
+    match idx {
+        0 => MediaKind::Music,
+        1 => MediaKind::Audiobook,
+        2 => MediaKind::Book,
+        3 => MediaKind::Movie,
+        4 => MediaKind::Podcast,
+        5 => MediaKind::Ringtone,
+        6 => MediaKind::SyncedPhoto,
+        7 => MediaKind::CameraDcim,
+        _ => MediaKind::AppDocuments,
+    }
+}
+
+pub fn spawn_phone_load(
+    udid: Option<String>,
+    sidebar_idx: usize,
+    app_bundle: Option<String>,
+    app_dir: Option<String>,
+    tx: mpsc::UnboundedSender<MediaAsyncMsg>,
+) {
+    let kind = sidebar_idx_to_kind(sidebar_idx);
+    tokio::spawn(async move {
+        if kind == MediaKind::Music {
+            let res = list_music(udid.as_deref())
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(MediaAsyncMsg::MusicLoaded(res));
+            return;
+        }
+        if kind == MediaKind::Audiobook {
+            let res = list_audiobooks(udid.as_deref())
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(MediaAsyncMsg::GroupedLoaded { kind, listing: res });
+            return;
+        }
+        if kind == MediaKind::Podcast {
+            let res = list_podcasts(udid.as_deref())
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(MediaAsyncMsg::GroupedLoaded { kind, listing: res });
+            return;
+        }
+        if kind == MediaKind::AppDocuments {
+            if let Some(bid) = app_bundle {
+                let res = browse_app_documents(udid.as_deref(), &bid, app_dir.as_deref())
+                    .await
+                    .map(|l| l.items)
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(MediaAsyncMsg::PhoneLoaded {
+                    category_label: match &app_dir {
+                        Some(d) => format!("App: {bid} ({d})"),
+                        None => format!("App: {bid}"),
+                    },
+                    kind: MediaKind::AppDocuments,
+                    app_bundle: Some(bid),
+                    app_dir,
+                    items: res,
+                });
+            } else {
+                let res = list_file_sharing_apps(udid.as_deref())
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(MediaAsyncMsg::AppDocsAppsLoaded(res));
+            }
+            return;
+        }
+        let label = format!("{kind:?}");
+        let res = browse_phone_category(udid.as_deref(), kind)
+            .await
+            .map(|l| l.items)
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(MediaAsyncMsg::PhoneLoaded {
+            category_label: label,
+            kind,
+            app_bundle: None,
+            app_dir: None,
+            items: res,
+        });
+    });
+}
+
+pub fn spawn_smart_plan(
+    udid: Option<String>,
+    files: Vec<PathBuf>,
+    tx: mpsc::UnboundedSender<MediaAsyncMsg>,
+) {
+    tokio::spawn(async move {
+        let res = plan_smart_send(udid.as_deref(), &files)
+            .await
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(MediaAsyncMsg::SmartPlanReady(res));
+    });
+}
+
+pub fn spawn_smart_send(
+    udid: Option<String>,
+    assignments: Vec<SmartSendAssignment>,
+    tx: mpsc::UnboundedSender<MediaAsyncMsg>,
+) {
+    tokio::spawn(async move {
+        let res = execute_smart_send(udid.as_deref(), &assignments, "litunes")
+            .await
+            .map(|rep| format!("Smart Send complete: {} groups uploaded", rep.completed))
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(MediaAsyncMsg::SmartSendDone(res));
+    });
+}
+
+fn safe_fs_name(s: &str) -> String {
+    let cleaned: String = s
+        .chars()
+        .filter(|&c| c != '\0')
+        .map(|c| if c == '/' { '_' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "Unknown".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn clean_track_filename(track_num: u32, title: &str, afc_path: &str) -> String {
+    let ext = Path::new(afc_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("mp3");
+    let safe_t = safe_fs_name(title);
+    let base = if track_num > 0 {
+        format!("{track_num:02} - {safe_t}")
+    } else {
+        safe_t
+    };
+    if base
+        .to_ascii_lowercase()
+        .ends_with(&format!(".{}", ext.to_ascii_lowercase()))
+    {
+        base
+    } else {
+        format!("{base}.{ext}")
+    }
+}
+
+fn clean_download_filename(title: &str, afc_path: &str) -> String {
+    let ext = Path::new(afc_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("bin");
+    let safe = safe_fs_name(title);
+    if safe
+        .to_ascii_lowercase()
+        .ends_with(&format!(".{}", ext.to_ascii_lowercase()))
+    {
+        safe
+    } else {
+        format!("{safe}.{ext}")
+    }
+}
+
+pub fn spawn_batch_download(
+    udid: Option<String>,
+    entries: Vec<DownloadEntry>,
+    dest_root: PathBuf,
+    tx: mpsc::UnboundedSender<MediaAsyncMsg>,
+) {
+    tokio::spawn(async move {
+        let res: anyhow::Result<String> = async {
+            let mut count = 0usize;
+            let mut total_bytes = 0u64;
+            for entry in entries {
+                match entry {
+                    DownloadEntry::AfcFile { afc_path, rel_dest } => {
+                        let dst = dest_root.join(rel_dest);
+                        let b = pull_afc_file(udid.as_deref(), &afc_path, &dst).await?;
+                        total_bytes += b as u64;
+                        count += 1;
+                    }
+                    DownloadEntry::BookItem { id, rel_dest } => {
+                        let (_dev, provider) = litunes_core::connect_provider(udid.as_deref()).await?;
+                        let dst = dest_root.join(rel_dest);
+                        let (_e, b) = litunes_media::books::pull_book(&*provider, &id, &dst).await?;
+                        total_bytes += b as u64;
+                        count += 1;
+                    }
+                    DownloadEntry::AppDocFile {
+                        bundle_id,
+                        remote_path,
+                        rel_dest,
+                    } => {
+                        let dst = dest_root.join(rel_dest);
+                        let rep = pull_app_document(udid.as_deref(), &bundle_id, &remote_path, &dst).await?;
+                        total_bytes += rep.bytes as u64;
+                        count += 1;
+                    }
+                    DownloadEntry::AppDocDir {
+                        bundle_id,
+                        remote_dir,
+                        rel_dest_prefix,
+                    } => {
+                        let mut stack = vec![(remote_dir, rel_dest_prefix)];
+                        while let Some((cur_dir, cur_rel)) = stack.pop() {
+                            let ls = list_app_documents(udid.as_deref(), &bundle_id, Some(&cur_dir)).await?;
+                            for child in ls.entries {
+                                let next_rel = cur_rel.join(safe_fs_name(&child.name));
+                                if child.is_dir {
+                                    stack.push((child.path, next_rel));
+                                } else {
+                                    let dst = dest_root.join(&next_rel);
+                                    let rep = pull_app_document(udid.as_deref(), &bundle_id, &child.path, &dst).await?;
+                                    total_bytes += rep.bytes as u64;
+                                    count += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(format!(
+                "Downloaded {count} files ({}) -> {}",
+                fmt_size(total_bytes),
+                dest_root.display()
+            ))
+        }
+        .await;
+        let _ = tx.send(MediaAsyncMsg::ActionDone {
+            msg: res.map_err(|e| format!("{e:#}")),
+            refresh_after: false,
+        });
+    });
+}
+
+pub fn spawn_delete_item(
+    udid: Option<String>,
+    item: PhoneBrowseItem,
+    kind: MediaKind,
+    app_bundle: Option<String>,
+    tx: mpsc::UnboundedSender<MediaAsyncMsg>,
+) {
+    tokio::spawn(async move {
+        let res: anyhow::Result<String> = async {
+            if let Some(bid) = app_bundle {
+                let remote = item.afc_path.as_deref().unwrap_or(&item.id);
+                remove_app_document(udid.as_deref(), &bid, remote).await?;
+                Ok(format!("Deleted from app: {remote}"))
+            } else {
+                match kind {
+                    MediaKind::Book => {
+                        let (_dev, provider) = litunes_core::connect_provider(udid.as_deref()).await?;
+                        let trace = std::env::temp_dir().join("litunes_tui_rm_book");
+                        litunes_media::books::remove_books(&*provider, &[item.id], "litunes", &trace).await?;
+                        Ok(format!("Book deleted: {}", item.title))
+                    }
+                    MediaKind::SyncedPhoto => {
+                        let (_dev, provider) = litunes_core::connect_provider(udid.as_deref()).await?;
+                        let trace = std::env::temp_dir().join("litunes_tui_rm_photo");
+                        litunes_media::photos_sync::remove_photos(&*provider, &[item.id], "litunes", &trace).await?;
+                        Ok(format!("Photo deleted: {}", item.title))
+                    }
+                    MediaKind::CameraDcim => {
+                        let msg = remove_dcim_gphoto2(&item.title).await?;
+                        Ok(format!("Camera file deleted: {msg}"))
+                    }
+                    MediaKind::Music
+                    | MediaKind::Audiobook
+                    | MediaKind::Movie
+                    | MediaKind::Podcast
+                    | MediaKind::Ringtone => {
+                        let pid: i64 = item.id.parse()?;
+                        remove_media_items(udid.as_deref(), kind, &[pid], "litunes").await?;
+                        Ok(format!("Deleted: {}", item.title))
+                    }
+                    MediaKind::AppDocuments => unreachable!(),
+                }
+            }
+        }
+        .await;
+        let _ = tx.send(MediaAsyncMsg::ActionDone {
+            msg: res.map_err(|e| format!("{e:#}")),
+            refresh_after: true,
+        });
+    });
+}
+
+fn xdg_documents_dir() -> PathBuf {
+    if let Some(p) = std::env::var_os("XDG_DOCUMENTS_DIR") {
+        let pb = PathBuf::from(p);
+        if !pb.as_os_str().is_empty() {
+            return pb;
+        }
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let cfg = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"))
+        .join("user-dirs.dirs");
+    if let Ok(raw) = fs::read_to_string(&cfg) {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if let Some(val) = trimmed.strip_prefix("XDG_DOCUMENTS_DIR=") {
+                let unquoted = val.trim().trim_matches('"');
+                if let Some(rel) = unquoted.strip_prefix("$HOME/") {
+                    return home.join(rel);
+                }
+                if !unquoted.is_empty() {
+                    return PathBuf::from(unquoted);
+                }
+            }
+        }
+    }
+    let hu = home.join("Dokumentumok");
+    if hu.is_dir() {
+        return hu;
+    }
+    home.join("Documents")
+}
+
+fn fmt_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+pub fn render_media_pane(f: &mut Frame, area: Rect, state: &MediaManagerState) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(6), Constraint::Length(3)])
+        .split(area);
+
+    let local_badge = if state.pane == MediaViewPane::Local {
+        Span::styled(
+            " [ LOCAL PC ] ",
+            Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled("  Local PC  ", Style::default().fg(Color::DarkGray))
+    };
+    let phone_badge = if state.pane == MediaViewPane::Phone {
+        Span::styled(
+            " [ IPHONE BROWSER ] ",
+            Style::default().fg(Color::Black).bg(Color::Green).add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled("  iPhone Browser  ", Style::default().fg(Color::DarkGray))
+    };
+
+    let sub_info = match state.pane {
+        MediaViewPane::Local => format!(
+            "  Folder: {}  |  Selected: {} items",
+            state.local_dir.display(),
+            state.local_selected.len()
+        ),
+        MediaViewPane::Phone => format!(
+            "  {}  |  Selected: {}  |  Download target: {}",
+            state.phone_loaded_label,
+            state.phone_selected.len(),
+            state.download_dest_dir().display()
+        ),
+    };
+
+    let header = Paragraph::new(Line::from(vec![
+        local_badge,
+        Span::raw(" "),
+        phone_badge,
+        Span::styled(sub_info, Style::default().fg(Color::Gray)),
+    ]))
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(" 1. Single-Pane Media Manager (v: Switch View) "),
+    );
+    f.render_widget(header, chunks[0]);
+
+    match state.pane {
+        MediaViewPane::Local => {
+            let items: Vec<ListItem> = state
+                .local_entries
+                .iter()
+                .map(|e| {
+                    let mark = if e.name == ".." {
+                        "    📁 ".to_string()
+                    } else if e.is_dir {
+                        if state.local_selected.contains(&e.path) {
+                            "[✓] 📁 ".to_string()
+                        } else {
+                            "[ ] 📁 ".to_string()
+                        }
+                    } else if state.local_selected.contains(&e.path) {
+                        "[✓] ".to_string()
+                    } else {
+                        "[ ] ".to_string()
+                    };
+                    let size_s = if e.is_dir {
+                        "<MAPPA>".to_string()
+                    } else {
+                        fmt_size(e.size_bytes)
+                    };
+                    ListItem::new(format!("{mark}{:<56} {:>10}", e.name, size_s))
+                })
+                .collect();
+            let mut ls = ListState::default();
+            if !items.is_empty() {
+                ls.select(Some(state.local_idx.min(items.len() - 1)));
+            }
+            let list = List::new(items)
+                .block(Block::default().borders(Borders::ALL).title(" Local Files "))
+                .highlight_style(
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                );
+            f.render_stateful_widget(list, chunks[1], &mut ls);
+        }
+        MediaViewPane::Phone => {
+            let sel = &state.phone_selected;
+            let (title, items): (String, Vec<ListItem>) = match &state.phone_level {
+                PhoneLevel::Categories => {
+                    let list: Vec<ListItem> = Section::Media
+                        .sidebar_items()
+                        .iter()
+                        .map(|it| ListItem::new(format!("📂 {}  ({})", it.label, it.id)))
+                        .collect();
+                    (" iPhone Categories (Enter: open) ".to_string(), list)
+                }
+                PhoneLevel::MusicArtists => {
+                    let list: Vec<ListItem> = state
+                        .music_lib
+                        .as_ref()
+                        .map(|m| {
+                            m.artists
+                                .iter()
+                                .enumerate()
+                                .map(|(i, a)| {
+                                    let mark = if sel.contains(&i) { "[✓]" } else { "   " };
+                                    ListItem::new(format!(
+                                        "{mark} 📁 {}  ({} albums, {} tracks)",
+                                        a.artist,
+                                        a.albums.len(),
+                                        a.track_count
+                                    ))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    (
+                        " Music — Artists (Enter: albums | Space: select | d: download artist | Backspace: Categories) ".to_string(),
+                        list,
+                    )
+                }
+                PhoneLevel::MusicAlbums { artist } => {
+                    let list: Vec<ListItem> = state
+                        .music_lib
+                        .as_ref()
+                        .and_then(|m| m.artists.iter().find(|a| &a.artist == artist))
+                        .map(|a| {
+                            a.albums
+                                .iter()
+                                .enumerate()
+                                .map(|(i, al)| {
+                                    let mark = if sel.contains(&i) { "[✓]" } else { "   " };
+                                    ListItem::new(format!(
+                                        "{mark} 📁 {}  ({} tracks)",
+                                        al.album,
+                                        al.tracks.len()
+                                    ))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    (
+                        format!(" Music / {artist} — Albums (Enter: tracks | Space: select | d: download album | Backspace: Artists) "),
+                        list,
+                    )
+                }
+                PhoneLevel::MusicTracks { artist, album } => {
+                    let list: Vec<ListItem> = state
+                        .music_lib
+                        .as_ref()
+                        .and_then(|m| m.artists.iter().find(|a| &a.artist == artist))
+                        .and_then(|a| a.albums.iter().find(|al| &al.album == album))
+                        .map(|al| {
+                            al.tracks
+                                .iter()
+                                .enumerate()
+                                .map(|(i, t)| {
+                                    let mark = if sel.contains(&i) { "[✓]" } else { "[ ]" };
+                                    ListItem::new(format!(
+                                        "{mark} [Tag+Art] {:>2}. {:<44} {:>9}",
+                                        t.track_number,
+                                        t.title,
+                                        fmt_size(t.file_size)
+                                    ))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    (
+                        format!(" Music / {artist} / {album} (Space: select | Backspace: Albums) "),
+                        list,
+                    )
+                }
+                PhoneLevel::GroupedCollections { kind } => {
+                    let list: Vec<ListItem> = state
+                        .grouped_lib
+                        .as_ref()
+                        .map(|g| {
+                            g.groups
+                                .iter()
+                                .enumerate()
+                                .map(|(i, c)| {
+                                    let mark = if sel.contains(&i) { "[✓]" } else { "   " };
+                                    let lbl = if c.artist.is_empty() {
+                                        c.album.clone()
+                                    } else {
+                                        format!("{} — {}", c.artist, c.album)
+                                    };
+                                    ListItem::new(format!(
+                                        "{mark} 📁 {lbl}  ({} items, {})",
+                                        c.item_count,
+                                        fmt_size(c.total_size)
+                                    ))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    (
+                        format!(" {kind:?} — Groups (Enter: items | Space: select | d: download folder | Backspace: Categories) "),
+                        list,
+                    )
+                }
+                PhoneLevel::GroupedItems { album, .. } => {
+                    let list: Vec<ListItem> = state
+                        .grouped_lib
+                        .as_ref()
+                        .and_then(|g| g.groups.iter().find(|c| &c.album == album))
+                        .map(|c| {
+                            c.items
+                                .iter()
+                                .enumerate()
+                                .map(|(i, t)| {
+                                    let mark = if sel.contains(&i) { "[✓]" } else { "[ ]" };
+                                    ListItem::new(format!(
+                                        "{mark} [Tag+Art] {:>2}. {:<44} {:>9}",
+                                        t.track_number,
+                                        t.title,
+                                        fmt_size(t.file_size)
+                                    ))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    (
+                        format!(" {album} — Items (Space: select | Backspace: Groups) "),
+                        list,
+                    )
+                }
+                PhoneLevel::AppDocsApps => {
+                    let list: Vec<ListItem> = state
+                        .sharing_apps
+                        .iter()
+                        .map(|a| ListItem::new(format!("📂 {}  ({})", a.name, a.bundle_id)))
+                        .collect();
+                    (
+                        " App Documents Apps (Enter: open | Backspace: Categories) "
+                            .to_string(),
+                        list,
+                    )
+                }
+                PhoneLevel::AppDocsFiles { .. } | PhoneLevel::CategoryItems { .. } => {
+                    let list: Vec<ListItem> = state
+                        .phone_items
+                        .iter()
+                        .enumerate()
+                        .map(|(i, it)| {
+                            let mark = if sel.contains(&i) { "[✓]" } else { "[ ]" };
+                            let edit_tag = if it.capabilities.can_edit_artwork {
+                                "[Tag+Art]"
+                            } else if it.capabilities.can_edit_metadata {
+                                "[Tag]"
+                            } else if it.subtitle == "Mappa" {
+                                "📁"
+                            } else {
+                                "[Csak olvas]"
+                            };
+                            let sz = it.size_bytes.map(fmt_size).unwrap_or_default();
+                            ListItem::new(format!(
+                                "{mark} {:<12} {:<36} | {:<24} {:>9}",
+                                edit_tag, it.title, it.subtitle, sz
+                            ))
+                        })
+                        .collect();
+                    (
+                        format!(" {} (Space: select | Backspace: Back) ", state.phone_loaded_label),
+                        list,
+                    )
+                }
+            };
+
+            let mut ls = ListState::default();
+            if !items.is_empty() {
+                ls.select(Some(state.phone_idx.min(items.len() - 1)));
+            }
+            let list = List::new(items)
+                .block(Block::default().borders(Borders::ALL).title(title))
+                .highlight_style(
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                );
+            f.render_stateful_widget(list, chunks[1], &mut ls);
+        }
+    }
+
+    let bar_text = if let Some(busy) = &state.busy_msg {
+        vec![Span::styled(
+            format!(" ⏳ {busy} "),
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        )]
+    } else {
+        match state.pane {
+            MediaViewPane::Local => vec![
+                Span::styled(" Space/a", Style::default().fg(Color::Cyan)),
+                Span::raw(": Select  "),
+                Span::styled("Enter/Bksp", Style::default().fg(Color::Cyan)),
+                Span::raw(": Folder  "),
+                Span::styled("s", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
+                Span::raw(": Smart Send  "),
+                Span::styled("v", Style::default().fg(Color::Yellow)),
+                Span::raw(": iPhone View"),
+            ],
+            MediaViewPane::Phone => vec![
+                Span::styled(" Space/a", Style::default().fg(Color::Cyan)),
+                Span::raw(": Select  "),
+                Span::styled("Enter/Bksp", Style::default().fg(Color::Cyan)),
+                Span::raw(": Open/Back  "),
+                Span::styled("d", Style::default().fg(Color::Green)),
+                Span::raw(": Download  "),
+                Span::styled("x", Style::default().fg(Color::Red)),
+                Span::raw(": Delete  "),
+                Span::styled("v", Style::default().fg(Color::Yellow)),
+                Span::raw(": Local View"),
+            ],
+        }
+    };
+    let bar = Paragraph::new(Line::from(bar_text))
+        .block(Block::default().borders(Borders::ALL).title(" Actions "));
+    f.render_widget(bar, chunks[2]);
+
+    render_modal(f, area, state);
+}
+
+fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
+    let v = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ])
+        .split(r);
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(v[1])[1]
+}
+
+fn render_modal(f: &mut Frame, area: Rect, state: &MediaManagerState) {
+    match &state.modal {
+        MediaModal::None => {}
+        MediaModal::SmartSend {
+            plan,
+            group_idx,
+            selected_options,
+            album_input,
+            artist_input,
+            editing_field,
+        } => {
+            let popup = centered_rect(82, 82, area);
+            f.render_widget(Clear, popup);
+            let outer = Block::default()
+                .borders(Borders::ALL)
+                .style(Style::default().bg(Color::Black))
+                .title(" Smart Send (←/→: Format Group | ↑/↓: Target | a/e: Album/Artist | Enter: Send | Esc: Cancel) ");
+            let inner = outer.inner(popup);
+            f.render_widget(outer, popup);
+
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(3),
+                    Constraint::Min(6),
+                    Constraint::Length(5),
+                    Constraint::Length(3),
+                ])
+                .split(inner);
+
+            let tabs: Vec<Span> = plan
+                .groups
+                .iter()
+                .enumerate()
+                .map(|(i, g)| {
+                    let lbl = format!(" .{} ({} db) ", g.extension, g.files.len());
+                    if i == *group_idx {
+                        Span::styled(
+                            lbl,
+                            Style::default().fg(Color::Black).bg(Color::Green).add_modifier(Modifier::BOLD),
+                        )
+                    } else {
+                        Span::styled(lbl, Style::default().fg(Color::Gray))
+                    }
+                })
+                .collect();
+            f.render_widget(
+                Paragraph::new(Line::from(tabs)).block(Block::default().borders(Borders::BOTTOM)),
+                chunks[0],
+            );
+
+            if let Some(grp) = plan.groups.get(*group_idx) {
+                let sel_idx = selected_options.get(*group_idx).copied().unwrap_or(0);
+                let opts: Vec<ListItem> = grp
+                    .options
+                    .iter()
+                    .map(|o| {
+                        let tag = if o.target_type == "sync" {
+                            "[Szinkron]"
+                        } else {
+                            "[AppDocs] "
+                        };
+                        let note = o.note.as_deref().unwrap_or("");
+                        ListItem::new(format!("{tag} {:<42} {note}", o.label))
+                    })
+                    .collect();
+                let mut ls = ListState::default();
+                if !opts.is_empty() {
+                    ls.select(Some(sel_idx.min(opts.len() - 1)));
+                }
+                let list = List::new(opts)
+                    .block(
+                        Block::default()
+                            .borders(Borders::ALL)
+                            .title(format!(" Select Target (.{} files) ", grp.extension)),
+                    )
+                    .highlight_style(
+                        Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD),
+                    );
+                f.render_stateful_widget(list, chunks[1], &mut ls);
+
+                let mut warn_lines = Vec::new();
+                for insp in grp.tag_inspections.iter().take(2) {
+                    if !insp.tag_warnings.is_empty() {
+                        warn_lines.push(Line::from(Span::styled(
+                            format!(
+                                "⚠ {}: {} — Inferred: {} / {}",
+                                Path::new(&insp.path).file_name().and_then(|s| s.to_str()).unwrap_or(""),
+                                insp.tag_warnings.join(", "),
+                                insp.artist,
+                                insp.title
+                            ),
+                            Style::default().fg(Color::Yellow),
+                        )));
+                    }
+                }
+                if warn_lines.is_empty() {
+                    warn_lines.push(Line::from(Span::styled(
+                        "✓ All selected files have valid metadata / format.",
+                        Style::default().fg(Color::Green),
+                    )));
+                }
+                f.render_widget(
+                    Paragraph::new(warn_lines)
+                        .wrap(Wrap { trim: true })
+                        .block(Block::default().borders(Borders::ALL).title(" ID3 / Format Check ")),
+                    chunks[2],
+                );
+
+                let album_style = if *editing_field == Some(0) {
+                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                let artist_style = if *editing_field == Some(1) {
+                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                f.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::raw("Album (a): "),
+                        Span::styled(
+                            if album_input.is_empty() { "<auto>" } else { album_input },
+                            album_style,
+                        ),
+                        Span::raw("   |   Artist (e): "),
+                        Span::styled(
+                            if artist_input.is_empty() { "<auto>" } else { artist_input },
+                            artist_style,
+                        ),
+                    ]))
+                    .block(Block::default().borders(Borders::ALL)),
+                    chunks[3],
+                );
+            }
+        }
+        MediaModal::ConfirmDelete { item, .. } => {
+            let popup = centered_rect(55, 25, area);
+            f.render_widget(Clear, popup);
+            let p = Paragraph::new(format!(
+                "\nDelete this item from the iPhone?\n\n  {}\n\n[y / Enter]: Yes, delete   |   [n / Esc]: Cancel",
+                item.title
+            ))
+            .wrap(Wrap { trim: true })
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .style(Style::default().bg(Color::Black).fg(Color::Red))
+                    .title(" Confirm Delete "),
+            );
+            f.render_widget(p, popup);
+        }
+    }
+}

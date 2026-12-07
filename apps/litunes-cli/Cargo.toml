@@ -1,0 +1,21 @@
+[package]
+name = "litunes-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "litunes"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+litunes-core = { path = "../../crates/litunes-core" }
+litunes-media = { path = "../../crates/litunes-media" }
+litunes-service = { path = "../../crates/litunes-service" }
+litunes-apps = { path = "../../crates/litunes-apps" }
+litunes-icloud = { path = "../../crates/litunes-icloud" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

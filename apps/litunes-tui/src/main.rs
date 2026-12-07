@@ -1,0 +1,2582 @@
+//! LiTunes TUI — 5-tab header (`0. Home | 1. Media | 2. Service | 3. IPA / Apps | 4. iCloud`)
+//! with a dynamic sidebar driven by `litunes-core` and live async backend loaders.
+
+mod apps_manager;
+mod media_manager;
+mod service_icloud_manager;
+
+use anyhow::Result;
+use service_icloud_manager::{
+    BACKUP_MENU_ITEMS, DriveUploadTargetModal, IcloudAsyncMsg, IcloudDeleteTarget, IcloudUiState,
+    IcloudViewPane, ServiceAsyncMsg, ServiceDangerKind, ServiceDangerModal, ServiceUiState,
+    local_ipsw_path_for_url, render_icloud_pane, render_service_pane, spawn_backup_action,
+    spawn_backup_category_export, spawn_backup_restore_action, spawn_drive_delete, spawn_drive_ls,
+    spawn_drive_open, spawn_drive_upload, spawn_erase_device_action, spawn_icloud_load,
+    spawn_icloud_sound, spawn_ipsw_download, spawn_ipsw_flash_action, spawn_ipsw_search,
+    spawn_photo_delete, spawn_photo_open, spawn_photos_upload, spawn_service_load,
+    spawn_speedtest_action,
+};
+use apps_manager::{
+    AppsAsyncMsg, AppsManagerState, AppsModal, InputPromptKind, render_apps_pane, spawn_doc_delete,
+    spawn_doc_download, spawn_doc_upload, spawn_install_ipa, spawn_load_docs,
+    spawn_load_installed, spawn_load_purchases, spawn_load_sharing_apps, spawn_store_auth_info,
+    spawn_store_download, spawn_store_search, spawn_uninstall,
+};
+use media_manager::{
+    MediaAsyncMsg, MediaManagerState, MediaModal, MediaViewPane, PhoneLevel, render_media_pane,
+    spawn_batch_download, spawn_delete_item, spawn_phone_load, spawn_smart_plan, spawn_smart_send,
+};
+use clap::Parser;
+use crossterm::{
+    event::{self, Event, KeyCode, KeyEventKind},
+    execute,
+    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+};
+use litunes_apps::{AppFilter, InstalledApp, list_installed_apps};
+use litunes_core::{DeviceSummary, Section, read_device_summary};
+use litunes_media::{
+    BooksListing, DcimListing, GroupedMediaListing, MusicLibrary, PhotosListing, list_audiobooks,
+    list_books, list_dcim, list_file_sharing_apps, list_movies, list_music, list_photos,
+    list_podcasts, list_ringtones,
+};
+use litunes_service::{
+    BatteryInfo, DetailedStorageReport, StorageInfo, read_battery, read_detailed_storage,
+};
+use ratatui::{
+    Frame, Terminal,
+    backend::CrosstermBackend,
+    layout::{Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Tabs, Wrap},
+};
+use std::{io, time::Duration};
+use tokio::sync::mpsc;
+
+#[derive(Parser)]
+#[command(name = "litunes-tui", version, about = "LiTunes interactive TUI")]
+struct Args {
+    /// Target device UDID (defaults to first connected iPhone).
+    #[arg(long)]
+    device: Option<String>,
+}
+
+enum BackendMsg {
+    DeviceSummary(Result<DeviceSummary, String>),
+    Battery(Result<BatteryInfo, String>),
+    Storage(Result<DetailedStorageReport, String>),
+    Apps(Result<Vec<InstalledApp>, String>),
+    Music(Result<MusicLibrary, String>),
+    Audiobooks(Result<GroupedMediaListing, String>),
+    Books(Result<BooksListing, String>),
+    Movies(Result<GroupedMediaListing, String>),
+    Podcasts(Result<GroupedMediaListing, String>),
+    Ringtones(Result<GroupedMediaListing, String>),
+    Photos(Result<PhotosListing, String>),
+    Camera(Result<DcimListing, String>),
+    AppDocsApps(Result<Vec<InstalledApp>, String>),
+}
+
+struct AppState {
+    udid: Option<String>,
+    section: Section,
+    sidebar_idx: usize,
+    apps_idx: usize,
+    loading: bool,
+    status: String,
+    device: Option<DeviceSummary>,
+    device_err: Option<String>,
+    battery: Option<BatteryInfo>,
+    storage: Option<StorageInfo>,
+    detailed_storage: Option<DetailedStorageReport>,
+    storage_idx: usize,
+    apps: Vec<InstalledApp>,
+    apps_err: Option<String>,
+    music: Option<MusicLibrary>,
+    audiobooks: Option<GroupedMediaListing>,
+    books: Option<BooksListing>,
+    movies: Option<GroupedMediaListing>,
+    podcasts: Option<GroupedMediaListing>,
+    ringtones: Option<GroupedMediaListing>,
+    photos: Option<PhotosListing>,
+    camera: Option<DcimListing>,
+    app_docs_apps: Option<Vec<InstalledApp>>,
+    media_err: Option<String>,
+    media_mgr: MediaManagerState,
+    apps_mgr: AppsManagerState,
+    service_mgr: ServiceUiState,
+    icloud_mgr: IcloudUiState,
+    show_exit_menu: bool,
+    exit_menu_idx: usize,
+}
+
+impl AppState {
+    fn new(udid: Option<String>) -> Self {
+        Self {
+            udid,
+            section: Section::Home,
+            sidebar_idx: 0,
+            apps_idx: 0,
+            loading: true,
+            status: "Loading device info...".into(),
+            device: None,
+            device_err: None,
+            battery: None,
+            storage: None,
+            detailed_storage: None,
+            storage_idx: 0,
+            apps: Vec::new(),
+            apps_err: None,
+            music: None,
+            audiobooks: None,
+            books: None,
+            movies: None,
+            podcasts: None,
+            ringtones: None,
+            photos: None,
+            camera: None,
+            app_docs_apps: None,
+            media_err: None,
+            media_mgr: MediaManagerState::new(),
+            apps_mgr: AppsManagerState::new(),
+            service_mgr: ServiceUiState::new(),
+            icloud_mgr: IcloudUiState::new(),
+            show_exit_menu: false,
+            exit_menu_idx: 0,
+        }
+    }
+
+    fn set_section(&mut self, section: Section) {
+        self.section = section;
+        self.sidebar_idx = 0;
+    }
+
+    fn next_section(&mut self) {
+        let next = (self.section.index() + 1) % Section::ALL.len();
+        self.set_section(Section::ALL[next]);
+    }
+
+    fn prev_section(&mut self) {
+        let idx = self.section.index();
+        let prev = if idx == 0 {
+            Section::ALL.len() - 1
+        } else {
+            idx - 1
+        };
+        self.set_section(Section::ALL[prev]);
+    }
+
+    fn move_sidebar(&mut self, delta: isize) {
+        let len = self.section.sidebar_items().len();
+        if len == 0 {
+            return;
+        }
+        let next = (self.sidebar_idx as isize + delta).rem_euclid(len as isize);
+        self.sidebar_idx = next as usize;
+    }
+
+    fn move_apps(&mut self, delta: isize) {
+        if self.section == Section::Home && self.sidebar_idx == 1 {
+            if let Some(ds) = &self.detailed_storage
+                && !ds.apps.is_empty()
+            {
+                self.storage_idx =
+                    (self.storage_idx as isize + delta).rem_euclid(ds.apps.len() as isize) as usize;
+            }
+            return;
+        }
+        if self.apps.is_empty() {
+            return;
+        }
+        let next = (self.apps_idx as isize + delta).rem_euclid(self.apps.len() as isize);
+        self.apps_idx = next as usize;
+    }
+}
+
+fn spawn_refresh(udid: Option<String>, tx: mpsc::UnboundedSender<BackendMsg>) {
+    let tx_dev = tx.clone();
+    let u_dev = udid.clone();
+    tokio::spawn(async move {
+        let res = read_device_summary(u_dev.as_deref())
+            .await
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx_dev.send(BackendMsg::DeviceSummary(res));
+    });
+
+    let tx_bat = tx.clone();
+    let u_bat = udid.clone();
+    tokio::spawn(async move {
+        let res = read_battery(u_bat.as_deref())
+            .await
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx_bat.send(BackendMsg::Battery(res));
+    });
+
+    let tx_sto = tx.clone();
+    let u_sto = udid.clone();
+    tokio::spawn(async move {
+        let res = read_detailed_storage(u_sto.as_deref())
+            .await
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx_sto.send(BackendMsg::Storage(res));
+    });
+
+    let u_apps = udid.clone();
+    let tx_apps = tx.clone();
+    tokio::spawn(async move {
+        let res = list_installed_apps(u_apps.as_deref(), AppFilter::Removable)
+            .await
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx_apps.send(BackendMsg::Apps(res));
+    });
+}
+
+fn spawn_media_load(udid: Option<String>, idx: usize, tx: mpsc::UnboundedSender<BackendMsg>) {
+    tokio::spawn(async move {
+        let msg = match idx {
+            0 => BackendMsg::Music(list_music(udid.as_deref()).await.map_err(|e| format!("{e:#}"))),
+            1 => BackendMsg::Audiobooks(list_audiobooks(udid.as_deref()).await.map_err(|e| format!("{e:#}"))),
+            2 => BackendMsg::Books(list_books(udid.as_deref()).await.map_err(|e| format!("{e:#}"))),
+            3 => BackendMsg::Movies(list_movies(udid.as_deref()).await.map_err(|e| format!("{e:#}"))),
+            4 => BackendMsg::Podcasts(list_podcasts(udid.as_deref()).await.map_err(|e| format!("{e:#}"))),
+            5 => BackendMsg::Ringtones(list_ringtones(udid.as_deref()).await.map_err(|e| format!("{e:#}"))),
+            6 => BackendMsg::Photos(list_photos(udid.as_deref()).await.map_err(|e| format!("{e:#}"))),
+            7 => BackendMsg::Camera(list_dcim(udid.as_deref()).await.map_err(|e| format!("{e:#}"))),
+            _ => BackendMsg::AppDocsApps(
+                list_file_sharing_apps(udid.as_deref())
+                    .await
+                    .map_err(|e| format!("{e:#}")),
+            ),
+        };
+        let _ = tx.send(msg);
+    });
+}
+
+fn fmt_gb(bytes: Option<u64>) -> String {
+    match bytes {
+        Some(b) => format!("{:.1} GB", (b as f64) / 1_000_000_000.0),
+        None => "-".into(),
+    }
+}
+
+fn render_header(f: &mut Frame<'_>, area: Rect, app: &AppState) {
+    let titles: Vec<Line<'_>> = Section::ALL
+        .iter()
+        .map(|s| Line::from(Span::raw(s.label())))
+        .collect();
+    let tabs = Tabs::new(titles)
+        .select(app.section.index())
+        .block(Block::default().borders(Borders::ALL).title(" LiTunes "))
+        .style(Style::default().fg(Color::Gray))
+        .highlight_style(
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+        );
+    f.render_widget(tabs, area);
+}
+
+fn render_sidebar(f: &mut Frame<'_>, area: Rect, app: &AppState) {
+    let items: Vec<ListItem<'_>> = app
+        .section
+        .sidebar_items()
+        .iter()
+        .map(|item| ListItem::new(item.label))
+        .collect();
+    let sidebar_focused = (app.section == Section::Apps && app.apps_mgr.focus_sidebar)
+        || (app.section == Section::Service && app.service_mgr.focus_sidebar)
+        || (app.section == Section::Icloud && app.icloud_mgr.focus_sidebar);
+    let border_style = if sidebar_focused {
+        Style::default().fg(Color::Cyan)
+    } else {
+        Style::default()
+    };
+    let list = List::new(items)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(border_style)
+                .title(format!(" {} ", app.section.label())),
+        )
+        .highlight_style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("▸ ");
+    let mut state = ListState::default();
+    state.select(Some(app.sidebar_idx));
+    f.render_stateful_widget(list, area, &mut state);
+}
+
+fn fmt_mb_gb(bytes: u64) -> String {
+    if bytes >= 1_000_000_000 {
+        format!("{:.2} GB", bytes as f64 / 1e9)
+    } else {
+        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+    }
+}
+
+fn render_home(f: &mut Frame<'_>, area: Rect, app: &AppState) {
+    if app.sidebar_idx == 1 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(14), Constraint::Min(6)])
+            .split(area);
+
+        let mut lines = Vec::new();
+        if let Some(st) = &app.storage {
+            let total = st.total_disk_capacity.unwrap_or(0);
+            let data_cap = st.total_data_capacity.unwrap_or(0);
+            let data_avail = st.amount_data_available.unwrap_or(0);
+            let data_used = data_cap.saturating_sub(data_avail);
+            let apps_u = st.mobile_application_usage.unwrap_or(0);
+            let photo_u = st.photo_usage.unwrap_or(0);
+            let music_u = app
+                .detailed_storage
+                .as_ref()
+                .map(|d| d.music_bytes)
+                .unwrap_or(0);
+            let podcasts_u = app
+                .detailed_storage
+                .as_ref()
+                .map(|d| d.podcasts_bytes)
+                .unwrap_or(0);
+            let ringtones_u = app
+                .detailed_storage
+                .as_ref()
+                .map(|d| d.ringtones_bytes)
+                .unwrap_or(0);
+            let books_u = app
+                .detailed_storage
+                .as_ref()
+                .map(|d| d.books_bytes)
+                .unwrap_or(0);
+            let media_known = music_u
+                .saturating_add(podcasts_u)
+                .saturating_add(ringtones_u)
+                .max(st.media_usage.unwrap_or(0));
+            let known_u = apps_u
+                .saturating_add(photo_u)
+                .saturating_add(media_known)
+                .saturating_add(books_u);
+            let other_u = data_used.saturating_sub(known_u);
+            let pct = |val: u64| -> f64 {
+                if total > 0 {
+                    (val as f64 / total as f64) * 100.0
+                } else {
+                    0.0
+                }
+            };
+
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "Total capacity: {}   |   Free: {} ({:.1}%)",
+                    fmt_gb(st.total_disk_capacity),
+                    fmt_gb(st.amount_data_available),
+                    pct(data_avail)
+                ),
+                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            )));
+            lines.push(Line::from(format!(
+                "  System (OS):       {:>10}  ({:.1}%)",
+                fmt_gb(st.total_system_capacity),
+                pct(st.total_system_capacity.unwrap_or(0))
+            )));
+            lines.push(Line::from(format!(
+                "  Data partition:    {:>10}  (Used: {} | Reserved: {})",
+                fmt_gb(st.total_data_capacity),
+                fmt_gb(Some(data_used)),
+                fmt_gb(st.amount_data_reserved)
+            )));
+            lines.push(Line::from(format!(
+                "  Apps total:        {:>10}  ({:.1}%)",
+                fmt_gb(Some(apps_u)),
+                pct(apps_u)
+            )));
+            lines.push(Line::from(format!(
+                "  Photos & Videos:   {:>10}  ({:.1}%)",
+                fmt_gb(Some(photo_u)),
+                pct(photo_u)
+            )));
+            lines.push(Line::from(format!(
+                "  Music:             {:>10}  ({:.1}%)",
+                fmt_gb(Some(music_u)),
+                pct(music_u)
+            )));
+            lines.push(Line::from(format!(
+                "  Podcasts:          {:>10}  ({:.1}%)",
+                fmt_gb(Some(podcasts_u)),
+                pct(podcasts_u)
+            )));
+            lines.push(Line::from(format!(
+                "  Ringtones:         {:>10}  ({:.1}%)",
+                fmt_gb(Some(ringtones_u)),
+                pct(ringtones_u)
+            )));
+            lines.push(Line::from(format!(
+                "  Books:             {:>10}  ({:.1}%)",
+                fmt_gb(Some(books_u)),
+                pct(books_u)
+            )));
+            lines.push(Line::from(format!(
+                "  Other data:        {:>10}  ({:.1}%)",
+                fmt_gb(Some(other_u)),
+                pct(other_u)
+            )));
+        } else {
+            lines.push(Line::from("Loading storage info... (press 'r' to refresh)"));
+        }
+        let p = Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Storage Summary "),
+            )
+            .wrap(Wrap { trim: false });
+        f.render_widget(p, chunks[0]);
+
+        let total = app
+            .storage
+            .as_ref()
+            .and_then(|s| s.total_disk_capacity)
+            .unwrap_or(0);
+        let items: Vec<ListItem<'_>> = app
+            .detailed_storage
+            .as_ref()
+            .map(|ds| {
+                ds.apps
+                    .iter()
+                    .map(|a| {
+                        let p = if total > 0 {
+                            (a.total_bytes as f64 / total as f64) * 100.0
+                        } else {
+                            0.0
+                        };
+                        ListItem::new(format!(
+                            "{:<26} {:>10} ({:>4.1}%)  [App: {} + Adat: {}]",
+                            a.name,
+                            fmt_mb_gb(a.total_bytes),
+                            p,
+                            fmt_mb_gb(a.static_bytes),
+                            fmt_mb_gb(a.dynamic_bytes)
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let app_cnt = items.len();
+        let mut ls = ListState::default();
+        if !items.is_empty() {
+            ls.select(Some(app.storage_idx.min(items.len() - 1)));
+        }
+        let list = List::new(items)
+            .block(Block::default().borders(Borders::ALL).title(format!(
+                " Per-App Disk Usage ({app_cnt} apps) [j/k or PgUp/PgDn] "
+            )))
+            .highlight_style(
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            );
+        f.render_stateful_widget(list, chunks[1], &mut ls);
+        return;
+    }
+
+    let mut lines = Vec::new();
+    if let Some(err) = &app.device_err {
+        lines.push(Line::from(Span::styled(
+            format!("No iPhone connected: {err}"),
+            Style::default().fg(Color::Red),
+        )));
+    } else if let Some(dev) = &app.device {
+        lines.push(Line::from(vec![
+            Span::styled("Device: ", Style::default().fg(Color::Cyan)),
+            Span::raw(format!("{} ({})", dev.device_name, dev.product_type)),
+        ]));
+        lines.push(Line::from(format!(
+            "iOS: {} ({})   Hardware: {}   Serial: {}",
+            dev.product_version, dev.build_version, dev.hardware_model, dev.serial_number
+        )));
+        lines.push(Line::from(format!(
+            "UDID: {}   Transport: {:?}",
+            dev.udid, dev.transport
+        )));
+    } else {
+        lines.push(Line::from("Loading device info..."));
+    }
+
+    lines.push(Line::from(""));
+    if let Some(bat) = &app.battery {
+        let cap = bat.current_capacity.map_or("-".into(), |v| format!("{v}%"));
+        let chg = if bat.is_charging == Some(true) {
+            "Charging"
+        } else {
+            "On battery"
+        };
+        let cyc = bat.cycle_count.map_or("-".into(), |v| v.to_string());
+        lines.push(Line::from(format!(
+            "Battery: {cap} ({chg})   Cycles: {cyc}"
+        )));
+    }
+
+    if let Some(st) = &app.storage {
+        lines.push(Line::from(format!(
+            "Storage: {} total   |   {} free",
+            fmt_gb(st.total_disk_capacity),
+            fmt_gb(st.amount_data_available)
+        )));
+    }
+
+    let p = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Device Overview "),
+        )
+        .wrap(Wrap { trim: false });
+    f.render_widget(p, area);
+}
+
+fn render_media(f: &mut Frame<'_>, area: Rect, app: &AppState) {
+    let label = app
+        .section
+        .sidebar_items()
+        .get(app.sidebar_idx)
+        .map(|s| s.label)
+        .unwrap_or("Media");
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    if let Some(err) = &app.media_err {
+        lines.push(Line::from(Span::styled(
+            format!("Hiba: {err}"),
+            Style::default().fg(Color::Red),
+        )));
+    } else {
+        match app.sidebar_idx {
+            0 => match &app.music {
+                Some(m) => {
+                    lines.push(Line::from(format!(
+                        "Total: {} artists | {} albums | {} tracks ({})",
+                        m.artist_count,
+                        m.album_count,
+                        m.matched_tracks,
+                        fmt_gb(Some(m.total_bytes))
+                    )));
+                    lines.push(Line::from(""));
+                    for ar in &m.artists {
+                        lines.push(Line::from(Span::styled(
+                            format!("▸ {} ({} albums, {} tracks)", ar.artist, ar.album_count, ar.track_count),
+                            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                        )));
+                        for al in &ar.albums {
+                            lines.push(Line::from(format!(
+                                "    {} ({} tracks)",
+                                al.album, al.track_count
+                            )));
+                        }
+                    }
+                }
+                None => lines.push(Line::from("Press Enter or r to load Music...")),
+            },
+            1 => render_grouped_lines(&mut lines, app.audiobooks.as_ref()),
+            2 => match &app.books {
+                Some(b) => {
+                    lines.push(Line::from(format!(
+                        "Books ({} items, {} authors):",
+                        b.count, b.author_count
+                    )));
+                    for bk in &b.books {
+                        lines.push(Line::from(format!(
+                            "  [{}] {} — {} ({})",
+                            bk.extension, bk.name, bk.artist, bk.persistent_id
+                        )));
+                    }
+                }
+                None => lines.push(Line::from("Press Enter or r to load Books...")),
+            },
+            3 => render_grouped_lines(&mut lines, app.movies.as_ref()),
+            4 => render_grouped_lines(&mut lines, app.podcasts.as_ref()),
+            5 => render_grouped_lines(&mut lines, app.ringtones.as_ref()),
+            6 => match &app.photos {
+                Some(ph) => {
+                    lines.push(Line::from(format!(
+                        "Synced photos ({} photos, {} albums):",
+                        ph.asset_count, ph.album_count
+                    )));
+                    for al in &ph.albums {
+                        lines.push(Line::from(format!(
+                            "  Album: {} ({} photos)",
+                            al.album_name,
+                            al.asset_uuids.len()
+                        )));
+                    }
+                }
+                None => lines.push(Line::from("Press Enter or r to load Photos...")),
+            },
+            7 => match &app.camera {
+                Some(dc) => {
+                    lines.push(Line::from(format!(
+                        "Camera (/DCIM): {} files ({})",
+                        dc.count,
+                        fmt_gb(Some(dc.total_bytes))
+                    )));
+                    for file in &dc.files {
+                        lines.push(Line::from(format!(
+                            "  {} ({:.1} MB)",
+                            file.path,
+                            (file.size as f64) / 1_000_000.0
+                        )));
+                    }
+                }
+                None => lines.push(Line::from("Press Enter or r to load DCIM...")),
+            },
+            _ => match &app.app_docs_apps {
+                Some(apps) => {
+                    lines.push(Line::from(format!(
+                        "File-sharing apps ({}) — copy files directly into /Documents:",
+                        apps.len()
+                    )));
+                    lines.push(Line::from(""));
+                    for a in apps {
+                        lines.push(Line::from(format!(
+                            "  ▸ {:<22} {:<10} {}",
+                            a.name, a.version, a.bundle_id
+                        )));
+                    }
+                }
+                None => lines.push(Line::from("Press Enter or r to load Apps...")),
+            },
+        }
+    }
+    let p = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(format!(" {label} [Enter/r: Load] ")),
+        )
+        .wrap(Wrap { trim: false });
+    f.render_widget(p, area);
+}
+
+fn render_grouped_lines(lines: &mut Vec<Line<'_>>, listing: Option<&GroupedMediaListing>) {
+    match listing {
+        Some(l) if l.groups.is_empty() => {
+            lines.push(Line::from(format!("{} ({} items):", l.kind, l.count)));
+            for item in &l.items {
+                lines.push(Line::from(format!(
+                    "  {}  {}  [{}]",
+                    item.pid, item.title, item.location
+                )));
+            }
+        }
+        Some(l) => {
+            lines.push(Line::from(format!(
+                "{}: {} groups, {} files ({})",
+                l.kind,
+                l.group_count,
+                l.count,
+                fmt_gb(Some(l.total_bytes))
+            )));
+            for g in &l.groups {
+                lines.push(Line::from(Span::styled(
+                    format!("▸ {} — {} ({} items)", g.album, g.artist, g.item_count),
+                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                )));
+                for it in &g.items {
+                    lines.push(Line::from(format!(
+                        "    [#{}] {} ({})",
+                        it.track_number, it.title, it.location
+                    )));
+                }
+            }
+        }
+        None => lines.push(Line::from("Press Enter or r to load...")),
+    }
+}
+
+fn render_service(f: &mut Frame<'_>, area: Rect, app: &AppState) {
+    let active = app
+        .section
+        .sidebar_items()
+        .get(app.sidebar_idx)
+        .map(|s| s.label)
+        .unwrap_or("Service");
+    let mut lines = vec![Line::from(Span::styled(
+        format!("Active view: {active}"),
+        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+    ))];
+    lines.push(Line::from(""));
+    if let Some(bat) = &app.battery {
+        lines.push(Line::from(format!(
+            "Battery level: {:?}% | Charging: {:?} | Cycles: {:?}",
+            bat.current_capacity, bat.is_charging, bat.cycle_count
+        )));
+    }
+    if let Some(st) = &app.storage {
+        lines.push(Line::from(format!(
+            "Disk: {} | System: {} | Data: {} | Free: {}",
+            fmt_gb(st.total_disk_capacity),
+            fmt_gb(st.total_system_capacity),
+            fmt_gb(st.total_data_capacity),
+            fmt_gb(st.amount_data_available)
+        )));
+    }
+    let p = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Service & Diagnostics "),
+        )
+        .wrap(Wrap { trim: false });
+    f.render_widget(p, area);
+}
+
+fn render_apps(f: &mut Frame<'_>, area: Rect, app: &AppState) {
+    if let Some(err) = &app.apps_err {
+        let p = Paragraph::new(err.as_str())
+            .style(Style::default().fg(Color::Red))
+            .block(Block::default().borders(Borders::ALL).title(" Apps "));
+        f.render_widget(p, area);
+        return;
+    }
+    let items: Vec<ListItem<'_>> = app
+        .apps
+        .iter()
+        .map(|a| {
+            let docs = if a.file_sharing_enabled { "Docs" } else { "    " };
+            ListItem::new(format!(
+                "{:<6} {:<24} {:<12} [{}] {}",
+                a.app_type, a.name, a.version, docs, a.bundle_id
+            ))
+        })
+        .collect();
+    let list = List::new(items)
+        .block(Block::default().borders(Borders::ALL).title(format!(
+            " Uninstallable apps ({}) [j/k or PgUp/PgDn] ",
+            app.apps.len()
+        )))
+        .highlight_style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        );
+    let mut state = ListState::default();
+    if !app.apps.is_empty() {
+        state.select(Some(app.apps_idx));
+    }
+    f.render_stateful_widget(list, area, &mut state);
+}
+
+fn render_icloud(f: &mut Frame<'_>, area: Rect, app: &AppState) {
+    let st = litunes_icloud::status();
+    let text = format!(
+        "iCloud status: {}\nApple ID: {}\n\n(Ready for reqwest-based 2FA, Drive, Find My, and Photos modules.)",
+        if st.signed_in {
+            "Signed in"
+        } else {
+            "Not signed in"
+        },
+        st.apple_id.as_deref().unwrap_or("-")
+    );
+    let p = Paragraph::new(text)
+        .block(Block::default().borders(Borders::ALL).title(" iCloud "))
+        .wrap(Wrap { trim: false });
+    f.render_widget(p, area);
+    let _ = app;
+}
+
+fn ui(f: &mut Frame<'_>, app: &AppState) {
+    let root = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(8),
+            Constraint::Length(2),
+        ])
+        .split(f.area());
+
+    render_header(f, root[0], app);
+
+    if app.section == Section::Media {
+        render_media_pane(f, root[1], &app.media_mgr);
+    } else {
+        let body = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(34), Constraint::Min(40)])
+            .split(root[1]);
+
+        render_sidebar(f, body[0], app);
+        match app.section {
+            Section::Home => render_home(f, body[1], app),
+            Section::Media => {}
+            Section::Service => render_service_pane(
+                f,
+                body[1],
+                app.sidebar_idx,
+                app.battery.as_ref(),
+                app.storage.as_ref(),
+                &app.service_mgr,
+            ),
+            Section::Apps => render_apps_pane(f, body[1], app.sidebar_idx, &app.apps_mgr),
+            Section::Icloud => render_icloud_pane(f, body[1], app.sidebar_idx, &app.icloud_mgr),
+        }
+    }
+
+    let footer = Paragraph::new(format!(
+        " 0-4 / Tab / ←→: Main Tab   [/]: Category   ↑↓: List   r: Refresh   q / Esc: Exit Menu  |  {}",
+        app.status
+    ))
+    .style(Style::default().fg(Color::DarkGray));
+    f.render_widget(footer, root[2]);
+
+    if app.show_exit_menu {
+        render_exit_menu(f, f.area(), app);
+    }
+}
+
+fn render_exit_menu(f: &mut Frame<'_>, area: Rect, app: &AppState) {
+    let v = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage(34),
+            Constraint::Length(10),
+            Constraint::Percentage(34),
+        ])
+        .split(area);
+    let popup = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(24),
+            Constraint::Percentage(52),
+            Constraint::Percentage(24),
+        ])
+        .split(v[1])[1];
+
+    f.render_widget(ratatui::widgets::Clear, popup);
+    let opts = [
+        "1. Back to LiTunes",
+        "2. Quit LiTunes",
+        "3. Quit + Unmount AFC media (/tmp/iphone-afc)",
+    ];
+    let items: Vec<ListItem> = opts.iter().map(|s| ListItem::new(format!("  {s}"))).collect();
+    let mut ls = ListState::default();
+    ls.select(Some(app.exit_menu_idx.min(opts.len() - 1)));
+    let list = List::new(items)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .style(Style::default().bg(Color::Black).fg(Color::White))
+                .title(" Exit Menu (↑↓: Select | Enter: OK | y: Quit Now | Esc: Back) "),
+        )
+        .highlight_style(
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        );
+    f.render_stateful_widget(list, popup, &mut ls);
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args = Args::parse();
+
+    enable_raw_mode()?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen)?;
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut app = AppState::new(args.device.clone());
+    spawn_refresh(args.device.clone(), tx.clone());
+
+    let res = run_loop(&mut terminal, &mut app, &mut rx, &tx).await;
+
+    disable_raw_mode()?;
+    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    terminal.show_cursor()?;
+    res
+}
+
+async fn run_loop(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut AppState,
+    rx: &mut mpsc::UnboundedReceiver<BackendMsg>,
+    tx: &mpsc::UnboundedSender<BackendMsg>,
+) -> Result<()> {
+    let (media_tx, mut media_rx) = mpsc::unbounded_channel::<MediaAsyncMsg>();
+    let (apps_tx, mut apps_rx) = mpsc::unbounded_channel::<AppsAsyncMsg>();
+    let (svc_tx, mut svc_rx) = mpsc::unbounded_channel::<ServiceAsyncMsg>();
+    let (ic_tx, mut ic_rx) = mpsc::unbounded_channel::<IcloudAsyncMsg>();
+    loop {
+        while let Ok(msg) = media_rx.try_recv() {
+            if let Some(st) = app.media_mgr.handle_async(msg, app.udid.clone(), media_tx.clone()) {
+                app.status = st;
+            }
+        }
+        while let Ok(msg) = apps_rx.try_recv() {
+            if let Some(st) = app.apps_mgr.handle_async(msg, app.udid.clone(), apps_tx.clone()) {
+                app.status = st;
+            }
+        }
+        while let Ok(msg) = svc_rx.try_recv() {
+            if let Some(st) = app.service_mgr.handle_async(msg) {
+                app.status = st;
+            }
+        }
+        while let Ok(msg) = ic_rx.try_recv() {
+            if let Some(st) = app.icloud_mgr.handle_async(msg) {
+                app.status = st;
+            }
+        }
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                BackendMsg::DeviceSummary(Ok(d)) => {
+                    app.device = Some(d);
+                    app.device_err = None;
+                    app.loading = false;
+                    app.status = "Ready".into();
+                }
+                BackendMsg::DeviceSummary(Err(e)) => {
+                    app.device_err = Some(e);
+                    app.loading = false;
+                    app.status = "No device".into();
+                }
+                BackendMsg::Battery(Ok(b)) => app.battery = Some(b),
+                BackendMsg::Battery(Err(_)) => {}
+                BackendMsg::Storage(Ok(ds)) => {
+                    app.storage = Some(ds.summary.clone());
+                    app.detailed_storage = Some(ds);
+                }
+                BackendMsg::Storage(Err(_)) => {}
+                BackendMsg::Apps(Ok(a)) => {
+                    app.apps = a;
+                    app.apps_err = None;
+                }
+                BackendMsg::Apps(Err(e)) => app.apps_err = Some(e),
+                BackendMsg::Music(Ok(m)) => {
+                    app.music = Some(m);
+                    app.media_err = None;
+                    app.status = "Music loaded".into();
+                }
+                BackendMsg::Audiobooks(Ok(v)) => {
+                    app.audiobooks = Some(v);
+                    app.media_err = None;
+                    app.status = "Audiobooks loaded".into();
+                }
+                BackendMsg::Books(Ok(v)) => {
+                    app.books = Some(v);
+                    app.media_err = None;
+                    app.status = "Books loaded".into();
+                }
+                BackendMsg::Movies(Ok(v)) => {
+                    app.movies = Some(v);
+                    app.media_err = None;
+                    app.status = "Movies loaded".into();
+                }
+                BackendMsg::Podcasts(Ok(v)) => {
+                    app.podcasts = Some(v);
+                    app.media_err = None;
+                    app.status = "Podcasts loaded".into();
+                }
+                BackendMsg::Ringtones(Ok(v)) => {
+                    app.ringtones = Some(v);
+                    app.media_err = None;
+                    app.status = "Ringtones loaded".into();
+                }
+                BackendMsg::Photos(Ok(v)) => {
+                    app.photos = Some(v);
+                    app.media_err = None;
+                    app.status = "Photos loaded".into();
+                }
+                BackendMsg::Camera(Ok(v)) => {
+                    app.camera = Some(v);
+                    app.media_err = None;
+                    app.status = "Camera Roll (DCIM) loaded".into();
+                }
+                BackendMsg::AppDocsApps(Ok(v)) => {
+                    app.app_docs_apps = Some(v);
+                    app.media_err = None;
+                    app.status = "File-sharing apps loaded".into();
+                }
+                BackendMsg::Music(Err(e))
+                | BackendMsg::Audiobooks(Err(e))
+                | BackendMsg::Books(Err(e))
+                | BackendMsg::Movies(Err(e))
+                | BackendMsg::Podcasts(Err(e))
+                | BackendMsg::Ringtones(Err(e))
+                | BackendMsg::Photos(Err(e))
+                | BackendMsg::Camera(Err(e))
+                | BackendMsg::AppDocsApps(Err(e)) => {
+                    app.media_err = Some(e);
+                    app.status = "Media load error".into();
+                }
+            }
+        }
+
+        terminal.draw(|f| ui(f, app))?;
+
+        if event::poll(Duration::from_millis(50))?
+            && let Event::Key(key) = event::read()?
+            && key.kind == KeyEventKind::Press
+        {
+            if app.show_exit_menu {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('1') => {
+                        app.show_exit_menu = false;
+                    }
+                    KeyCode::Char('y') | KeyCode::Char('2') => break,
+                    KeyCode::Char('3') => {
+                        let _ = litunes_media::unmount_media(
+                            std::path::Path::new("/tmp/iphone-afc"),
+                            std::path::Path::new("/tmp/iphone_media"),
+                        );
+                        break;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        app.exit_menu_idx = if app.exit_menu_idx == 0 { 2 } else { app.exit_menu_idx - 1 };
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        app.exit_menu_idx = (app.exit_menu_idx + 1) % 3;
+                    }
+                    KeyCode::Enter => match app.exit_menu_idx {
+                        0 => app.show_exit_menu = false,
+                        1 => break,
+                        _ => {
+                            let _ = litunes_media::unmount_media(
+                                std::path::Path::new("/tmp/iphone-afc"),
+                                std::path::Path::new("/tmp/iphone_media"),
+                            );
+                            break;
+                        }
+                    },
+                    _ => {}
+                }
+                continue;
+            }
+            if app.section == Section::Media
+                && handle_media_modal_key(key.code, app, &media_tx)
+            {
+                continue;
+            }
+            if app.section == Section::Media
+                && handle_media_pane_key(key.code, app, &media_tx)
+            {
+                continue;
+            }
+            if app.section == Section::Apps
+                && handle_apps_modal_key(key.code, app, &apps_tx)
+            {
+                continue;
+            }
+            if app.section == Section::Apps
+                && handle_apps_pane_key(key.code, app, &apps_tx)
+            {
+                continue;
+            }
+            if app.section == Section::Service
+                && handle_service_pane_key(key.code, app, &svc_tx)
+            {
+                continue;
+            }
+            if app.section == Section::Icloud
+                && handle_icloud_pane_key(key.code, app, &ic_tx)
+            {
+                continue;
+            }
+            match key.code {
+                KeyCode::Char('q') | KeyCode::Esc | KeyCode::F(10) => {
+                    app.show_exit_menu = true;
+                    app.exit_menu_idx = 0;
+                }
+                KeyCode::Char('0') => app.set_section(Section::Home),
+                KeyCode::Char('1') => app.set_section(Section::Media),
+                KeyCode::Char('2') => app.set_section(Section::Service),
+                KeyCode::Char('3') => {
+                    app.set_section(Section::Apps);
+                    ensure_apps_submenu_loaded(app, &apps_tx);
+                }
+                KeyCode::Char('4') => app.set_section(Section::Icloud),
+                KeyCode::Tab | KeyCode::Right => {
+                    app.next_section();
+                    if app.section == Section::Apps {
+                        ensure_apps_submenu_loaded(app, &apps_tx);
+                    }
+                }
+                KeyCode::BackTab | KeyCode::Left => {
+                    app.prev_section();
+                    if app.section == Section::Apps {
+                        ensure_apps_submenu_loaded(app, &apps_tx);
+                    }
+                }
+                KeyCode::Up => app.move_sidebar(-1),
+                KeyCode::Down => app.move_sidebar(1),
+                KeyCode::Enter if app.section == Section::Media => {
+                    app.status = "Loading media...".into();
+                    spawn_media_load(app.udid.clone(), app.sidebar_idx, tx.clone());
+                }
+                KeyCode::Char('k') | KeyCode::PageUp => app.move_apps(-1),
+                KeyCode::Char('j') | KeyCode::PageDown => app.move_apps(1),
+                        KeyCode::Char('r') => {
+                    app.loading = true;
+                    app.status = "Refreshing...".into();
+                    if app.section == Section::Media {
+                        spawn_media_load(app.udid.clone(), app.sidebar_idx, tx.clone());
+                    } else {
+                        spawn_refresh(app.udid.clone(), tx.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+fn handle_media_modal_key(
+    code: KeyCode,
+    app: &mut AppState,
+    media_tx: &mpsc::UnboundedSender<MediaAsyncMsg>,
+) -> bool {
+    match &mut app.media_mgr.modal {
+        MediaModal::None => false,
+        MediaModal::SmartSend {
+            plan,
+            group_idx,
+            selected_options,
+            album_input,
+            artist_input,
+            editing_field,
+        } => {
+            if let Some(field) = *editing_field {
+                match code {
+                    KeyCode::Esc | KeyCode::Enter => *editing_field = None,
+                    KeyCode::Backspace => {
+                        let target = if field == 0 { album_input } else { artist_input };
+                        target.pop();
+                    }
+                    KeyCode::Char(c) => {
+                        let target = if field == 0 { album_input } else { artist_input };
+                        target.push(c);
+                    }
+                    _ => {}
+                }
+                return true;
+            }
+            match code {
+                KeyCode::Esc => {
+                    app.media_mgr.modal = MediaModal::None;
+                }
+                KeyCode::Left | KeyCode::BackTab => {
+                    if !plan.groups.is_empty() {
+                        *group_idx = if *group_idx == 0 {
+                            plan.groups.len() - 1
+                        } else {
+                            *group_idx - 1
+                        };
+                    }
+                }
+                KeyCode::Right | KeyCode::Tab => {
+                    if !plan.groups.is_empty() {
+                        *group_idx = (*group_idx + 1) % plan.groups.len();
+                    }
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if let Some(grp) = plan.groups.get(*group_idx)
+                        && !grp.options.is_empty()
+                    {
+                        let cur = selected_options[*group_idx];
+                        selected_options[*group_idx] = if cur == 0 {
+                            grp.options.len() - 1
+                        } else {
+                            cur - 1
+                        };
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if let Some(grp) = plan.groups.get(*group_idx)
+                        && !grp.options.is_empty()
+                    {
+                        let cur = selected_options[*group_idx];
+                        selected_options[*group_idx] = (cur + 1) % grp.options.len();
+                    }
+                }
+                KeyCode::Char('a') => *editing_field = Some(0),
+                KeyCode::Char('e') => *editing_field = Some(1),
+                KeyCode::Enter => {
+                    let album = (!album_input.trim().is_empty()).then(|| album_input.trim().to_string());
+                    let artist = (!artist_input.trim().is_empty()).then(|| artist_input.trim().to_string());
+                    let mut assignments = Vec::new();
+                    for (i, grp) in plan.groups.iter().enumerate() {
+                        let opt_idx = selected_options.get(i).copied().unwrap_or(0);
+                        if let Some(opt) = grp.options.get(opt_idx) {
+                            assignments.push(litunes_media::SmartSendAssignment {
+                                target_id: opt.target_id.clone(),
+                                files: grp.files.iter().map(std::path::PathBuf::from).collect(),
+                                remote_names: Some(grp.remote_names.clone()),
+                                album: album.clone(),
+                                artist: artist.clone(),
+                            });
+                        }
+                    }
+                    app.media_mgr.modal = MediaModal::None;
+                    app.media_mgr.busy_msg = Some("Smart Send in progress...".into());
+                    app.status = "Smart Send uploading...".into();
+                    spawn_smart_send(app.udid.clone(), assignments, media_tx.clone());
+                }
+                _ => {}
+            }
+            true
+        }
+        MediaModal::ConfirmDelete {
+            item,
+            kind,
+            app_bundle,
+        } => {
+            match code {
+                KeyCode::Char('n') | KeyCode::Esc => {
+                    app.media_mgr.modal = MediaModal::None;
+                }
+                KeyCode::Char('y') | KeyCode::Enter => {
+                    let item_c = item.clone();
+                    let bid = app_bundle.clone();
+                    let k = *kind;
+                    app.media_mgr.modal = MediaModal::None;
+                    app.media_mgr.busy_msg = Some("Deleting...".into());
+                    spawn_delete_item(app.udid.clone(), item_c, k, bid, media_tx.clone());
+                }
+                _ => {}
+            }
+            true
+        }
+    }
+}
+
+fn handle_media_pane_key(
+    code: KeyCode,
+    app: &mut AppState,
+    media_tx: &mpsc::UnboundedSender<MediaAsyncMsg>,
+) -> bool {
+    match code {
+        KeyCode::Char('v') => {
+            app.media_mgr.toggle_pane();
+            true
+        }
+        KeyCode::Down | KeyCode::Char('j') | KeyCode::PageDown => {
+            app.media_mgr.move_list(1);
+            true
+        }
+        KeyCode::Up | KeyCode::Char('k') | KeyCode::PageUp => {
+            app.media_mgr.move_list(-1);
+            true
+        }
+        KeyCode::Char('[') => {
+            app.move_sidebar(-1);
+            if app.media_mgr.pane == MediaViewPane::Phone {
+                app.media_mgr.phone_category_idx = app.sidebar_idx;
+                app.media_mgr.busy_msg = Some("Loading category...".into());
+                spawn_phone_load(app.udid.clone(), app.sidebar_idx, None, None, media_tx.clone());
+            }
+            true
+        }
+        KeyCode::Char(']') => {
+            app.move_sidebar(1);
+            if app.media_mgr.pane == MediaViewPane::Phone {
+                app.media_mgr.phone_category_idx = app.sidebar_idx;
+                app.media_mgr.busy_msg = Some("Loading category...".into());
+                spawn_phone_load(app.udid.clone(), app.sidebar_idx, None, None, media_tx.clone());
+            }
+            true
+        }
+        KeyCode::Char(' ') => {
+            match app.media_mgr.pane {
+                MediaViewPane::Local => {
+                    if let Some(entry) = app.media_mgr.local_entries.get(app.media_mgr.local_idx)
+                        && entry.name != ".."
+                    {
+                        let p = entry.path.clone();
+                        if !app.media_mgr.local_selected.remove(&p) {
+                            app.media_mgr.local_selected.insert(p);
+                        }
+                    }
+                }
+                MediaViewPane::Phone => {
+                    app.media_mgr.toggle_phone_selection();
+                }
+            }
+            true
+        }
+        KeyCode::Char('a') => {
+            match app.media_mgr.pane {
+                MediaViewPane::Local => {
+                    let selectable: Vec<std::path::PathBuf> = app
+                        .media_mgr
+                        .local_entries
+                        .iter()
+                        .filter(|e| e.name != "..")
+                        .map(|e| e.path.clone())
+                        .collect();
+                    if selectable.iter().all(|f| app.media_mgr.local_selected.contains(f)) {
+                        app.media_mgr.local_selected.clear();
+                    } else {
+                        app.media_mgr.local_selected.extend(selectable);
+                    }
+                }
+                MediaViewPane::Phone => {
+                    app.media_mgr.toggle_phone_select_all();
+                }
+            }
+            true
+        }
+        KeyCode::Char('s') if app.media_mgr.pane == MediaViewPane::Local => {
+            let files = app.media_mgr.selected_or_current_local_files();
+            if files.is_empty() {
+                app.status = "Select at least one file for Smart Send!".into();
+            } else {
+                app.media_mgr.busy_msg = Some("Analyzing targets & ID3 tags...".into());
+                spawn_smart_plan(app.udid.clone(), files, media_tx.clone());
+            }
+            true
+        }
+        KeyCode::Enter => {
+            match app.media_mgr.pane {
+                MediaViewPane::Local => {
+                    if let Some(entry) = app.media_mgr.local_entries.get(app.media_mgr.local_idx)
+                        && entry.is_dir
+                    {
+                        app.media_mgr.local_dir = entry.path.clone();
+                        app.media_mgr.local_idx = 0;
+                        app.media_mgr.reload_local_dir();
+                    }
+                }
+                MediaViewPane::Phone => match app.media_mgr.phone_level.clone() {
+                    PhoneLevel::Categories => {
+                        app.sidebar_idx = app.media_mgr.phone_idx;
+                        app.media_mgr.phone_category_idx = app.media_mgr.phone_idx;
+                        app.media_mgr.busy_msg = Some("Loading category...".into());
+                        spawn_phone_load(
+                            app.udid.clone(),
+                            app.media_mgr.phone_idx,
+                            None,
+                            None,
+                            media_tx.clone(),
+                        );
+                    }
+                    PhoneLevel::MusicArtists => {
+                        if let Some(lib) = &app.media_mgr.music_lib
+                            && let Some(art) = lib.artists.get(app.media_mgr.phone_idx)
+                        {
+                            app.media_mgr.phone_level = PhoneLevel::MusicAlbums {
+                                artist: art.artist.clone(),
+                            };
+                            app.media_mgr.phone_idx = 0;
+                            app.media_mgr.phone_loaded_label = format!("Zene / {}", art.artist);
+                        }
+                    }
+                    PhoneLevel::MusicAlbums { artist } => {
+                        if let Some(lib) = &app.media_mgr.music_lib
+                            && let Some(art) = lib.artists.iter().find(|a| a.artist == artist)
+                            && let Some(alb) = art.albums.get(app.media_mgr.phone_idx)
+                        {
+                            app.media_mgr.phone_level = PhoneLevel::MusicTracks {
+                                artist: artist.clone(),
+                                album: alb.album.clone(),
+                            };
+                            app.media_mgr.phone_idx = 0;
+                            app.media_mgr.phone_selected.clear();
+                            app.media_mgr.phone_loaded_label =
+                                format!("Zene / {artist} / {}", alb.album);
+                        }
+                    }
+                    PhoneLevel::GroupedCollections { kind } => {
+                        if let Some(lib) = &app.media_mgr.grouped_lib
+                            && let Some(grp) = lib.groups.get(app.media_mgr.phone_idx)
+                        {
+                            app.media_mgr.phone_level = PhoneLevel::GroupedItems {
+                                kind,
+                                album: grp.album.clone(),
+                            };
+                            app.media_mgr.phone_idx = 0;
+                            app.media_mgr.phone_selected.clear();
+                            app.media_mgr.phone_loaded_label = format!("{kind:?} / {}", grp.album);
+                        }
+                    }
+                    PhoneLevel::AppDocsApps => {
+                        if let Some(selected_app) =
+                            app.media_mgr.sharing_apps.get(app.media_mgr.phone_idx)
+                        {
+                            let bid = selected_app.bundle_id.clone();
+                            app.media_mgr.busy_msg =
+                                Some(format!("Loading {} /Documents...", selected_app.name));
+                            spawn_phone_load(
+                                app.udid.clone(),
+                                8,
+                                Some(bid),
+                                None,
+                                media_tx.clone(),
+                            );
+                        }
+                    }
+                    PhoneLevel::AppDocsFiles { bundle_id, .. } => {
+                        if let Some(item) = app.media_mgr.current_phone_item()
+                            && item.subtitle == "Mappa"
+                        {
+                            let next_dir = item.afc_path.clone().or(Some(item.id.clone()));
+                            app.media_mgr.busy_msg =
+                                Some(format!("Opening folder: {}...", item.title));
+                            spawn_phone_load(
+                                app.udid.clone(),
+                                8,
+                                Some(bundle_id),
+                                next_dir,
+                                media_tx.clone(),
+                            );
+                        }
+                    }
+                    PhoneLevel::MusicTracks { .. }
+                    | PhoneLevel::GroupedItems { .. }
+                    | PhoneLevel::CategoryItems { .. } => {}
+                },
+            }
+            true
+        }
+        KeyCode::Backspace => {
+            match app.media_mgr.pane {
+                MediaViewPane::Local => {
+                    if let Some(parent) = app.media_mgr.local_dir.parent() {
+                        app.media_mgr.local_dir = parent.to_path_buf();
+                        app.media_mgr.local_idx = 0;
+                        app.media_mgr.reload_local_dir();
+                    }
+                }
+                MediaViewPane::Phone => match app.media_mgr.phone_level.clone() {
+                    PhoneLevel::MusicTracks { artist, .. } => {
+                        app.media_mgr.phone_level = PhoneLevel::MusicAlbums {
+                            artist: artist.clone(),
+                        };
+                        app.media_mgr.phone_idx = 0;
+                        app.media_mgr.phone_loaded_label = format!("Zene / {artist}");
+                    }
+                    PhoneLevel::MusicAlbums { .. } => {
+                        app.media_mgr.phone_level = PhoneLevel::MusicArtists;
+                        app.media_mgr.phone_idx = 0;
+                        app.media_mgr.phone_selected.clear();
+                        app.media_mgr.phone_loaded_label = "Music — Artists".into();
+                    }
+                    PhoneLevel::GroupedItems { kind, .. } => {
+                        app.media_mgr.phone_level = PhoneLevel::GroupedCollections { kind };
+                        app.media_mgr.phone_idx = 0;
+                        app.media_mgr.phone_selected.clear();
+                        app.media_mgr.phone_loaded_label = format!("{kind:?} — Csoportok");
+                    }
+                    PhoneLevel::AppDocsFiles {
+                        bundle_id,
+                        dir: Some(cur_dir),
+                    } => {
+                        let parent_dir = std::path::Path::new(&cur_dir)
+                            .parent()
+                            .and_then(|p| p.to_str())
+                            .filter(|&p| p != "/" && p != "/Documents" && !p.is_empty())
+                            .map(ToString::to_string);
+                        app.media_mgr.busy_msg = Some("Going back...".into());
+                        spawn_phone_load(
+                            app.udid.clone(),
+                            8,
+                            Some(bundle_id),
+                            parent_dir,
+                            media_tx.clone(),
+                        );
+                    }
+                    PhoneLevel::AppDocsFiles {
+                        bundle_id: _,
+                        dir: None,
+                    } => {
+                        app.media_mgr.phone_level = PhoneLevel::AppDocsApps;
+                        app.media_mgr.phone_idx = 0;
+                        app.media_mgr.phone_loaded_label = "App Documents".into();
+                    }
+                    PhoneLevel::MusicArtists
+                    | PhoneLevel::GroupedCollections { .. }
+                    | PhoneLevel::AppDocsApps
+                    | PhoneLevel::CategoryItems { .. } => {
+                        app.media_mgr.phone_level = PhoneLevel::Categories;
+                        app.media_mgr.phone_idx = app.media_mgr.phone_category_idx;
+                        app.media_mgr.phone_selected.clear();
+                        app.media_mgr.phone_loaded_label = "Categories".into();
+                    }
+                    PhoneLevel::Categories => {}
+                },
+            }
+            true
+        }
+        KeyCode::Char('r') => {
+            match app.media_mgr.pane {
+                MediaViewPane::Local => {
+                    app.media_mgr.reload_local_dir();
+                    app.status = "Local folder refreshed".into();
+                }
+                MediaViewPane::Phone => match &app.media_mgr.phone_level {
+                    PhoneLevel::Categories => {
+                        app.status = "Select a category and press Enter".into();
+                    }
+                    PhoneLevel::MusicArtists
+                    | PhoneLevel::MusicAlbums { .. }
+                    | PhoneLevel::MusicTracks { .. } => {
+                        app.media_mgr.busy_msg = Some("Refreshing music...".into());
+                        spawn_phone_load(app.udid.clone(), 0, None, None, media_tx.clone());
+                    }
+                    PhoneLevel::GroupedCollections { kind }
+                    | PhoneLevel::GroupedItems { kind, .. } => {
+                        let sidx = if *kind == litunes_media::MediaKind::Audiobook { 1 } else { 4 };
+                        app.media_mgr.busy_msg = Some("Refreshing...".into());
+                        spawn_phone_load(app.udid.clone(), sidx, None, None, media_tx.clone());
+                    }
+                    PhoneLevel::AppDocsApps => {
+                        app.media_mgr.busy_msg = Some("Refreshing app list...".into());
+                        spawn_phone_load(app.udid.clone(), 8, None, None, media_tx.clone());
+                    }
+                    PhoneLevel::AppDocsFiles { bundle_id, dir } => {
+                        app.media_mgr.busy_msg = Some("Refreshing...".into());
+                        spawn_phone_load(
+                            app.udid.clone(),
+                            8,
+                            Some(bundle_id.clone()),
+                            dir.clone(),
+                            media_tx.clone(),
+                        );
+                    }
+                    PhoneLevel::CategoryItems { .. } => {
+                        app.media_mgr.busy_msg = Some("Refreshing...".into());
+                        spawn_phone_load(
+                            app.udid.clone(),
+                            app.media_mgr.phone_category_idx,
+                            None,
+                            None,
+                            media_tx.clone(),
+                        );
+                    }
+                },
+            }
+            true
+        }
+        KeyCode::Char('d') if app.media_mgr.pane == MediaViewPane::Phone => {
+            let entries = app.media_mgr.collect_download_entries();
+            if entries.is_empty() {
+                app.status = "Select at least one file, folder, album, or artist to download".into();
+            } else {
+                let dest = app.media_mgr.download_dest_dir();
+                app.media_mgr.busy_msg = Some(format!("Downloading ({} items/groups)...", entries.len()));
+                spawn_batch_download(app.udid.clone(), entries, dest, media_tx.clone());
+            }
+            true
+        }
+        KeyCode::Char('x') | KeyCode::Delete if app.media_mgr.pane == MediaViewPane::Phone => {
+            if let Some(item) = app.media_mgr.current_phone_item()
+                && item.capabilities.can_remove
+            {
+                let (kind, bid) = app.media_mgr.active_kind_and_bundle();
+                app.media_mgr.modal = MediaModal::ConfirmDelete {
+                    item,
+                    kind,
+                    app_bundle: bid,
+                };
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn handle_service_pane_key(
+    code: KeyCode,
+    app: &mut AppState,
+    svc_tx: &mpsc::UnboundedSender<ServiceAsyncMsg>,
+) -> bool {
+    if app.service_mgr.focus_sidebar {
+        match code {
+            KeyCode::Down | KeyCode::Char('j') => {
+                app.move_sidebar(1);
+                app.service_mgr.scroll = 0;
+                return true;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                app.move_sidebar(-1);
+                app.service_mgr.scroll = 0;
+                return true;
+            }
+            KeyCode::Enter => {
+                app.service_mgr.focus_sidebar = false;
+                if app.sidebar_idx >= 5 {
+                    let model = app
+                        .device
+                        .as_ref()
+                        .map(|d| d.product_type.clone())
+                        .unwrap_or_else(|| app.service_mgr.firmware_model.clone());
+                    app.service_mgr.busy_msg = Some(format!("Searching IPSW ({model})..."));
+                    spawn_ipsw_search(model, svc_tx.clone());
+                } else {
+                    app.service_mgr.busy_msg = Some("Loading service data...".into());
+                    spawn_service_load(app.udid.clone(), app.sidebar_idx, svc_tx.clone());
+                }
+                return true;
+            }
+            _ => return false,
+        }
+    }
+
+    if let Some(ref mut prompt) = app.service_mgr.firmware_model_prompt {
+        match code {
+            KeyCode::Esc => {
+                app.service_mgr.firmware_model_prompt = None;
+            }
+            KeyCode::Enter => {
+                let q = prompt.trim().to_string();
+                app.service_mgr.firmware_model_prompt = None;
+                if !q.is_empty() {
+                    app.service_mgr.busy_msg = Some(format!("Searching ipsw.me: {q}..."));
+                    spawn_ipsw_search(q, svc_tx.clone());
+                }
+            }
+            KeyCode::Backspace => {
+                prompt.pop();
+            }
+            KeyCode::Char(c) => {
+                prompt.push(c);
+            }
+            _ => {}
+        }
+        return true;
+    }
+
+    if let Some(mut modal) = app.service_mgr.danger_modal.take() {
+        match code {
+            KeyCode::Esc => {}
+            KeyCode::Enter => {
+                if modal.typed.trim() == modal.required_word {
+                    match modal.kind {
+                        ServiceDangerKind::RestoreBackup => {
+                            app.service_mgr.busy_msg =
+                                Some("Restoring backup...".into());
+                            spawn_backup_restore_action(
+                                app.udid.clone(),
+                                app.service_mgr.backup_password.clone(),
+                                svc_tx.clone(),
+                            );
+                        }
+                        ServiceDangerKind::EraseDevice => {
+                            app.service_mgr.busy_msg =
+                                Some("Sending factory reset (EraseDevice)...".into());
+                            spawn_erase_device_action(app.udid.clone(), svc_tx.clone());
+                        }
+                        ServiceDangerKind::IpswFlash {
+                            ipsw_path,
+                            erase,
+                            version,
+                        } => {
+                            let mode = if erase { "Clean Restore" } else { "Update" };
+                            app.service_mgr.busy_msg =
+                                Some(format!("Running iOS {version} {mode}..."));
+                            spawn_ipsw_flash_action(
+                                app.udid.clone(),
+                                ipsw_path,
+                                erase,
+                                svc_tx.clone(),
+                            );
+                        }
+                    }
+                } else {
+                    app.status = format!(
+                        "Invalid confirmation word (expected: {}) — action cancelled.",
+                        modal.required_word
+                    );
+                }
+            }
+            KeyCode::Backspace => {
+                modal.typed.pop();
+                app.service_mgr.danger_modal = Some(modal);
+            }
+            KeyCode::Char(c) => {
+                modal.typed.push(c);
+                app.service_mgr.danger_modal = Some(modal);
+            }
+            _ => {
+                app.service_mgr.danger_modal = Some(modal);
+            }
+        }
+        return true;
+    }
+
+    if let Some(ref mut pw) = app.service_mgr.backup_password_prompt {
+        match code {
+            KeyCode::Esc => {
+                app.service_mgr.backup_password_prompt = None;
+            }
+            KeyCode::Enter => {
+                let val = pw.trim().to_string();
+                app.service_mgr.backup_password_prompt = None;
+                app.service_mgr.backup_password = if val.is_empty() { None } else { Some(val) };
+            }
+            KeyCode::Backspace => {
+                pw.pop();
+            }
+            KeyCode::Char(c) => {
+                pw.push(c);
+            }
+            _ => {}
+        }
+        return true;
+    }
+
+    if let Some(cancel) = &app.service_mgr.firmware_dl_cancel
+        && matches!(code, KeyCode::Char('c') | KeyCode::Esc)
+    {
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        app.service_mgr.firmware_dl_status = Some("Cancelling download...".into());
+        return true;
+    }
+
+    match code {
+        KeyCode::Char('b') | KeyCode::Backspace => {
+            app.service_mgr.focus_sidebar = true;
+            true
+        }
+        KeyCode::Down | KeyCode::Char('j') | KeyCode::PageDown => {
+            if app.sidebar_idx == 4 {
+                let n = BACKUP_MENU_ITEMS.len();
+                app.service_mgr.backup_idx = (app.service_mgr.backup_idx + 1) % n;
+            } else if app.sidebar_idx >= 5 {
+                let n = app.service_mgr.firmware_releases.len();
+                if n > 0 {
+                    app.service_mgr.firmware_idx = (app.service_mgr.firmware_idx + 1) % n;
+                }
+            } else {
+                app.service_mgr.scroll = app.service_mgr.scroll.saturating_add(1);
+            }
+            true
+        }
+        KeyCode::Up | KeyCode::Char('k') | KeyCode::PageUp => {
+            if app.sidebar_idx == 4 {
+                let n = BACKUP_MENU_ITEMS.len();
+                app.service_mgr.backup_idx = if app.service_mgr.backup_idx == 0 {
+                    n - 1
+                } else {
+                    app.service_mgr.backup_idx - 1
+                };
+            } else if app.sidebar_idx >= 5 {
+                let n = app.service_mgr.firmware_releases.len();
+                if n > 0 {
+                    app.service_mgr.firmware_idx = if app.service_mgr.firmware_idx == 0 {
+                        n - 1
+                    } else {
+                        app.service_mgr.firmware_idx - 1
+                    };
+                }
+            } else {
+                app.service_mgr.scroll = app.service_mgr.scroll.saturating_sub(1);
+            }
+            true
+        }
+        KeyCode::Char('p') if app.sidebar_idx == 4 => {
+            app.service_mgr.backup_password_prompt = Some(String::new());
+            true
+        }
+        KeyCode::Enter if app.sidebar_idx == 4 => {
+            if let Some(&(label, cat_opt, exp_opt)) =
+                BACKUP_MENU_ITEMS.get(app.service_mgr.backup_idx)
+            {
+                if app.service_mgr.backup_idx == 8 {
+                    if !app.service_mgr.backup_ready {
+                        app.status = "Create a backup first (row 1)!".into();
+                        return true;
+                    }
+                    app.service_mgr.danger_modal = Some(ServiceDangerModal {
+                        kind: ServiceDangerKind::RestoreBackup,
+                        required_word: "RESTORE",
+                        typed: String::new(),
+                        warning: "WARNING! Full backup will be restored to your iPhone (overwrites current data)!".into(),
+                    });
+                    return true;
+                }
+                if app.service_mgr.backup_idx == 9 {
+                    app.service_mgr.danger_modal = Some(ServiceDangerModal {
+                        kind: ServiceDangerKind::EraseDevice,
+                        required_word: "ERASE",
+                        typed: String::new(),
+                        warning: "WARNING! Factory reset (Erase All Content & Settings): ALL data on the iPhone will be erased!".into(),
+                    });
+                    return true;
+                }
+                if cat_opt.is_some() && !app.service_mgr.backup_ready {
+                    app.status = "Create a backup first (row 1: Incremental Backup)!".into();
+                    return true;
+                }
+                app.service_mgr.busy_msg = Some(format!("Running: {label}..."));
+                if let Some(cat) = cat_opt {
+                    spawn_backup_category_export(
+                        app.udid.clone(),
+                        cat,
+                        exp_opt,
+                        app.service_mgr.backup_password.clone(),
+                        svc_tx.clone(),
+                    );
+                } else {
+                    spawn_backup_action(app.udid.clone(), svc_tx.clone());
+                }
+            }
+            true
+        }
+        KeyCode::Char('f') | KeyCode::Char('/') if app.sidebar_idx >= 5 => {
+            app.service_mgr.firmware_model_prompt = Some(app.service_mgr.firmware_model.clone());
+            true
+        }
+        KeyCode::Enter | KeyCode::Char('d') if app.sidebar_idx >= 5 => {
+            if app.service_mgr.firmware_dl_cancel.is_none()
+                && let Some(rel) = app
+                    .service_mgr
+                    .firmware_releases
+                    .get(app.service_mgr.firmware_idx)
+                    .cloned()
+            {
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                app.service_mgr.firmware_dl_cancel = Some(cancel.clone());
+                app.service_mgr.firmware_dl_status = Some(format!(
+                    "Starting download: iOS {} ({})...",
+                    rel.version, rel.buildid
+                ));
+                spawn_ipsw_download(rel.url, cancel, svc_tx.clone());
+            }
+            true
+        }
+        KeyCode::Char('u') | KeyCode::Char('e') if app.sidebar_idx >= 5 => {
+            let erase = code == KeyCode::Char('e');
+            if let Some(rel) = app
+                .service_mgr
+                .firmware_releases
+                .get(app.service_mgr.firmware_idx)
+                .cloned()
+            {
+                if let Some(local_ipsw) = local_ipsw_path_for_url(&rel.url) {
+                    app.service_mgr.danger_modal = Some(ServiceDangerModal {
+                        kind: ServiceDangerKind::IpswFlash {
+                            ipsw_path: local_ipsw,
+                            erase,
+                            version: rel.version.clone(),
+                        },
+                        required_word: if erase { "ERASE" } else { "UPDATE" },
+                        typed: String::new(),
+                        warning: if erase {
+                            format!(
+                                "WARNING! Clean reinstall (idevicerestore --erase) with iOS {} — ALL data on the iPhone will be erased!",
+                                rel.version
+                            )
+                        } else {
+                            format!(
+                                "iOS {} update (idevicerestore, preserving data). Make sure you have a recent backup!",
+                                rel.version
+                            )
+                        },
+                    });
+                } else {
+                    app.status =
+                        "Download the selected IPSW file first (Enter / d)!".into();
+                }
+            }
+            true
+        }
+        KeyCode::Char('r') => {
+            if app.sidebar_idx >= 5 {
+                let model = app.service_mgr.firmware_model.clone();
+                app.service_mgr.busy_msg = Some(format!("Refreshing IPSW ({model})..."));
+                spawn_ipsw_search(model, svc_tx.clone());
+            } else {
+                app.service_mgr.busy_msg = Some("Refreshing service info...".into());
+                spawn_service_load(app.udid.clone(), app.sidebar_idx, svc_tx.clone());
+            }
+            true
+        }
+        KeyCode::Char('s') => {
+            app.service_mgr.busy_msg = Some("Running AFC Speed Test (8 MB)...".into());
+            spawn_speedtest_action(app.udid.clone(), svc_tx.clone());
+            true
+        }
+        KeyCode::Char('m') if app.sidebar_idx == 4 => {
+            app.service_mgr.busy_msg = Some("Starting backup...".into());
+            spawn_backup_action(app.udid.clone(), svc_tx.clone());
+            true
+        }
+        _ => false,
+    }
+}
+
+fn handle_icloud_pane_key(
+    code: KeyCode,
+    app: &mut AppState,
+    ic_tx: &mpsc::UnboundedSender<IcloudAsyncMsg>,
+) -> bool {
+    if app.icloud_mgr.focus_sidebar {
+        match code {
+            KeyCode::Down | KeyCode::Char('j') => {
+                app.move_sidebar(1);
+                app.icloud_mgr.scroll = 0;
+                return true;
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                app.move_sidebar(-1);
+                app.icloud_mgr.scroll = 0;
+                return true;
+            }
+            KeyCode::Enter => {
+                app.icloud_mgr.focus_sidebar = false;
+                app.icloud_mgr.busy_msg = Some("Fetching iCloud data...".into());
+                spawn_icloud_load(app.sidebar_idx, false, ic_tx.clone());
+                return true;
+            }
+            _ => return false,
+        }
+    }
+
+    if let Some(mut modal) = app.icloud_mgr.upload_target_modal.take() {
+        if let Some(ref mut buf) = modal.custom_input {
+            match code {
+                KeyCode::Esc => {
+                    modal.custom_input = None;
+                    app.icloud_mgr.upload_target_modal = Some(modal);
+                }
+                KeyCode::Enter => {
+                    let remote = if buf.trim().is_empty() {
+                        app.icloud_mgr.drive_path.clone()
+                    } else if buf.trim().starts_with('/') {
+                        buf.trim().to_string()
+                    } else if app.icloud_mgr.drive_path == "/" {
+                        format!("/{}", buf.trim())
+                    } else {
+                        format!("{}/{}", app.icloud_mgr.drive_path, buf.trim())
+                    };
+                    app.icloud_mgr.busy_msg = Some(format!(
+                        "Uploading to iCloud Drive ({remote}): {} items...",
+                        modal.paths.len()
+                    ));
+                    spawn_drive_upload(modal.paths, remote, ic_tx.clone());
+                }
+                KeyCode::Backspace => {
+                    buf.pop();
+                    app.icloud_mgr.upload_target_modal = Some(modal);
+                }
+                KeyCode::Char(c) => {
+                    buf.push(c);
+                    app.icloud_mgr.upload_target_modal = Some(modal);
+                }
+                _ => {
+                    app.icloud_mgr.upload_target_modal = Some(modal);
+                }
+            }
+            return true;
+        }
+
+        match code {
+            KeyCode::Esc => {}
+            KeyCode::Down | KeyCode::Char('j') if !modal.options.is_empty() => {
+                modal.selected_idx = (modal.selected_idx + 1) % modal.options.len();
+                app.icloud_mgr.upload_target_modal = Some(modal);
+            }
+            KeyCode::Up | KeyCode::Char('k') if !modal.options.is_empty() => {
+                modal.selected_idx = if modal.selected_idx == 0 {
+                    modal.options.len() - 1
+                } else {
+                    modal.selected_idx - 1
+                };
+                app.icloud_mgr.upload_target_modal = Some(modal);
+            }
+            KeyCode::Char('n') => {
+                let prefix = if app.icloud_mgr.drive_path == "/" {
+                    "/".to_string()
+                } else {
+                    format!("{}/", app.icloud_mgr.drive_path)
+                };
+                modal.custom_input = Some(prefix);
+                app.icloud_mgr.upload_target_modal = Some(modal);
+            }
+            KeyCode::Enter => {
+                let remote = modal
+                    .options
+                    .get(modal.selected_idx)
+                    .cloned()
+                    .unwrap_or_else(|| app.icloud_mgr.drive_path.clone());
+                app.icloud_mgr.busy_msg = Some(format!(
+                    "Uploading to iCloud Drive ({remote}): {} items...",
+                    modal.paths.len()
+                ));
+                spawn_drive_upload(modal.paths, remote, ic_tx.clone());
+            }
+            _ => {
+                app.icloud_mgr.upload_target_modal = Some(modal);
+            }
+        }
+        return true;
+    }
+
+    if let Some(target) = app.icloud_mgr.confirm_delete.clone() {
+        return match code {
+            KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                app.icloud_mgr.confirm_delete = None;
+                match target {
+                    IcloudDeleteTarget::Drive {
+                        remote_path,
+                        reload_dir,
+                        label,
+                    } => {
+                        app.icloud_mgr.busy_msg = Some(format!("Deleting (iCloud Drive): {label}..."));
+                        spawn_drive_delete(remote_path, reload_dir, ic_tx.clone());
+                    }
+                    IcloudDeleteTarget::Photo { id, filename } => {
+                        app.icloud_mgr.busy_msg = Some(format!("Deleting (Photos): {filename}..."));
+                        spawn_photo_delete(id, ic_tx.clone());
+                    }
+                }
+                true
+            }
+            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                app.icloud_mgr.confirm_delete = None;
+                true
+            }
+            _ => true,
+        };
+    }
+
+    if (app.sidebar_idx == 2 || app.sidebar_idx == 3) && code == KeyCode::Char('v') {
+        app.icloud_mgr.pane = match app.icloud_mgr.pane {
+            IcloudViewPane::Cloud => {
+                app.icloud_mgr.reload_local_dir();
+                IcloudViewPane::Local
+            }
+            IcloudViewPane::Local => IcloudViewPane::Cloud,
+        };
+        return true;
+    }
+
+    if (app.sidebar_idx == 2 || app.sidebar_idx == 3)
+        && app.icloud_mgr.pane == IcloudViewPane::Local
+    {
+        return match code {
+            KeyCode::Char('b') => {
+                app.icloud_mgr.focus_sidebar = true;
+                true
+            }
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::PageDown => {
+                let n = app.icloud_mgr.local_entries.len();
+                if n > 0 {
+                    app.icloud_mgr.local_idx = (app.icloud_mgr.local_idx + 1) % n;
+                }
+                true
+            }
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::PageUp => {
+                let n = app.icloud_mgr.local_entries.len();
+                if n > 0 {
+                    app.icloud_mgr.local_idx = if app.icloud_mgr.local_idx == 0 {
+                        n - 1
+                    } else {
+                        app.icloud_mgr.local_idx - 1
+                    };
+                }
+                true
+            }
+            KeyCode::Char(' ') => {
+                app.icloud_mgr.toggle_local_select();
+                true
+            }
+            KeyCode::Char('a') => {
+                app.icloud_mgr.toggle_local_select_all();
+                true
+            }
+            KeyCode::Enter => {
+                if let Some(ent) = app
+                    .icloud_mgr
+                    .local_entries
+                    .get(app.icloud_mgr.local_idx)
+                    .cloned()
+                {
+                    if ent.is_dir {
+                        app.icloud_mgr.local_dir = ent.path;
+                        app.icloud_mgr.local_idx = 0;
+                        app.icloud_mgr.reload_local_dir();
+                    } else {
+                        app.icloud_mgr.toggle_local_select();
+                    }
+                }
+                true
+            }
+            KeyCode::Backspace | KeyCode::Left => {
+                if let Some(parent) = app.icloud_mgr.local_dir.parent() {
+                    app.icloud_mgr.local_dir = parent.to_path_buf();
+                    app.icloud_mgr.local_idx = 0;
+                    app.icloud_mgr.reload_local_dir();
+                } else if code == KeyCode::Backspace {
+                    app.icloud_mgr.focus_sidebar = true;
+                }
+                true
+            }
+            KeyCode::Char('r') => {
+                app.icloud_mgr.reload_local_dir();
+                true
+            }
+            KeyCode::Char('u') | KeyCode::Char('s') => {
+                let paths = app.icloud_mgr.selected_or_current_local_paths();
+                if paths.is_empty() {
+                    app.status = "Select at least one file or folder!".into();
+                } else if app.sidebar_idx == 2 {
+                    let mut options = vec![app.icloud_mgr.drive_path.clone()];
+                    if app.icloud_mgr.drive_path != "/" {
+                        options.push("/".into());
+                    }
+                    for ent in &app.icloud_mgr.drive_entries {
+                        if ent.kind == "folder" || ent.kind == "app_library" {
+                            let full = if app.icloud_mgr.drive_path == "/" {
+                                format!("/{}", ent.name)
+                            } else {
+                                format!("{}/{}", app.icloud_mgr.drive_path, ent.name)
+                            };
+                            if !options.contains(&full) {
+                                options.push(full);
+                            }
+                        }
+                    }
+                    app.icloud_mgr.upload_target_modal = Some(DriveUploadTargetModal {
+                        paths,
+                        options,
+                        selected_idx: 0,
+                        custom_input: None,
+                    });
+                } else {
+                    app.icloud_mgr.busy_msg =
+                        Some(format!("Uploading to iCloud Photos: {} items...", paths.len()));
+                    spawn_photos_upload(paths, ic_tx.clone());
+                }
+                true
+            }
+            _ => false,
+        };
+    }
+
+    let parent_drive_path = |cur: &str| -> String {
+        let trimmed = cur.trim_end_matches('/');
+        match trimmed.rfind('/') {
+            Some(0) | None => "/".into(),
+            Some(pos) => trimmed[..pos].to_string(),
+        }
+    };
+
+    match code {
+        KeyCode::Char('b') => {
+            app.icloud_mgr.focus_sidebar = true;
+            true
+        }
+        KeyCode::Backspace | KeyCode::Left if app.sidebar_idx == 2 => {
+            if app.icloud_mgr.drive_path != "/" {
+                let p = parent_drive_path(&app.icloud_mgr.drive_path);
+                app.icloud_mgr.busy_msg = Some(format!("Loading folder: {p}..."));
+                spawn_drive_ls(p, ic_tx.clone());
+            } else if code == KeyCode::Backspace {
+                app.icloud_mgr.focus_sidebar = true;
+            }
+            true
+        }
+        KeyCode::Backspace => {
+            app.icloud_mgr.focus_sidebar = true;
+            true
+        }
+        KeyCode::Down | KeyCode::Char('j') | KeyCode::PageDown => {
+            if app.sidebar_idx == 1 {
+                let n = app
+                    .icloud_mgr
+                    .fetch_report
+                    .as_ref()
+                    .map_or(0, |r| r.devices.len());
+                if n > 0 {
+                    app.icloud_mgr.device_idx = (app.icloud_mgr.device_idx + 1) % n;
+                }
+            } else if app.sidebar_idx == 2 {
+                let has_parent = usize::from(app.icloud_mgr.drive_path != "/");
+                let total = has_parent + app.icloud_mgr.drive_entries.len();
+                if total > 0 {
+                    app.icloud_mgr.drive_idx = (app.icloud_mgr.drive_idx + 1) % total;
+                }
+            } else if app.sidebar_idx == 3 {
+                let n = app.icloud_mgr.photos.len();
+                if n > 0 {
+                    app.icloud_mgr.photo_idx = (app.icloud_mgr.photo_idx + 1) % n;
+                }
+            } else {
+                app.icloud_mgr.scroll = app.icloud_mgr.scroll.saturating_add(1);
+            }
+            true
+        }
+        KeyCode::Up | KeyCode::Char('k') | KeyCode::PageUp => {
+            if app.sidebar_idx == 1 {
+                let n = app
+                    .icloud_mgr
+                    .fetch_report
+                    .as_ref()
+                    .map_or(0, |r| r.devices.len());
+                if n > 0 {
+                    app.icloud_mgr.device_idx = if app.icloud_mgr.device_idx == 0 {
+                        n - 1
+                    } else {
+                        app.icloud_mgr.device_idx - 1
+                    };
+                }
+            } else if app.sidebar_idx == 2 {
+                let has_parent = usize::from(app.icloud_mgr.drive_path != "/");
+                let total = has_parent + app.icloud_mgr.drive_entries.len();
+                if total > 0 {
+                    app.icloud_mgr.drive_idx = if app.icloud_mgr.drive_idx == 0 {
+                        total - 1
+                    } else {
+                        app.icloud_mgr.drive_idx - 1
+                    };
+                }
+            } else if app.sidebar_idx == 3 {
+                let n = app.icloud_mgr.photos.len();
+                if n > 0 {
+                    app.icloud_mgr.photo_idx = if app.icloud_mgr.photo_idx == 0 {
+                        n - 1
+                    } else {
+                        app.icloud_mgr.photo_idx - 1
+                    };
+                }
+            } else {
+                app.icloud_mgr.scroll = app.icloud_mgr.scroll.saturating_sub(1);
+            }
+            true
+        }
+        KeyCode::Enter if app.sidebar_idx == 2 => {
+            let has_parent = app.icloud_mgr.drive_path != "/";
+            if has_parent && app.icloud_mgr.drive_idx == 0 {
+                let p = parent_drive_path(&app.icloud_mgr.drive_path);
+                app.icloud_mgr.busy_msg = Some(format!("Loading folder: {p}..."));
+                spawn_drive_ls(p, ic_tx.clone());
+            } else {
+                let entry_idx = app
+                    .icloud_mgr
+                    .drive_idx
+                    .saturating_sub(usize::from(has_parent));
+                if let Some(entry) = app.icloud_mgr.drive_entries.get(entry_idx).cloned() {
+                    let next_path = if app.icloud_mgr.drive_path == "/" {
+                        format!("/{}", entry.name)
+                    } else {
+                        format!("{}/{}", app.icloud_mgr.drive_path, entry.name)
+                    };
+                    if entry.kind == "folder" || entry.kind == "app_library" {
+                        app.icloud_mgr.busy_msg = Some(format!("Loading folder: {next_path}..."));
+                        spawn_drive_ls(next_path, ic_tx.clone());
+                    } else {
+                        app.icloud_mgr.busy_msg =
+                            Some(format!("Downloading & opening: {}...", entry.name));
+                        spawn_drive_open(next_path, entry.name, ic_tx.clone());
+                    }
+                }
+            }
+            true
+        }
+        KeyCode::Enter if app.sidebar_idx == 3 => {
+            if let Some(p) = app.icloud_mgr.photos.get(app.icloud_mgr.photo_idx).cloned() {
+                app.icloud_mgr.busy_msg =
+                    Some(format!("Downloading & opening: {}...", p.filename));
+                spawn_photo_open(p.id, p.filename, ic_tx.clone());
+            }
+            true
+        }
+        KeyCode::Char('x') | KeyCode::Delete if app.sidebar_idx == 2 => {
+            let has_parent = app.icloud_mgr.drive_path != "/";
+            if !(has_parent && app.icloud_mgr.drive_idx == 0) {
+                let entry_idx = app
+                    .icloud_mgr
+                    .drive_idx
+                    .saturating_sub(usize::from(has_parent));
+                if let Some(entry) = app.icloud_mgr.drive_entries.get(entry_idx).cloned() {
+                    let remote_path = if app.icloud_mgr.drive_path == "/" {
+                        format!("/{}", entry.name)
+                    } else {
+                        format!("{}/{}", app.icloud_mgr.drive_path, entry.name)
+                    };
+                    app.icloud_mgr.confirm_delete = Some(IcloudDeleteTarget::Drive {
+                        remote_path,
+                        reload_dir: app.icloud_mgr.drive_path.clone(),
+                        label: entry.name,
+                    });
+                }
+            }
+            true
+        }
+        KeyCode::Char('x') | KeyCode::Delete if app.sidebar_idx == 3 => {
+            if let Some(p) = app.icloud_mgr.photos.get(app.icloud_mgr.photo_idx).cloned() {
+                app.icloud_mgr.confirm_delete = Some(IcloudDeleteTarget::Photo {
+                    id: p.id,
+                    filename: p.filename,
+                });
+            }
+            true
+        }
+        KeyCode::Char('r') => {
+            if app.sidebar_idx == 2 {
+                let p = app.icloud_mgr.drive_path.clone();
+                app.icloud_mgr.busy_msg = Some(format!("Refreshing iCloud Drive ({p})..."));
+                spawn_drive_ls(p, ic_tx.clone());
+            } else {
+                app.icloud_mgr.busy_msg = Some("Refreshing iCloud...".into());
+                spawn_icloud_load(app.sidebar_idx, app.sidebar_idx == 1, ic_tx.clone());
+            }
+            true
+        }
+        KeyCode::Char('p') if app.sidebar_idx == 1 => {
+            app.icloud_mgr.busy_msg = Some("Sending Find My sound...".into());
+            spawn_icloud_sound(app.icloud_mgr.device_idx, ic_tx.clone());
+            true
+        }
+        _ => false,
+    }
+}
+
+fn ensure_apps_submenu_loaded(app: &mut AppState, apps_tx: &mpsc::UnboundedSender<AppsAsyncMsg>) {
+    match app.sidebar_idx {
+        0 if app.apps_mgr.installed.is_empty() => {
+            app.apps_mgr.busy_msg = Some("Loading installed apps...".into());
+            spawn_load_installed(app.udid.clone(), app.apps_mgr.filter, apps_tx.clone());
+        }
+        1 => {
+            app.apps_mgr.reload_ipa_dir();
+        }
+        3 if app.apps_mgr.purchased.is_empty() => {
+            app.apps_mgr.busy_msg = Some("Loading purchased apps...".into());
+            spawn_load_purchases(apps_tx.clone());
+        }
+        _ => {}
+    }
+}
+
+fn handle_apps_modal_key(
+    code: KeyCode,
+    app: &mut AppState,
+    apps_tx: &mpsc::UnboundedSender<AppsAsyncMsg>,
+) -> bool {
+    match &mut app.apps_mgr.modal {
+        AppsModal::None => false,
+        AppsModal::ConfirmUninstall { app: target_app } => {
+            match code {
+                KeyCode::Char('n') | KeyCode::Esc => app.apps_mgr.modal = AppsModal::None,
+                KeyCode::Char('y') | KeyCode::Enter => {
+                    let bid = target_app.bundle_id.clone();
+                    app.apps_mgr.modal = AppsModal::None;
+                    app.apps_mgr.busy_msg = Some(format!("Deleting: {bid}..."));
+                    spawn_uninstall(app.udid.clone(), bid, apps_tx.clone());
+                }
+                _ => {}
+            }
+            true
+        }
+        AppsModal::ConfirmDocDelete { bundle_id, item } => {
+            match code {
+                KeyCode::Char('n') | KeyCode::Esc => app.apps_mgr.modal = AppsModal::None,
+                KeyCode::Char('y') | KeyCode::Enter => {
+                    let bid = bundle_id.clone();
+                    let it = item.clone();
+                    let dir = app.apps_mgr.active_dir.clone();
+                    app.apps_mgr.modal = AppsModal::None;
+                    app.apps_mgr.busy_msg = Some(format!("Deleting: {}...", it.title));
+                    spawn_doc_delete(app.udid.clone(), bid, dir, it, apps_tx.clone());
+                }
+                _ => {}
+            }
+            true
+        }
+        AppsModal::InputPrompt { value, kind, .. } => {
+            match code {
+                KeyCode::Esc => app.apps_mgr.modal = AppsModal::None,
+                KeyCode::Backspace => {
+                    value.pop();
+                }
+                KeyCode::Char(c) => {
+                    value.push(c);
+                }
+                KeyCode::Enter => {
+                    let val = value.trim().to_string();
+                    let k = kind.clone();
+                    app.apps_mgr.modal = AppsModal::None;
+                    if val.is_empty() {
+                        return true;
+                    }
+                    match k {
+                        InputPromptKind::StoreSearch => {
+                            app.apps_mgr.store_query = val.clone();
+                            app.apps_mgr.busy_msg = Some(format!("Searching: {val}..."));
+                            spawn_store_search(val, apps_tx.clone());
+                        }
+                        InputPromptKind::UploadAppDoc { bundle_id } => {
+                            let path = std::path::PathBuf::from(&val);
+                            if !path.is_file() {
+                                app.status = format!("File not found: {}", path.display());
+                            } else {
+                                let dir = app.apps_mgr.active_dir.clone();
+                                app.apps_mgr.busy_msg = Some(format!("Uploading: {}...", path.display()));
+                                spawn_doc_upload(app.udid.clone(), bundle_id, dir, path, apps_tx.clone());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            true
+        }
+    }
+}
+
+fn handle_apps_pane_key(
+    code: KeyCode,
+    app: &mut AppState,
+    apps_tx: &mpsc::UnboundedSender<AppsAsyncMsg>,
+) -> bool {
+    if app.apps_mgr.focus_sidebar {
+        match code {
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Char(']') => {
+                app.move_sidebar(1);
+                ensure_apps_submenu_loaded(app, apps_tx);
+                return true;
+            }
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('[') => {
+                app.move_sidebar(-1);
+                ensure_apps_submenu_loaded(app, apps_tx);
+                return true;
+            }
+            KeyCode::Enter => {
+                app.apps_mgr.focus_sidebar = false;
+                ensure_apps_submenu_loaded(app, apps_tx);
+                return true;
+            }
+            _ => return false,
+        }
+    }
+
+    match code {
+        KeyCode::Char('b') => {
+            app.apps_mgr.focus_sidebar = true;
+            true
+        }
+        KeyCode::Backspace if matches!(app.sidebar_idx, 0 | 2 | 3) => {
+            app.apps_mgr.focus_sidebar = true;
+            true
+        }
+        KeyCode::Char('[') => {
+            app.move_sidebar(-1);
+            ensure_apps_submenu_loaded(app, apps_tx);
+            true
+        }
+        KeyCode::Char(']') => {
+            app.move_sidebar(1);
+            ensure_apps_submenu_loaded(app, apps_tx);
+            true
+        }
+        KeyCode::Down | KeyCode::Char('j') | KeyCode::PageDown => {
+            app.apps_mgr.move_list(app.sidebar_idx, 1);
+            true
+        }
+        KeyCode::Up | KeyCode::Char('k') | KeyCode::PageUp => {
+            app.apps_mgr.move_list(app.sidebar_idx, -1);
+            true
+        }
+        KeyCode::Char('r') => {
+            match app.sidebar_idx {
+                0 => {
+                    app.apps_mgr.busy_msg = Some("Refreshing apps...".into());
+                    spawn_load_installed(app.udid.clone(), app.apps_mgr.filter, apps_tx.clone());
+                }
+                1 => {
+                    app.apps_mgr.reload_ipa_dir();
+                    app.status = "IPA folder refreshed".into();
+                }
+                3 => {
+                    app.apps_mgr.busy_msg = Some("Refreshing purchased apps...".into());
+                    spawn_load_purchases(apps_tx.clone());
+                }
+                _ => {}
+            }
+            true
+        }
+        KeyCode::Char('f') if app.sidebar_idx == 0 => {
+            app.apps_mgr.cycle_filter();
+            app.apps_mgr.busy_msg = Some(format!("Filter: {:?}...", app.apps_mgr.filter));
+            spawn_load_installed(app.udid.clone(), app.apps_mgr.filter, apps_tx.clone());
+            true
+        }
+        KeyCode::Char('x') | KeyCode::Delete if app.sidebar_idx == 0 => {
+            if let Some(target) = app.apps_mgr.installed.get(app.apps_mgr.installed_idx).cloned() {
+                app.apps_mgr.modal = AppsModal::ConfirmUninstall { app: target };
+            }
+            true
+        }
+        KeyCode::Enter | KeyCode::Char('i') if app.sidebar_idx == 1 => {
+            if let Some(entry) = app.apps_mgr.ipa_entries.get(app.apps_mgr.ipa_idx).cloned() {
+                if entry.is_dir {
+                    if code == KeyCode::Enter {
+                        app.apps_mgr.ipa_dir = entry.path;
+                        app.apps_mgr.ipa_idx = 0;
+                        app.apps_mgr.reload_ipa_dir();
+                    }
+                } else {
+                    app.apps_mgr.busy_msg = Some(format!("Installing: {}...", entry.name));
+                    spawn_install_ipa(app.udid.clone(), entry.path, apps_tx.clone());
+                }
+            }
+            true
+        }
+        KeyCode::Backspace if app.sidebar_idx == 1 => {
+            if let Some(parent) = app.apps_mgr.ipa_dir.parent() {
+                app.apps_mgr.ipa_dir = parent.to_path_buf();
+                app.apps_mgr.ipa_idx = 0;
+                app.apps_mgr.reload_ipa_dir();
+            }
+            true
+        }
+        KeyCode::Char('/') | KeyCode::Char('s') if app.sidebar_idx == 2 => {
+            app.apps_mgr.modal = AppsModal::InputPrompt {
+                title: "App Store Search".into(),
+                hint: "Enter app name (e.g. VLC, Spotify):".into(),
+                value: app.apps_mgr.store_query.clone(),
+                kind: InputPromptKind::StoreSearch,
+            };
+            true
+        }
+        KeyCode::Char('a') if app.sidebar_idx == 2 => {
+            app.apps_mgr.busy_msg = Some("Checking ipatool auth...".into());
+            spawn_store_auth_info(apps_tx.clone());
+            true
+        }
+        KeyCode::Char('d') | KeyCode::Char('i') if app.sidebar_idx == 2 => {
+            if let Some(res) = app.apps_mgr.store_results.get(app.apps_mgr.store_idx).cloned() {
+                let install_after = code == KeyCode::Char('i');
+                app.apps_mgr.busy_msg = Some(format!(
+                    "{}: {}...",
+                    if install_after { "Download + install" } else { "IPA download" },
+                    res.bundle_id
+                ));
+                spawn_store_download(app.udid.clone(), res.bundle_id, install_after, apps_tx.clone());
+            }
+            true
+        }
+        KeyCode::Char('d') | KeyCode::Char('i') if app.sidebar_idx == 3 => {
+            if let Some(p) = app.apps_mgr.purchased.get(app.apps_mgr.purchased_idx).cloned() {
+                let install_after = code == KeyCode::Char('i');
+                app.apps_mgr.busy_msg = Some(format!(
+                    "{}: {}...",
+                    if install_after { "Download + install" } else { "IPA download" },
+                    p.bundle_id
+                ));
+                spawn_store_download(app.udid.clone(), p.bundle_id, install_after, apps_tx.clone());
+            }
+            true
+        }
+        _ => false,
+    }
+}

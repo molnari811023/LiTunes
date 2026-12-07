@@ -1,9 +1,10 @@
-<div align="center">
-  <img src="./logo_github.png" alt="LiTunes Logo" width="240" />
-  <h1>LiTunes</h1>
-  <p><strong>An Open-Source Linux Alternative for Managing iPhone Media, Books, Photos, Backups, and Diagnostics</strong></p>
-  <p><em>Work in Progress — CLI &amp; Protocol Backend Active | Desktop GUI (GTK / Qt + mpv) Under Design</em></p>
-</div>
+<p align="center">
+  <img src="logo_github.png" alt="LiTunes Logo" width="420" />
+</p>
+
+# LiTunes
+
+A Rust workspace for managing iOS devices on Linux over USB (`usbmuxd` / `idevice`) and iCloud, featuring a Terminal UI (`litunes-tui`), a scriptable CLI (`litunes-cli`), and modular library crates ready for a future desktop GUI.
 
 ---
 
@@ -14,226 +15,227 @@
 
 ---
 
-## Live-Tested Engine on iOS 27.2.1
+## Preview
 
-This is **not** a theoretical prototype. Every low-level protocol documented and implemented here has been reverse-engineered and **live-tested on real hardware (`iPhone16,2` / iPhone 15 Pro Max running iOS 27.2.1, build `24B156`)**:
-
-- **Built 100% on Open-Source Foundations:**
-  - [`rustunes`](https://github.com/fbiba/rustunes) (`music-protocol` — `com.apple.atc` + Grappa `.cig` + `MediaLibrary.sqlitedb`), extended in `rustunes_patched`
-  - [`libimobiledevice`](https://libimobiledevice.org/) (`idevice*`, `ideviceinstaller`, `libirecovery`, `idevicerestore`, `libimobiledevice-1.0.so.6`)
-  - [`ifuse`](https://github.com/libimobiledevice/ifuse) (AFC & House Arrest FUSE mounts)
-  - `gphoto2` / `libgphoto2` (PTP Camera Roll deletion)
-  - `ffmpeg`, Python 3, `cryptography`, `sqlite3`, `pyicloud`, and optional [`ipatool`](https://github.com/majd/ipatool) (`download`)
+<p align="center">
+  <img src="demo.gif" alt="LiTunes TUI Demo" width="900" />
+</p>
 
 ---
 
-## Current Project Status
+## Features
 
-### Working Now (CLI & Backend Layer)
+- **Media & Storage (`litunes-media`)**
+  - Detailed device storage breakdown: Apps, Photos & Camera, Music, Books, Audiobooks, Podcasts, Ringtones, System & Free space.
+  - Browse, upload, download, edit tags (`ffmpeg`), and delete tracks, audiobooks, books (EPUB/PDF catalog sync), movies, podcasts, ringtones, synced photos, `/DCIM`, and App `/Documents` (HouseArrest).
+  - **Smart Send**: automatic category routing for mixed local media folders.
+  - **Mount / Unmount**: `ifuse` filesystem mounting support.
 
-1. **`rustunes_patched` (Rust CLI + Arch Linux `PKGBUILD`):**
-   - **Music (`Media`):** `sync`, `push`, `pull`, `delete`, `clear`, `artwork`, `metadata`, `library`, `catalog`
-   - **Apple Books (`Book`):** `books list`, `add`, `remove`, `clear`, `pull` (EPUB unpacked-directory re-zipping with `mimetype` stored first + PDF raw download)
-   - **Audiobooks (`Media` + `is_audio_book`):** `books list-audiobooks`, `add-audiobook` (`.m4b`, `.m4a`, auto-transcoded `.mp3`), `remove-audiobook`
-   - **Apple TV Movies (`Media` + `is_movie`):** `movies list|add|remove|pull` (`.mp4`, `.m4v`)
-   - **Podcasts (`Media` + `is_podcast`):** `podcasts list|add|remove|pull` (`.mp3`, `.m4a`)
-   - **Ringtones (`Ringtone` + `is_ringtone`):** `ringtones list|add|remove|pull` (`.m4r`, auto-converted `.mp3`/`.m4a`/`.wav`/`.flac`)
-   - **Synced Photos (`Photo` + 65-byte `imth` v2 `.mthmb`):** `photos list|add|remove|clear` (`.jpg`, `.png`)
+- **App Management (`litunes-apps`)**
+  - List installed user/system apps with sizes and file-sharing flags; uninstall apps.
+  - Browse local `.ipa` folders and install `.ipa` packages directly to the device.
+  - App Store search, authentication check, `.ipa` download, and download + install via `ipatool`.
 
-2. **Modular Python CLI Toolkit (run `--help` on any script for full usage):**
-   - `litunes_idevice.py` — Unified safe wrapper around `idevice*` diagnostics, battery health (`BatteryData`), syslog, crashlogs, app list, SpringBoard preview, backups, and guarded power actions
-   - `litunes_storage.py` — Instant per-category storage breakdown via `com.apple.disk_usage` + `com.apple.atc` `AssetMetrics`
-   - `litunes_camera.py` — Camera Roll (`/DCIM`) and Synced Photos (`/PhotoData/Sync`) listing & export via AFC, plus PTP deletion via `gphoto2`
-   - `litunes_apps.py` — App Manager (install/uninstall `.ipa`, App Store search/download, and `ifuse --documents` File Sharing)
-   - `litunes_backup.py` — Incremental `idevicebackup2` runner + encrypted/plain backup extractor (`BackupKeyBag` PBKDF2 + AES-KeyWrap + AES-256-CBC)
-   - `litunes_backup_export.py` — Offline SQLite exporter: Contacts (`.vcf` / `.csv`), Messages (`.json` / `.txt`), Call History (`.csv` / `.json`), Notes (`.txt` / `.json`)
-   - `litunes_springboard.py` & `litunes_lockwatch.py` — Live homescreen/lockscreen PNG preview, app icons (`--icon`), and icon layout (`--layout`) via `com.apple.springboardservices` **without Developer Mode**, reacting to `DeviceLockStatusChanged`
-   - `iphone_music_mount.py` — Virtual read-only symlink drive via `ifuse` + `MediaLibrary.sqlitedb` for direct playback in `mpv` / `VLC`
-   - `litunes_icloud.py` — iCloud account, Drive, Photos, Contacts, Calendar, Reminders & Find My CLI (`pyicloud`)
-   - `litunes_firmware.py` — Normal/Recovery/DFU mode detector, `api.ipsw.me` signed IPSW lister, SHA1-verified downloader, and guarded `idevicerestore`
-   - `litunes_diagnose.py` — USB cable/charger power negotiation (`cable`), Wi-Fi discovery (`network`), cross-iOS `Photos.sqlite` gallery inspection (`gallery`), and AFC transfer speedtest (`speedtest`)
+- **Service, Backup & Firmware (`litunes-service`)**
+  - Device info, battery health & cycle count, live syslog stream, crash reports, provisioning profiles, screenshots, virtual GPS location, pairing, and AFC speed test.
+  - Incremental backups (`idevicebackup2`) with optional encryption password, plus selective category inspection/export (SMS/iMessage, Contacts, Call History, Calendar, Safari History, Notes including `ZICNOTEDATA.ZDATA` gzip+protobuf decoding, WhatsApp, Voice Memos).
+  - Full backup restore (`RESTORE` confirmation modal) and factory reset (`EraseDevice` with `ERASE` confirmation modal).
+  - `ipsw.me` firmware lookup, cancellable IPSW download, and `idevicerestore` Update / Clean Restore (`UPDATE` / `ERASE` confirmation modals).
 
-3. **Protocol Documentation (`iphone_frida_test/`):**
-   - Detailed reverse-engineering notes (`INDEX.md` + `00`–`16/NOTES.md`) and sanitized captures covering every above flow.
+- **iCloud (`litunes-icloud`)**
+  - Sign-in & 2FA session management (synced between `~/.local/share/conky-nextgen/pyicloud` and `/tmp/pyicloud/$USER`).
+  - Find My devices list, play sound, and map tile rendering (`imagemagick`).
+  - iCloud Drive browsing, downloading & opening (`xdg-open`), multi-select recursive upload (including custom target folder modal), and Trash deletion.
+  - iCloud Photos browsing, downloading & opening, upload, and Trash deletion.
 
-### Under Development (Next Up)
+---
 
-- **Unified Desktop GUI (GTK or Qt / PyQt6 + `mpv`):**
-  - The GUI layer is currently in design (evaluating GTK vs. Qt / PyQt6 on top of a shared Python backend).
-  - UI/UX designers, layout ideas, and Python (GTK/Qt) contributors are very welcome!
+## Workspace Architecture & Future GUI Integration
+
+The project is split into UI-independent backend crates (`crates/*`) and frontend binaries (`apps/*`):
+
+```text
+LiTunes/
+├── crates/
+│   ├── litunes-core/      # Shared types, device discovery, navigation sections/sidebar metadata
+│   ├── litunes-media/     # AFC, iTunesDB/SQLite, Books, Photos sync, Smart Send, ffmpeg, ifuse
+│   ├── litunes-service/   # Storage metrics, diagnostics, syslog, backup/export/restore/erase, IPSW
+│   ├── litunes-apps/      # Installation proxy, IPA install, ipatool integration
+│   └── litunes-icloud/    # iCloud auth/2FA, Drive, Photos, Find My & map tile rendering
+├── apps/
+│   ├── litunes-cli/       # CLI frontend (JSON/human output)
+│   └── litunes-tui/       # Ratatui Terminal UI (English-only UI)
+├── scripts/               # Bundled Python helpers (iCloud, backup, backup export, firmware)
+├── python-pyicloud/       # Custom Arch Linux PKGBUILD & prebuilt package for pyicloud
+├── iphone_frida_test/     # USB protocol reverse-engineering captures & INDEX.md
+├── PKGBUILD               # Arch Linux package recipe (installs litunes-tui, litunes, scripts)
+└── litunes.install        # Post-install notice (Disclaimer & usbmuxd reminder)
+```
+
+### Adding a GUI Frontend (`apps/litunes-gui`)
+
+The core engine powering `litunes-tui` and `litunes-cli` is **already GUI-ready**:
+- Every backend crate (`crates/litunes-*`) returns structured, `serde`-serializable Rust types, and `litunes-cli` exposes machine-readable **JSON outputs** (`--json`), making it straightforward to connect either a native Rust GUI or a web-based desktop shell (such as Tauri).
+- To add a native Rust GUI:
+  1. Create a new crate under `apps/litunes-gui` (e.g. using `egui`, `iced`, `slint`, `gtk4-rs`, or `tauri`) and add it to `[workspace].members` in `Cargo.toml`.
+  2. Call the exact same async functions in `litunes-media`, `litunes-service`, `litunes-apps`, `litunes-icloud`, and `litunes-core` that `litunes-tui` and `litunes-cli` use (or invoke `litunes-cli --json` for IPC-based frontends).
+  3. All background progress/streaming functions accept `tokio` channels or atomic cancellation flags (`Arc<AtomicBool>`), making them straightforward to bind to GUI event loops.
+
+### Localization (`i18n`) Strategy
+
+- `litunes-tui` is intentionally **English-only** to keep terminal rendering clean, compact, and consistent.
+- To support translations cleanly in the future GUI without coupling backend crates to UI languages:
+  - Keep `crates/litunes-*` returning **structured data, typed enums, and error variants** rather than hardcoded UI prose wherever possible.
+  - Introduce a lightweight `litunes-i18n` crate (or module inside `apps/litunes-gui`) using typed message keys (for example `fluent` / `fluent-templates` or `rust-i18n`).
+  - Map `litunes_core::Section` and `SidebarItem` IDs (`SidebarItem.id`) to translated labels in the GUI layer while leaving `Section::label()` / `SidebarItem.label` as the canonical English fallback for TUI/CLI.
+
+---
+
+## Arch Linux Dependencies
+
+### System Packages (Official Arch Repos)
+
+Install the required native tools and services from the official Arch Linux repositories:
+
+```bash
+sudo pacman -S --needed \
+  rust usbmuxd libimobiledevice libirecovery \
+  ifuse ffmpeg imagemagick gphoto2 xdg-utils python
+```
+
+### AUR Packages (`yay` / `paru`)
+
+Install the iOS firmware, app installer, and App Store helpers from the AUR:
+
+```bash
+yay -S --needed idevicerestore ideviceinstaller ipatool-bin
+```
+
+- `idevicerestore` — iOS IPSW firmware updates and clean restores (`Service -> Firmware / IPSW / DFU`)
+- `ideviceinstaller` — iOS `.ipa` install / uninstall / list CLI companion
+- `ipatool-bin` (or `ipatool`) — App Store search, auth & `.ipa` downloads (`IPA / Apps`)
+
+Ensure `usbmuxd` is running when connecting an iPhone via USB:
+
+```bash
+sudo systemctl enable --now usbmuxd
+```
+
+### Important: `python-pyicloud` (Do NOT Use the AUR `pyicloud` Package)
+
+> **WARNING:** The `pyicloud` / `python-pyicloud` package currently in the AUR is outdated/incompatible and **does not work** with LiTunes (it lacks the required SRP6a + 2FA + Find My + CloudKit support from `timlaing/pyicloud` `2026.11.2` and compatible `srp`/`tinyhtml` builds).
+
+You **must** use the Arch package provided in this repository under [`python-pyicloud/`](python-pyicloud/):
+
+**Option A — Install the included prebuilt Arch package:**
+
+```bash
+sudo pacman -U python-pyicloud/python-pyicloud-2026.11.2-1-any.pkg.tar.zst
+```
+
+**Option B — Build and install from [`python-pyicloud/PKGBUILD`](python-pyicloud/PKGBUILD):**
+
+```bash
+cd python-pyicloud
+makepkg -si
+```
+
+Runtime Python dependencies declared by `python-pyicloud/PKGBUILD`:
+`python`, `python-certifi`, `python-click`, `python-cryptography`, `python-fido2`, `python-keyring`, `python-keyrings-alt`, `python-protobuf`, `python-pydantic`, `python-requests`, `python-rich`, `python-six`, `python-typer`, `python-typing_extensions`, `python-tzlocal`.
+
+---
+
+## Bundled Python Helper Scripts (`scripts/`)
+
+The repository bundles the required Python helper scripts directly inside [`scripts/`](scripts/):
+- `scripts/litunes_icloud.py`
+- `scripts/litunes_backup.py`
+- `scripts/litunes_backup_export.py`
+- `scripts/litunes_firmware.py`
+
+`litunes-icloud` and `litunes-service` automatically resolve scripts in the following order:
+1. `LITUNES_ICLOUD_PY` (for `litunes_icloud.py` specifically) / `LITUNES_SCRIPTS_DIR` environment variable
+2. `scripts/<name>` or `share/litunes/scripts/<name>` relative to the running executable's ancestor directories
+3. `./scripts/<name>` in the current working directory
+4. Workspace `scripts/<name>` (`CARGO_MANIFEST_DIR/../../scripts/<name>`)
+
+---
+
+## Protocol Reverse Engineering & Foundation (`rustunes` + `iphone_frida_test/`)
+
+The core Apple AirTraffic/ATC media sync foundation (Grappa `.cig` signing, ATC plist framing, and `iTunes_Control` / `MediaLibrary` sync primitives) builds directly upon the protocol documentation and reference implementation of [**rustunes**](https://github.com/fbiba/rustunes) (see [`THIRD_PARTY_LICENSES.txt`](THIRD_PARTY_LICENSES.txt)).
+
+Building on that foundation, the [`iphone_frida_test/`](iphone_frida_test/) directory preserves the complete USB protocol reverse-engineering notes and captures that enabled Linux-native support for Apple Books, Audiobooks, Photos sync (`.mthmb` / `PhotoLibrary.plist`), Apple TV videos, Ringtones, Podcasts, incremental `mobilebackup2`, Contacts, Wallpaper Preview, and Diagnostics:
+
+- [`iphone_frida_test/INDEX.md`](iphone_frida_test/INDEX.md) — master index of all 18 capture sessions (`00`–`16`, including `03b`), protocol discoveries, and `NOTES.md` specifications inside each folder.
+- [`iphone_frida_test/raw_frida_captures.tar.zst`](iphone_frida_test/raw_frida_captures.tar.zst) — archived raw Frida captures (`readable.log`, `events.jsonl`, `raw_plists/`, `afc_written_files/`), extractable with:
+  ```bash
+  tar --zstd -xf iphone_frida_test/raw_frida_captures.tar.zst
+  ```
+
+---
+
+## Quick Start (Clone, Build & Run)
+
+### Option A — Arch Linux Package (Prebuilt or `PKGBUILD`)
+
+```bash
+# 1. Clone the repository
+git clone https://github.com/molnari811023/LiTunes.git
+cd LiTunes
+
+# 2. Install the bundled python-pyicloud package first (not the AUR one!)
+sudo pacman -U python-pyicloud/python-pyicloud-2026.11.2-1-any.pkg.tar.zst
+
+# 3a. Install the included prebuilt Arch package directly:
+sudo pacman -U litunes-0.1.0-1-x86_64.pkg.tar.zst
+
+# OR 3b. Build & install from PKGBUILD (clean build):
+makepkg -Csi
+
+# 4. Enable USB device daemon & launch
+sudo systemctl enable --now usbmuxd
+litunes-tui
+```
+
+### Option B — Run Directly from Source (`git clone` + `cargo`)
+
+```bash
+# 1. Clone the repository
+git clone https://github.com/molnari811023/LiTunes.git
+cd LiTunes
+
+# 2. Install Arch Linux system dependencies (official repos + AUR) and the bundled python-pyicloud package
+sudo pacman -S --needed rust usbmuxd libimobiledevice libirecovery ifuse ffmpeg imagemagick gphoto2 xdg-utils python
+yay -S --needed idevicerestore ideviceinstaller ipatool-bin
+sudo pacman -U python-pyicloud/python-pyicloud-2026.11.2-1-any.pkg.tar.zst
+sudo systemctl enable --now usbmuxd
+
+# 3. Build all crates and apps (or run directly)
+cargo build --workspace --release
+
+# 4. Launch the Terminal UI (connect your iPhone via USB & tap "Trust" if prompted)
+cargo run --release -p litunes-tui
+
+# Or use the CLI
+cargo run --release -p litunes-cli -- --help
+
+# Run unit tests
+cargo test --workspace
+```
+
+> Note: `litunes-service` includes a live network test (`live_ipsw_start_and_immediate_cancel`) marked `#[ignore]`; run `cargo test -p litunes-service -- --ignored` only when online.
 
 ---
 
 ## Call for Testers & Contributors
 
-We are actively looking for **Linux + iOS users, testers, and contributors** to help test LiTunes across:
+So far, hardware testing has only been possible on **iOS 27.2.1** (`iPhone16,2`). Earlier iOS / iPadOS versions are very likely to work as well thanks to the shared `usbmuxd`, `libimobiledevice`, ATC, and `mobilebackup2` protocols, though minor version-specific quirks may exist.
+
+We are actively looking for **Linux + iOS users, testers, UI/UX designers, and contributors** to help test and grow LiTunes across:
+- **Graphical UI (`apps/litunes-gui`):** A UI/UX designer or frontend developer to design and build the desktop GUI on top of the existing JSON / Rust backend engine
 - Different **iPhone / iPad** models
 - Different **iOS / iPadOS** versions
 - Different **Linux distributions** (Arch, Debian/Ubuntu, Fedora, NixOS, etc.)
 
-If you want to test the CLI tools, build `rustunes_patched`, share bug reports, or help design the desktop GUI (GTK/Qt + `mpv`), feel free to open an issue or reach out!
-
----
-
-## Scripts & CLI Reference (Run `--help` on Any Tool)
-
-All 12 Python scripts are standalone executables (`chmod +x`, `#!/usr/bin/env python3`) and accept `-h` / `--help` (and `-u <UDID>` where a device connection is used).
-
-### 1. `litunes_idevice.py` — Unified `idevice*` Wrapper & Safe Diagnostics
-Wraps `libimobiledevice` CLI tools alongside SpringBoard preview and backup extraction. `test-all` runs only read-only checks; power/state-changing commands require `--yes`.
-```bash
-./litunes_idevice.py test-all                # Run all safe read-only checks
-./litunes_idevice.py battery                 # Cycle count, design/nominal mAh, health %, charger watts
-./litunes_idevice.py info -q com.apple.disk_usage
-./litunes_idevice.py apps                    # List installed user apps
-./litunes_idevice.py syslog -n 50            # Capture 50 live syslog lines
-./litunes_idevice.py crashlogs ./crash_out   # Copy crash logs (keeps on device)
-./litunes_idevice.py preview -m homescreen -o /tmp/home.png
-./litunes_idevice.py restart --yes           # Guarded device restart (also: shutdown, sleep)
-```
-
-### 2. `litunes_storage.py` — Instant Category Storage Breakdown
-Queries `com.apple.disk_usage` plus `com.apple.atc` `AssetMetrics` (~10 ms, no sync started) for exact `_PhysicalSize`, `_PurgeableSize`, and `_Count` per category (`Application`, `Book`, `Media`, `Photo`, `Ringtone`, `Logs`, `UserData`).
-```bash
-./litunes_storage.py                         # Human-readable table
-./litunes_storage.py --json                  # Machine-readable JSON
-```
-
-### 3. `litunes_camera.py` — Camera Roll (`/DCIM`) & Synced Photos (`/PhotoData/Sync`)
-Lists and exports full-resolution HEIC/JPG/PNG/MOV files directly over AFC (`libimobiledevice-1.0.so.6`, no FUSE mount needed), and supports PTP deletion via `gphoto2`.
-```bash
-./litunes_camera.py list                     # List /DCIM files & sizes
-./litunes_camera.py list --synced            # List /PhotoData/Sync files
-./litunes_camera.py pull ./camera_export     # Export all /DCIM files
-./litunes_camera.py pull ./photo.png --remote-path /DCIM/100APPLE/IMG_0008.PNG
-./litunes_camera.py ptp-delete 1-3 --yes     # Delete via gphoto2 PTP (unlock screen first)
-```
-
-### 4. `litunes_apps.py` — App Manager, App Store & File Sharing (`ideviceinstaller` + `ifuse --documents`)
-Lists/installs/uninstalls iOS apps, searches and downloads `.ipa` packages from the App Store (`itunes.apple.com/search` + optional `ipatool`), and inspects/transfers files inside shared `Documents/` containers (e.g., VLC).
-```bash
-./litunes_apps.py apps --type user --all     # List installed apps (--type system/all, --json)
-./litunes_apps.py install ./MyApp.ipa        # Install or --upgrade local .ipa
-./litunes_apps.py uninstall com.example.app  # Uninstall app by bundle ID
-./litunes_apps.py store-search "VLC"         # Search iOS App Store
-./litunes_apps.py download org.videolan.vlc-ios -o ./vlc.ipa --install  # Download & install (via ipatool)
-./litunes_apps.py ls org.videolan.vlc-ios    # List files in VLC Documents
-./litunes_apps.py push org.videolan.vlc-ios ./video.mp4
-./litunes_apps.py pull org.videolan.vlc-ios /video.mp4 ./downloaded.mp4
-```
-
-### 5. `litunes_backup.py` — Incremental Backup Runner & Encrypted Extractor
-Runs `idevicebackup2 backup` (automatically incremental after the first run) and extracts/decrypts protected SQLite databases and recordings (`BackupKeyBag` PBKDF2 + AES-KeyWrap + AES-256-CBC).
-```bash
-./litunes_backup.py run ./backups
-./litunes_backup.py extract ./backups ./backup_extracted
-./litunes_backup.py extract ./backups ./backup_extracted -c messages -p YOUR_PASS
-```
-Supported categories for `-c`: `all`, `messages`, `contacts`, `contacts-images`, `calls`, `voicememos`, `notes`, `whatsapp`.
-
-### 6. `litunes_backup_export.py` — Offline Backup SQLite Exporter
-Converts decrypted SQLite databases from `litunes_backup.py extract` into standard formats offline (`contacts.vcf` / `contacts.csv`, `messages.json` / `messages.txt`, `calls.csv` / `calls.json`, `notes.json` / `notes.txt`).
-```bash
-./litunes_backup_export.py all ./backup_extracted ./exported
-./litunes_backup_export.py contacts ./backup_extracted ./exported_contacts
-```
-
-### 7. `litunes_springboard.py` — Screen Preview, App Icons & Layout (No Developer Mode Required)
-Captures full-resolution (`1290x2796`) `homescreen` or `lockscreen` PNGs via `com.apple.springboardservices` (`getWallpaperPreviewImage`), exports any app's PNG icon (`getIconPNGData`), or dumps the home screen layout (`getIconState`).
-```bash
-./litunes_springboard.py -m homescreen -o /tmp/home.png
-./litunes_springboard.py -m lockscreen -o /tmp/lock.png
-./litunes_springboard.py --icon org.videolan.vlc-ios -o /tmp/vlc_icon.png
-./litunes_springboard.py --layout
-```
-
-### 8. `litunes_lockwatch.py` — Live Lock-Status Preview Watcher
-Observes `com.apple.springboard.DeviceLockStatusChanged` via `idevicenotificationproxy` and automatically refreshes the preview PNG whenever the iPhone is locked or unlocked.
-```bash
-./litunes_lockwatch.py --once -o /tmp/preview.png
-./litunes_lockwatch.py -o /tmp/live_preview.png
-```
-
-### 9. `iphone_music_mount.py` — Virtual iPhone Media Drive (`ifuse`)
-Mounts AFC via `ifuse` and builds a read-only symlink tree (`Category / Artist / Album / Track`) from `MediaLibrary.sqlitedb` so `mpv` or `VLC` can stream Music, Audiobooks, Podcasts, and Movies directly over USB without copying.
-```bash
-./iphone_music_mount.py
-./iphone_music_mount.py --music-only --out-dir /tmp/iphone-music
-```
-
-### 10. `litunes_icloud.py` — iCloud Services CLI (`pyicloud`)
-Integrates Apple iCloud (`storage`, Find My `devices` / `sound`, `drive-ls` / `drive-pull` / `drive-push`, `photos` / `photos-pull`, `contacts`, `calendar`, `reminders`). On `login`, asks whether to persist the trusted session cookies (`~/.local/share/litunes/pyicloud`, `chmod 700`) or keep them temporary in `/tmp` (passwords are never saved).
-```bash
-./litunes_icloud.py login
-./litunes_icloud.py storage
-./litunes_icloud.py devices
-./litunes_icloud.py drive-ls
-./litunes_icloud.py contacts --vcf ./icloud_contacts.vcf
-./litunes_icloud.py logout
-```
-
-### 11. `litunes_firmware.py` — Device Mode Detector, `ipsw.me` Browser & `idevicerestore`
-Detects Normal / Recovery / DFU modes (via `idevice_id` and `/sys/bus/usb/devices` `CPID`/`BDID`), resolves Apple marketing names, lists signed IPSWs from `api.ipsw.me`, downloads with resume + SHA1 verification, and wraps `idevicerestore` (`--yes` guarded).
-```bash
-./litunes_firmware.py status
-./litunes_firmware.py list --signed
-./litunes_firmware.py download 27.2.1 ./ipsw
-./litunes_firmware.py udev-rule
-```
-
-### 12. `litunes_diagnose.py` — USB Cable, Wi-Fi Discovery, AFC Speedtest & Cross-iOS `Photos.sqlite`
-Inspects USB cable/charger power negotiation, discovers Wi-Fi paired iPhones (`idevice_id -n`), benchmarks AFC USB/Wi-Fi transfer speed (`speedtest`), and reads `/PhotoData/Photos.sqlite` albums/counts across iOS 6–27+ schemas (`ZASSET` / `ZGENERICASSET`).
-```bash
-./litunes_diagnose.py cable
-./litunes_diagnose.py network
-./litunes_diagnose.py gallery
-./litunes_diagnose.py speedtest --mb 16
-```
-
----
-
-## Arch Linux Dependencies (Per Module)
-
-Install the core official repository packages and enable `usbmuxd`:
-
-```bash
-sudo pacman -S --needed \
-  libimobiledevice libplist usbmuxd ifuse fuse3 \
-  ideviceinstaller libirecovery idevicerestore \
-  gphoto2 ffmpeg python python-cryptography curl
-sudo systemctl enable --now usbmuxd
-```
-
-### Module-by-Module Requirements
-
-| Module | Arch Linux Package(s) | Optional / AUR / Local |
-|---|---|---|
-| `litunes_idevice.py` | `libimobiledevice`, `usbmuxd` | — |
-| `litunes_storage.py` | `libimobiledevice`, `libplist` | — |
-| `litunes_camera.py` | `libimobiledevice`, `libplist` | `gphoto2` (only for `ptp-delete`) |
-| `litunes_apps.py` | `ideviceinstaller`, `ifuse`, `fuse3`, `curl` | `ipatool-bin` (AUR, only for App Store `store-auth` / `download`) |
-| `litunes_backup.py` | `libimobiledevice`, `python-cryptography` | — |
-| `litunes_backup_export.py` | `python` (stdlib `sqlite3`, `csv`, `json`) | — |
-| `litunes_springboard.py` | `libimobiledevice`, `libplist` | — |
-| `litunes_lockwatch.py` | `libimobiledevice`, `libplist` | — |
-| `iphone_music_mount.py` | `ifuse`, `fuse3`, `python` | `mpv` or `vlc` for playback |
-| `litunes_icloud.py` | `python` | `python-pyicloud` (local `pkg/python-pyicloud/` or `bin/litunes-icloud`) |
-| `litunes_firmware.py` | `libimobiledevice` | `libirecovery`, `idevicerestore` (only for Recovery/DFU/flashing) |
-| `litunes_diagnose.py` | `libimobiledevice`, `libplist` | — |
-| `rustunes` (`bin/rustunes`) | `libimobiledevice`, `usbmuxd`, `ffmpeg` | `pkg/rustunes_patched/` (`PKGBUILD` + `.pkg.tar.zst`) |
-
----
-
-## Media Sync (`rustunes_patched`)
-
-For media sync (`music`, `books`, `movies`, `podcasts`, `ringtones`, `photos`), see [`pkg/`](./pkg/) (Arch Linux `PKGBUILD` + `.pkg.tar.zst`) or copy [`bin/rustunes`](./bin/rustunes) to `~/.local/bin/`:
-
-```bash
-rustunes books list
-rustunes books add ./book.epub
-rustunes books pull <UUID> -o ./exported.epub
-rustunes movies add ./video.mp4
-rustunes podcasts add ./episode.mp3
-rustunes ringtones add ./tone.m4r
-rustunes photos add --album MyAlbum ./photo.jpg ./photo.png
-```
+Feedback, compatibility reports, bug reports (**Issues**), and **Pull Requests** are always welcome! If something breaks or behaves differently on your device/iOS version, please open an issue with your device model, iOS version, distro, and command/TUI output.
