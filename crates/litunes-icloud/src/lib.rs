@@ -7,8 +7,14 @@ pub use location_map::{GeoAddress, MapBuildResult, build_iphone_map, reverse_geo
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+
+#[cfg(windows)]
+const PYTHON_BIN: &str = "python";
+#[cfg(not(windows))]
+const PYTHON_BIN: &str = "python3";
 
 /// Smart GPS movement threshold (~22 meters) before refreshing Nominatim / OSM tiles.
 const GPS_CACHE_THRESHOLD_DEG: f64 = 0.0002;
@@ -64,8 +70,9 @@ pub struct IcloudFetchReport {
 
 fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .unwrap_or_else(std::env::temp_dir)
 }
 
 fn config_file_path() -> PathBuf {
@@ -80,8 +87,10 @@ fn conky_cookie_store_dir() -> PathBuf {
 }
 
 fn tmp_pyicloud_dir() -> PathBuf {
-    let user = std::env::var("USER").unwrap_or_else(|_| "molnar".to_string());
-    PathBuf::from("/tmp/pyicloud").join(user)
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_else(|_| "user".to_string());
+    std::env::temp_dir().join("pyicloud").join(user)
 }
 
 fn icloud_script_path() -> PathBuf {
@@ -147,6 +156,7 @@ pub fn sync_pyicloud_cookies() {
     let tmp = tmp_pyicloud_dir();
     for dir in [&store, &tmp] {
         let _ = std::fs::create_dir_all(dir);
+        #[cfg(unix)]
         let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
     }
     copy_newer_files(&store, &tmp);
@@ -223,7 +233,7 @@ pub async fn run_subcommand(
         "iCloud backend script not found at {}",
         script.display()
     );
-    let mut cmd = tokio::process::Command::new("python3");
+    let mut cmd = tokio::process::Command::new(PYTHON_BIN);
     cmd.arg(&script);
     let resolved_id = apple_id
         .map(ToOwned::to_owned)
@@ -436,7 +446,7 @@ pub async fn login_interactive(apple_id: Option<&str>, save_session: Option<bool
         "iCloud backend script not found at {}",
         script.display()
     );
-    let mut cmd = tokio::process::Command::new("python3");
+    let mut cmd = tokio::process::Command::new(PYTHON_BIN);
     cmd.arg(&script);
     let resolved_id = apple_id
         .map(ToOwned::to_owned)

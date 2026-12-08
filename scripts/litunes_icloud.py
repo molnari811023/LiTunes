@@ -36,6 +36,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -49,7 +50,13 @@ PERSISTENT_COOKIES = (
     / "conky-nextgen"
     / "pyicloud"
 )
-TEMP_COOKIES = Path(f"/tmp/pyicloud/{os.environ.get('USER') or getpass.getuser()}")
+_USER_NAME = os.environ.get("USER") or os.environ.get("USERNAME") or getpass.getuser()
+TEMP_COOKIES = Path(tempfile.gettempdir()) / "pyicloud" / _USER_NAME
+
+
+def _chmod_if_posix(path: Path, mode: int) -> None:
+    if os.name == "posix":
+        os.chmod(path, mode)
 
 
 def _load_conf() -> dict[str, Any]:
@@ -65,27 +72,27 @@ def _load_conf() -> dict[str, Any]:
 
 def _save_conf(data: dict[str, Any]) -> None:
     CONF_DIR.mkdir(parents=True, exist_ok=True)
-    os.chmod(CONF_DIR, 0o700)
+    _chmod_if_posix(CONF_DIR, 0o700)
     CONF_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    os.chmod(CONF_FILE, 0o600)
+    _chmod_if_posix(CONF_FILE, 0o600)
 
 
 def _ensure_dir_700(path: Path) -> Path:
     path.mkdir(parents=True, exist_ok=True)
-    os.chmod(path, 0o700)
+    _chmod_if_posix(path, 0o700)
     return path
 
 
 def _sync_tmp_pyicloud(target_cookie_dir: Path) -> None:
-    """Sync pyicloud's default /tmp/pyicloud/$USER folder with our chosen cookie dir."""
-    user_tmp = Path(f"/tmp/pyicloud/{os.environ.get('USER') or os.getuid()}")
+    """Sync pyicloud's default temp pyicloud/$USER folder with our chosen cookie dir."""
+    user_tmp = Path(tempfile.gettempdir()) / "pyicloud" / _USER_NAME
     if user_tmp.exists():
         for f in user_tmp.iterdir():
             if f.is_file():
                 dst = target_cookie_dir / f.name
                 if not dst.exists() or f.stat().st_mtime > dst.stat().st_mtime:
                     shutil.copy2(f, dst)
-                    os.chmod(dst, 0o600)
+                    _chmod_if_posix(dst, 0o600)
 
 
 def _handle_2fa(api: PyiCloudService) -> None:
@@ -197,7 +204,7 @@ def cmd_logout(_args: argparse.Namespace) -> int:
     for path in (
         PERSISTENT_COOKIES,
         TEMP_COOKIES,
-        Path(f"/tmp/pyicloud/{os.environ.get('USER') or os.getuid()}"),
+        Path(tempfile.gettempdir()) / "pyicloud" / _USER_NAME,
     ):
         if path.exists():
             shutil.rmtree(path, ignore_errors=True)

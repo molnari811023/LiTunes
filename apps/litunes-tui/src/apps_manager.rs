@@ -108,8 +108,9 @@ pub struct AppsManagerState {
 impl AppsManagerState {
     pub fn new() -> Self {
         let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/"));
+            .unwrap_or_else(|| PathBuf::from("."));
         let mut st = Self {
             filter: AppFilter::Removable,
             installed: Vec::new(),
@@ -623,8 +624,9 @@ fn xdg_documents_dir() -> PathBuf {
         }
     }
     let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
+        .unwrap_or_else(std::env::temp_dir);
     let cfg = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".config"))

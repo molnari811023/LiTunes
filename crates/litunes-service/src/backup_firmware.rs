@@ -102,7 +102,11 @@ async fn run_python_script(script_name: &str, args: &[String], label: &str) -> R
     let mut full = Vec::with_capacity(args.len() + 1);
     full.push(script.display().to_string());
     full.extend(args.iter().cloned());
-    run_cmd("python3", &full, label).await
+    #[cfg(windows)]
+    let py = "python";
+    #[cfg(not(windows))]
+    let py = "python3";
+    run_cmd(py, &full, label).await
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

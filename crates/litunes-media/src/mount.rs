@@ -5,7 +5,16 @@ use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
+#[cfg(windows)]
+fn symlink(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if src.is_dir() {
+        std::os::windows::fs::symlink_dir(src, dst)
+    } else {
+        std::os::windows::fs::symlink_file(src, dst)
+    }
+}
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -327,6 +336,13 @@ pub fn mount_media(
     music_only: bool,
     export_dir: Option<&Path>,
 ) -> Result<MountReport> {
+    #[cfg(windows)]
+    {
+        let _ = (udid, afc_mount, out_dir, music_only, export_dir);
+        anyhow::bail!("Virtual iFuse mount is only supported on Linux/macOS; use AFC browsing/download on Windows.");
+    }
+    #[cfg(not(windows))]
+    {
     fs::create_dir_all(afc_mount)
         .with_context(|| format!("Creating AFC mount point {}", afc_mount.display()))?;
     let db_path = afc_mount.join("iTunes_Control/iTunes/MediaLibrary.sqlitedb");
@@ -519,4 +535,5 @@ pub fn mount_media(
         total,
         counts,
     })
+    }
 }

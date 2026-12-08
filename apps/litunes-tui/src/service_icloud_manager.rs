@@ -278,8 +278,9 @@ fn documents_dir() -> PathBuf {
         }
     }
     let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
+        .unwrap_or_else(std::env::temp_dir);
     let cfg = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".config"));
@@ -436,8 +437,12 @@ pub fn spawn_ipsw_search(query: String, tx: mpsc::UnboundedSender<ServiceAsyncMs
 pub fn ipsw_download_dir() -> PathBuf {
     std::env::var_os("XDG_DOWNLOAD_DIR")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Downloads")))
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|h| PathBuf::from(h).join("Downloads"))
+        })
+        .unwrap_or_else(std::env::temp_dir)
         .join("litunes_ipsw")
 }
 
@@ -1071,9 +1076,10 @@ pub struct IcloudUiState {
 impl IcloudUiState {
     pub fn new() -> Self {
         let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
             .map(PathBuf::from)
             .filter(|p| p.is_dir())
-            .unwrap_or_else(|| PathBuf::from("/"));
+            .unwrap_or_else(|| PathBuf::from("."));
         let mut st = Self {
             focus_sidebar: true,
             busy_msg: None,
@@ -1265,15 +1271,30 @@ pub fn spawn_drive_ls(path: String, tx: mpsc::UnboundedSender<IcloudAsyncMsg>) {
 }
 
 fn open_with_xdg(path: &std::path::Path) -> String {
-    match std::process::Command::new("xdg-open")
+    #[cfg(windows)]
+    let res = std::process::Command::new("cmd")
+        .args(["/C", "start", "", &path.to_string_lossy()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let res = std::process::Command::new("open")
         .arg(path)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .spawn()
-    {
+        .spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let res = std::process::Command::new("xdg-open")
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    match res {
         Ok(_) => format!("Downloaded and opened: {}", path.display()),
-        Err(e) => format!("Downloaded to: {} (xdg-open error: {e})", path.display()),
+        Err(e) => format!("Downloaded to: {} (open error: {e})", path.display()),
     }
 }
 

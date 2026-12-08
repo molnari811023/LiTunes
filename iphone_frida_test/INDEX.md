@@ -32,6 +32,7 @@ Each folder contains a detailed `NOTES.md` specification. The raw Frida captures
 | **14** | [14_export_info/NOTES.md](./14_export_info/NOTES.md) | Device Info (*Export Info* — `device_info_sample.txt`) | Zero extra traffic — 100% reproducible via `ideviceinfo` + `idevicediagnostics` + `AssetMetrics` + `ideviceinstaller` |
 | **15** | [15_lock_unlock_screen/NOTES.md](./15_lock_unlock_screen/NOTES.md) | Device Preview (Locked / Unlocked screen) | **Discovery!** `com.apple.springboardservices` → **`getWallpaperPreviewImage`** (`lockscreen` / `homescreen`) → full 1290×2796 PNG **WITHOUT Developer Mode** + `DeviceLockStatusChanged`! |
 | **16** | [16_device_console/NOTES.md](./16_device_console/NOTES.md) | Device Console (*Show Device Console*) | One-way `com.apple.syslog_relay` stream (NULL-delimited ASCII syslog) = Linux **`idevicesyslog`**! (Save/Clear/Pause is 100% client-side UI.) |
+| **17** | [17_windows_apple_drivers/NOTES.md](./17_windows_apple_drivers/NOTES.md) | Windows Apple Drivers & `usbmuxd` | Windows only needs `usbaapl64.sys` + `usbmuxd` (`127.0.0.1:27015` via `Apple Devices` / `AppleMobileDeviceSupport64.msi`) — zero `MobileDevice.dll` needed! |
 
 ---
 

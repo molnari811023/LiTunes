@@ -145,6 +145,20 @@ Runtime Python dependencies declared by `python-pyicloud/PKGBUILD`:
 
 ---
 
+## Windows Support (Experimental)
+
+Because `LiTunes` uses the pure-Rust `idevice` crate, it **does not** depend on Apple's proprietary `MobileDevice.dll` or `AirTrafficHost.dll` on Windows. It only needs the signed Apple USB driver (`usbaapl64.sys`) and an active `usbmuxd` service on `127.0.0.1:27015`:
+
+- **Recommended (Official Microsoft Store / Apple):**
+  ```powershell
+  winget install 9NP83LWLPZ9K   # Apple Devices (driver + Apple Mobile Device Service)
+  # OR extract & install only AppleMobileDeviceSupport64.msi from iTunes64Setup.exe
+  ```
+- Optional helpers on Windows: `python` + `pyicloud` (for iCloud), `ffmpeg`, and `ipatool`.
+- Linux-only features (`ifuse` virtual mount and `gphoto2` Camera Roll PTP delete) are cleanly guarded on Windows. See [`iphone_frida_test/17_windows_apple_drivers/NOTES.md`](iphone_frida_test/17_windows_apple_drivers/NOTES.md) for full details.
+
+---
+
 ## Bundled Python Helper Scripts (`scripts/`)
 
 The repository bundles the required Python helper scripts directly inside [`scripts/`](scripts/):

@@ -166,6 +166,13 @@ pub async fn list_dcim(udid: Option<&str>) -> Result<DcimListing> {
 
 /// Delete one or more Camera Roll files via `gphoto2` PTP (requires unlocked iPhone screen).
 pub async fn remove_dcim_gphoto2(file_range: &str) -> Result<String> {
+    #[cfg(windows)]
+    {
+        let _ = file_range;
+        anyhow::bail!("Camera Roll PTP deletion via gphoto2 is only supported on Linux/macOS.");
+    }
+    #[cfg(not(windows))]
+    {
     let output = tokio::process::Command::new("gphoto2")
         .args(["--delete-file", file_range, "--recurse"])
         .stdin(std::process::Stdio::null())
@@ -181,6 +188,7 @@ pub async fn remove_dcim_gphoto2(file_range: &str) -> Result<String> {
         if stderr.is_empty() { &stdout } else { &stderr }
     );
     Ok(if stdout.is_empty() { stderr } else { stdout })
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
