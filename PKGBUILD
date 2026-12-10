@@ -2,11 +2,11 @@
 
 pkgname=litunes
 pkgver=0.1.0
-pkgrel=1
+pkgrel=2
 pkgdesc="Linux iOS device manager (TUI + CLI) over USB/usbmuxd and iCloud"
 arch=('x86_64' 'aarch64')
 url="https://github.com/molnari811023/LiTunes"
-license=('MIT')
+license=('GPL-3.0-or-later')
 depends=(
   'usbmuxd'
   'libimobiledevice'
@@ -23,6 +23,8 @@ makedepends=(
   'pkgconf'
 )
 optdepends=(
+  'avahi: mDNS advertisement for AirPlay Screen Mirroring (fallback built-in)'
+  'mpv: Recommended low-latency player for AirPlay Screen Mirroring'
   'gphoto2: Camera Roll (/DCIM) fallback import'
   'idevicerestore: iOS IPSW firmware update and clean restore (AUR)'
   'ideviceinstaller: Companion CLI for .ipa management (AUR)'
@@ -55,6 +57,7 @@ package() {
   install -Dm755 scripts/*.py "${pkgdir}/usr/share/litunes/scripts/"
 
   install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+  install -Dm644 feature_list.md "${pkgdir}/usr/share/doc/${pkgname}/feature_list.md"
   install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
   install -Dm644 THIRD_PARTY_LICENSES.txt "${pkgdir}/usr/share/licenses/${pkgname}/THIRD_PARTY_LICENSES.txt"
 }

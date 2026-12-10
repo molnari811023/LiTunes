@@ -10,11 +10,12 @@ use service_icloud_manager::{
     BACKUP_MENU_ITEMS, DriveUploadTargetModal, IcloudAsyncMsg, IcloudDeleteTarget, IcloudUiState,
     IcloudViewPane, ServiceAsyncMsg, ServiceDangerKind, ServiceDangerModal, ServiceUiState,
     local_ipsw_path_for_url, render_icloud_pane, render_service_pane, spawn_backup_action,
-    spawn_backup_category_export, spawn_backup_restore_action, spawn_drive_delete, spawn_drive_ls,
+    spawn_backup_category_export, spawn_backup_encryption, spawn_backup_restore_action,
+    spawn_drive_delete, spawn_drive_ls,
     spawn_drive_open, spawn_drive_upload, spawn_erase_device_action, spawn_icloud_load,
     spawn_icloud_sound, spawn_ipsw_download, spawn_ipsw_flash_action, spawn_ipsw_search,
-    spawn_photo_delete, spawn_photo_open, spawn_photos_upload, spawn_service_load,
-    spawn_speedtest_action,
+    spawn_photo_delete, spawn_photo_open, spawn_photos_upload, spawn_airplay_start,
+    spawn_reveal_devmode, spawn_service_load, spawn_speedtest_action, spawn_wifi_sync_toggle,
 };
 use apps_manager::{
     AppsAsyncMsg, AppsManagerState, AppsModal, InputPromptKind, render_apps_pane, spawn_doc_delete,
@@ -24,7 +25,8 @@ use apps_manager::{
 };
 use media_manager::{
     MediaAsyncMsg, MediaManagerState, MediaModal, MediaViewPane, PhoneLevel, render_media_pane,
-    spawn_batch_download, spawn_delete_item, spawn_phone_load, spawn_smart_plan, spawn_smart_send,
+    spawn_batch_download, spawn_delete_item, spawn_phone_load, spawn_qr_import, spawn_smart_plan,
+    spawn_smart_send,
 };
 use clap::Parser;
 use crossterm::{
@@ -33,7 +35,10 @@ use crossterm::{
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use litunes_apps::{AppFilter, InstalledApp, list_installed_apps};
-use litunes_core::{DeviceSummary, Section, read_device_summary};
+use litunes_core::{
+    DeviceSummary, DiscoveredDevice, Section, TransportKind, list_devices, read_device_summary,
+    run_wifi_heartbeat,
+};
 use litunes_media::{
     BooksListing, DcimListing, GroupedMediaListing, MusicLibrary, PhotosListing, list_audiobooks,
     list_books, list_dcim, list_file_sharing_apps, list_movies, list_music, list_photos,
@@ -62,6 +67,7 @@ struct Args {
 }
 
 enum BackendMsg {
+    DevicesList(Result<Vec<DiscoveredDevice>, String>),
     DeviceSummary(Result<DeviceSummary, String>),
     Battery(Result<BatteryInfo, String>),
     Storage(Result<DetailedStorageReport, String>),
@@ -79,6 +85,7 @@ enum BackendMsg {
 
 struct AppState {
     udid: Option<String>,
+    devices: Vec<DiscoveredDevice>,
     section: Section,
     sidebar_idx: usize,
     apps_idx: usize,
@@ -114,6 +121,7 @@ impl AppState {
     fn new(udid: Option<String>) -> Self {
         Self {
             udid,
+            devices: Vec::new(),
             section: Section::Home,
             sidebar_idx: 0,
             apps_idx: 0,
@@ -194,6 +202,12 @@ impl AppState {
 }
 
 fn spawn_refresh(udid: Option<String>, tx: mpsc::UnboundedSender<BackendMsg>) {
+    let tx_list = tx.clone();
+    tokio::spawn(async move {
+        let res = list_devices().await.map_err(|e| format!("{e:#}"));
+        let _ = tx_list.send(BackendMsg::DevicesList(res));
+    });
+
     let tx_dev = tx.clone();
     let u_dev = udid.clone();
     tokio::spawn(async move {
@@ -201,6 +215,11 @@ fn spawn_refresh(udid: Option<String>, tx: mpsc::UnboundedSender<BackendMsg>) {
             .await
             .map_err(|e| format!("{e:#}"));
         let _ = tx_dev.send(BackendMsg::DeviceSummary(res));
+    });
+
+    let u_hb = udid.clone();
+    tokio::spawn(async move {
+        let _ = run_wifi_heartbeat(u_hb.as_deref()).await;
     });
 
     let tx_bat = tx.clone();
@@ -492,17 +511,37 @@ fn render_home(f: &mut Frame<'_>, area: Rect, app: &AppState) {
             Style::default().fg(Color::Red),
         )));
     } else if let Some(dev) = &app.device {
+        let dev_count = app.devices.len().max(1);
+        let dev_pos = app
+            .devices
+            .iter()
+            .position(|d| d.udid.eq_ignore_ascii_case(&dev.udid))
+            .map_or(1, |i| i + 1);
+        let dev_mode = match dev.developer_mode {
+            Some(true) => "ON",
+            Some(false) => "OFF",
+            None => "Unknown",
+        };
         lines.push(Line::from(vec![
             Span::styled("Device: ", Style::default().fg(Color::Cyan)),
-            Span::raw(format!("{} ({})", dev.device_name, dev.product_type)),
+            Span::raw(format!(
+                "{} — {} ({}, {})  [{dev_pos}/{dev_count} F2: Switch]",
+                dev.device_name, dev.model_name, dev.product_type, dev.device_class
+            )),
         ]));
         lines.push(Line::from(format!(
-            "iOS: {} ({})   Hardware: {}   Serial: {}",
-            dev.product_version, dev.build_version, dev.hardware_model, dev.serial_number
+            "iOS: {} ({})   Activation: {}   DevMode: {dev_mode}",
+            dev.product_version, dev.build_version, dev.activation_state
         )));
         lines.push(Line::from(format!(
-            "UDID: {}   Transport: {:?}",
-            dev.udid, dev.transport
+            "CPU: {} ({}, {})   Board: {}   Serial: {}",
+            dev.cpu_name, dev.hardware_platform, dev.cpu_architecture, dev.hardware_model, dev.serial_number
+        )));
+        lines.push(Line::from(format!(
+            "UDID: {}   Transport: {:?}   Wi-Fi MAC: {}",
+            dev.udid,
+            dev.transport,
+            dev.wifi_address.as_deref().unwrap_or("-")
         )));
     } else {
         lines.push(Line::from("Loading device info..."));
@@ -517,8 +556,11 @@ fn render_home(f: &mut Frame<'_>, area: Rect, app: &AppState) {
             "On battery"
         };
         let cyc = bat.cycle_count.map_or("-".into(), |v| v.to_string());
+        let ma = bat.instant_amperage_ma.map_or("-".into(), |v| format!("{v} mA"));
+        let mv = bat.voltage_mv.map_or("-".into(), |v| format!("{v} mV"));
+        let health = bat.health_percent.map_or("-".into(), |v| format!("{v:.1}%"));
         lines.push(Line::from(format!(
-            "Battery: {cap} ({chg})   Cycles: {cyc}"
+            "Battery: {cap} ({chg})   Cycles: {cyc}   Health: {health}   {ma} @ {mv}"
         )));
     }
 
@@ -935,6 +977,19 @@ async fn run_loop(
         }
         while let Ok(msg) = rx.try_recv() {
             match msg {
+                BackendMsg::DevicesList(Ok(devs)) => {
+                    app.devices = devs;
+                    if app.udid.is_none()
+                        && let Some(first) = app
+                            .devices
+                            .iter()
+                            .find(|d| d.transport == TransportKind::Usb)
+                            .or_else(|| app.devices.first())
+                    {
+                        app.udid = Some(first.udid.clone());
+                    }
+                }
+                BackendMsg::DevicesList(Err(_)) => {}
                 BackendMsg::DeviceSummary(Ok(d)) => {
                     app.device = Some(d);
                     app.device_err = None;
@@ -1031,9 +1086,10 @@ async fn run_loop(
                     }
                     KeyCode::Char('y') | KeyCode::Char('2') => break,
                     KeyCode::Char('3') => {
+                        let tmp = std::env::temp_dir();
                         let _ = litunes_media::unmount_media(
-                            std::path::Path::new("/tmp/iphone-afc"),
-                            std::path::Path::new("/tmp/iphone_media"),
+                            &tmp.join("iphone-afc"),
+                            &tmp.join("iphone_media"),
                         );
                         break;
                     }
@@ -1047,9 +1103,10 @@ async fn run_loop(
                         0 => app.show_exit_menu = false,
                         1 => break,
                         _ => {
+                            let tmp = std::env::temp_dir();
                             let _ = litunes_media::unmount_media(
-                                std::path::Path::new("/tmp/iphone-afc"),
-                                std::path::Path::new("/tmp/iphone_media"),
+                                &tmp.join("iphone-afc"),
+                                &tmp.join("iphone_media"),
                             );
                             break;
                         }
@@ -1058,9 +1115,43 @@ async fn run_loop(
                 }
                 continue;
             }
+            if key.code == KeyCode::F(2) && !app.devices.is_empty() {
+                let next_idx = app
+                    .udid
+                    .as_deref()
+                    .and_then(|cur| {
+                        app.devices
+                            .iter()
+                            .position(|d| d.udid.eq_ignore_ascii_case(cur))
+                    })
+                    .map_or(0, |i| (i + 1) % app.devices.len());
+                let next = &app.devices[next_idx];
+                app.udid = Some(next.udid.clone());
+                app.loading = true;
+                app.status = format!("Switched device: {} ({:?})", next.udid, next.transport);
+                spawn_refresh(app.udid.clone(), tx.clone());
+                continue;
+            }
             if app.section == Section::Media
                 && handle_media_modal_key(key.code, app, &media_tx)
             {
+                continue;
+            }
+            if key.code == KeyCode::F(2) && !app.devices.is_empty() {
+                let next_idx = app
+                    .udid
+                    .as_deref()
+                    .and_then(|cur| {
+                        app.devices
+                            .iter()
+                            .position(|d| d.udid.eq_ignore_ascii_case(cur))
+                    })
+                    .map_or(0, |i| (i + 1) % app.devices.len());
+                let next = &app.devices[next_idx];
+                app.udid = Some(next.udid.clone());
+                app.loading = true;
+                app.status = format!("Switched device: {} ({:?})", next.udid, next.transport);
+                spawn_refresh(app.udid.clone(), tx.clone());
                 continue;
             }
             if app.section == Section::Media
@@ -1124,7 +1215,24 @@ async fn run_loop(
                         KeyCode::Char('r') => {
                     app.loading = true;
                     app.status = "Refreshing...".into();
-                    if app.section == Section::Media {
+                    if key.code == KeyCode::F(2) && !app.devices.is_empty() {
+                let next_idx = app
+                    .udid
+                    .as_deref()
+                    .and_then(|cur| {
+                        app.devices
+                            .iter()
+                            .position(|d| d.udid.eq_ignore_ascii_case(cur))
+                    })
+                    .map_or(0, |i| (i + 1) % app.devices.len());
+                let next = &app.devices[next_idx];
+                app.udid = Some(next.udid.clone());
+                app.loading = true;
+                app.status = format!("Switched device: {} ({:?})", next.udid, next.transport);
+                spawn_refresh(app.udid.clone(), tx.clone());
+                continue;
+            }
+            if app.section == Section::Media {
                         spawn_media_load(app.udid.clone(), app.sidebar_idx, tx.clone());
                     } else {
                         spawn_refresh(app.udid.clone(), tx.clone());
@@ -1248,6 +1356,74 @@ fn handle_media_modal_key(
                     app.media_mgr.modal = MediaModal::None;
                     app.media_mgr.busy_msg = Some("Deleting...".into());
                     spawn_delete_item(app.udid.clone(), item_c, k, bid, media_tx.clone());
+                }
+                _ => {}
+            }
+            true
+        }
+        MediaModal::QrImport { server } => match code {
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {
+                server.stop();
+                app.media_mgr.modal = MediaModal::None;
+                app.status = "Camera Roll QR import server stopped".into();
+                true
+            }
+            _ => true,
+        },
+        MediaModal::PlaylistEdit {
+            sync_id,
+            name,
+            track_pids,
+        } => {
+            match code {
+                KeyCode::Esc => {
+                    app.media_mgr.modal = MediaModal::None;
+                }
+                KeyCode::Backspace => {
+                    name.pop();
+                }
+                KeyCode::Char(c) => {
+                    name.push(c);
+                }
+                KeyCode::Enter => {
+                    let trimmed = name.trim().to_string();
+                    if trimmed.is_empty() {
+                        app.status = "Playlist name cannot be empty.".into();
+                        return true;
+                    }
+                    let sid = *sync_id;
+                    let pids = track_pids.clone();
+                    let udid = app.udid.clone();
+                    let tx = media_tx.clone();
+                    app.media_mgr.modal = MediaModal::None;
+                    app.media_mgr.busy_msg = Some(format!("Saving playlist '{trimmed}'..."));
+                    tokio::spawn(async move {
+                        let res = if let Some(id) = sid {
+                            litunes_media::update_playlist(
+                                udid.as_deref(),
+                                id,
+                                &trimmed,
+                                &pids,
+                                "litunes",
+                            )
+                            .await
+                            .map(|r| format!("Updated playlist '{}' ({} tracks)", trimmed, r.track_count))
+                        } else {
+                            litunes_media::create_playlist(
+                                udid.as_deref(),
+                                &trimmed,
+                                &pids,
+                                "litunes",
+                            )
+                            .await
+                            .map(|r| format!("Created playlist '{}' ({} tracks)", trimmed, r.track_count))
+                        }
+                        .map_err(|e| format!("{e:#}"));
+                        let _ = tx.send(MediaAsyncMsg::ActionDone {
+                            msg: res,
+                            refresh_after: true,
+                        });
+                    });
                 }
                 _ => {}
             }
@@ -1437,7 +1613,19 @@ fn handle_media_pane_key(
                             );
                         }
                     }
-                    PhoneLevel::MusicTracks { .. }
+                    PhoneLevel::Playlists => {
+                        if let Some(pl) = app.media_mgr.playlists.get(app.media_mgr.phone_idx) {
+                            let pl_name = pl.name.clone();
+                            app.media_mgr.phone_level = PhoneLevel::PlaylistTracks {
+                                sync_id: pl.sync_id,
+                                name: pl_name.clone(),
+                            };
+                            app.media_mgr.phone_idx = 0;
+                            app.media_mgr.phone_loaded_label = format!("Playlist / {pl_name}");
+                        }
+                    }
+                    PhoneLevel::PlaylistTracks { .. }
+                    | PhoneLevel::MusicTracks { .. }
                     | PhoneLevel::GroupedItems { .. }
                     | PhoneLevel::CategoryItems { .. } => {}
                 },
@@ -1499,9 +1687,15 @@ fn handle_media_pane_key(
                         app.media_mgr.phone_idx = 0;
                         app.media_mgr.phone_loaded_label = "App Documents".into();
                     }
+                    PhoneLevel::PlaylistTracks { .. } => {
+                        app.media_mgr.phone_level = PhoneLevel::Playlists;
+                        app.media_mgr.phone_idx = 0;
+                        app.media_mgr.phone_loaded_label = "Music Playlists".into();
+                    }
                     PhoneLevel::MusicArtists
                     | PhoneLevel::GroupedCollections { .. }
                     | PhoneLevel::AppDocsApps
+                    | PhoneLevel::Playlists
                     | PhoneLevel::CategoryItems { .. } => {
                         app.media_mgr.phone_level = PhoneLevel::Categories;
                         app.media_mgr.phone_idx = app.media_mgr.phone_category_idx;
@@ -1549,6 +1743,10 @@ fn handle_media_pane_key(
                             media_tx.clone(),
                         );
                     }
+                    PhoneLevel::Playlists | PhoneLevel::PlaylistTracks { .. } => {
+                        app.media_mgr.busy_msg = Some("Refreshing playlists...".into());
+                        spawn_phone_load(app.udid.clone(), 9, None, None, media_tx.clone());
+                    }
                     PhoneLevel::CategoryItems { .. } => {
                         app.media_mgr.busy_msg = Some("Refreshing...".into());
                         spawn_phone_load(
@@ -1563,6 +1761,131 @@ fn handle_media_pane_key(
             }
             true
         }
+        KeyCode::Char('i') if app.media_mgr.pane == MediaViewPane::Local => {
+            let mut files: Vec<std::path::PathBuf> = app
+                .media_mgr
+                .local_selected
+                .iter()
+                .filter(|p| p.is_file())
+                .cloned()
+                .collect();
+            if files.is_empty()
+                && let Some(entry) = app.media_mgr.local_entries.get(app.media_mgr.local_idx)
+                && !entry.is_dir
+            {
+                files.push(entry.path.clone());
+            }
+            if files.is_empty() {
+                app.status = "Select at least one local photo/video for Camera Roll QR import".into();
+            } else {
+                app.media_mgr.busy_msg = Some("Starting Camera Roll QR HTTP server...".into());
+                spawn_qr_import(files, media_tx.clone());
+            }
+            true
+        }
+        KeyCode::Char('P') if app.media_mgr.pane == MediaViewPane::Phone => {
+            let pids = app.media_mgr.selected_music_track_pids();
+            if pids.is_empty() {
+                app.status = "Select tracks/albums/artists in Music first (Space or highlight), then press Shift+P.".into();
+            } else {
+                app.media_mgr.modal = MediaModal::PlaylistEdit {
+                    sync_id: None,
+                    name: String::new(),
+                    track_pids: pids,
+                };
+            }
+            true
+        }
+        KeyCode::Char('n')
+            if app.media_mgr.pane == MediaViewPane::Phone
+                && matches!(app.media_mgr.phone_level, PhoneLevel::Playlists) =>
+        {
+            app.media_mgr.modal = MediaModal::PlaylistEdit {
+                sync_id: None,
+                name: String::new(),
+                track_pids: Vec::new(),
+            };
+            true
+        }
+        KeyCode::Char('e')
+            if app.media_mgr.pane == MediaViewPane::Phone
+                && matches!(app.media_mgr.phone_level, PhoneLevel::Playlists) =>
+        {
+            if let Some(pl) = app.media_mgr.playlists.get(app.media_mgr.phone_idx) {
+                if pl.sync_id == 0 {
+                    app.status = "Only PC-synced playlists (sync_id != 0) can be edited.".into();
+                } else {
+                    app.media_mgr.modal = MediaModal::PlaylistEdit {
+                        sync_id: Some(pl.sync_id),
+                        name: pl.name.clone(),
+                        track_pids: pl.tracks.iter().map(|t| t.pid).collect(),
+                    };
+                }
+            }
+            true
+        }
+        KeyCode::Char('t') if app.media_mgr.pane == MediaViewPane::Phone => {
+            if matches!(
+                app.media_mgr.phone_level,
+                PhoneLevel::AppDocsApps | PhoneLevel::AppDocsFiles { .. }
+            ) {
+                let udid = app.udid.clone();
+                let tx = media_tx.clone();
+                app.media_mgr.busy_msg = Some("Scanning app .Trash sizes...".into());
+                tokio::spawn(async move {
+                    let res = litunes_media::scan_all_apps_trash(udid.as_deref())
+                        .await
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(MediaAsyncMsg::TrashScanned(res));
+                });
+                return true;
+            }
+            false
+        }
+        KeyCode::Char('T') if app.media_mgr.pane == MediaViewPane::Phone => {
+            match &app.media_mgr.phone_level {
+                PhoneLevel::AppDocsFiles { bundle_id, .. } => {
+                    let bid = bundle_id.clone();
+                    let udid = app.udid.clone();
+                    let tx = media_tx.clone();
+                    app.media_mgr.busy_msg = Some(format!("Emptying .Trash for {bid}..."));
+                    tokio::spawn(async move {
+                        let res = litunes_media::clean_app_trash(udid.as_deref(), &bid)
+                            .await
+                            .map(|p| format!("Cleaned {} trash path(s) in {bid}", p.len()))
+                            .map_err(|e| format!("{e:#}"));
+                        let _ = tx.send(MediaAsyncMsg::ActionDone {
+                            msg: res,
+                            refresh_after: true,
+                        });
+                    });
+                    return true;
+                }
+                PhoneLevel::AppDocsApps => {
+                    let udid = app.udid.clone();
+                    let tx = media_tx.clone();
+                    app.media_mgr.busy_msg = Some("Emptying .Trash across all apps...".into());
+                    tokio::spawn(async move {
+                        let res = litunes_media::clean_all_apps_trash(udid.as_deref())
+                            .await
+                            .map(|(n, b)| {
+                                format!(
+                                    "Emptied Trash in {n} app(s) (freed {:.2} MiB)",
+                                    b as f64 / 1_048_576.0
+                                )
+                            })
+                            .map_err(|e| format!("{e:#}"));
+                        let _ = tx.send(MediaAsyncMsg::ActionDone {
+                            msg: res,
+                            refresh_after: false,
+                        });
+                    });
+                    return true;
+                }
+                _ => {}
+            }
+            false
+        }
         KeyCode::Char('d') if app.media_mgr.pane == MediaViewPane::Phone => {
             let entries = app.media_mgr.collect_download_entries();
             if entries.is_empty() {
@@ -1575,6 +1898,67 @@ fn handle_media_pane_key(
             true
         }
         KeyCode::Char('x') | KeyCode::Delete if app.media_mgr.pane == MediaViewPane::Phone => {
+            if matches!(app.media_mgr.phone_level, PhoneLevel::Playlists) {
+                if let Some(pl) = app.media_mgr.playlists.get(app.media_mgr.phone_idx).cloned() {
+                    if pl.sync_id == 0 {
+                        app.status = "Only PC-synced playlists (sync_id != 0) can be deleted.".into();
+                    } else {
+                        let udid = app.udid.clone();
+                        let tx = media_tx.clone();
+                        app.media_mgr.busy_msg = Some(format!("Deleting playlist '{}'...", pl.name));
+                        tokio::spawn(async move {
+                            let res = litunes_media::delete_playlist(udid.as_deref(), pl.sync_id, "litunes")
+                                .await
+                                .map(|_| format!("Deleted playlist '{}'", pl.name))
+                                .map_err(|e| format!("{e:#}"));
+                            let _ = tx.send(MediaAsyncMsg::ActionDone {
+                                msg: res,
+                                refresh_after: true,
+                            });
+                        });
+                    }
+                }
+                return true;
+            }
+            if let PhoneLevel::PlaylistTracks { sync_id, name } =
+                app.media_mgr.phone_level.clone()
+            {
+                if sync_id == 0 {
+                    app.status = "Only PC-synced playlists (sync_id != 0) can be edited.".into();
+                    return true;
+                }
+                if let Some(pl) = app
+                    .media_mgr
+                    .playlists
+                    .iter()
+                    .find(|p| p.sync_id == sync_id)
+                {
+                    let mut pids: Vec<i64> = pl.tracks.iter().map(|t| t.pid).collect();
+                    if app.media_mgr.phone_idx < pids.len() {
+                        pids.remove(app.media_mgr.phone_idx);
+                        let udid = app.udid.clone();
+                        let tx = media_tx.clone();
+                        app.media_mgr.busy_msg = Some(format!("Removing track from '{name}'..."));
+                        tokio::spawn(async move {
+                            let res = litunes_media::update_playlist(
+                                udid.as_deref(),
+                                sync_id,
+                                &name,
+                                &pids,
+                                "litunes",
+                            )
+                            .await
+                            .map(|r| format!("Updated '{name}' ({} tracks remaining)", r.track_count))
+                            .map_err(|e| format!("{e:#}"));
+                            let _ = tx.send(MediaAsyncMsg::ActionDone {
+                                msg: res,
+                                refresh_after: true,
+                            });
+                        });
+                    }
+                }
+                return true;
+            }
             if let Some(item) = app.media_mgr.current_phone_item()
                 && item.capabilities.can_remove
             {
@@ -1610,7 +1994,7 @@ fn handle_service_pane_key(
             }
             KeyCode::Enter => {
                 app.service_mgr.focus_sidebar = false;
-                if app.sidebar_idx >= 5 {
+                if app.sidebar_idx == 5 {
                     let model = app
                         .device
                         .as_ref()
@@ -1618,7 +2002,7 @@ fn handle_service_pane_key(
                         .unwrap_or_else(|| app.service_mgr.firmware_model.clone());
                     app.service_mgr.busy_msg = Some(format!("Searching IPSW ({model})..."));
                     spawn_ipsw_search(model, svc_tx.clone());
-                } else {
+                } else if app.sidebar_idx != 6 {
                     app.service_mgr.busy_msg = Some("Loading service data...".into());
                     spawn_service_load(app.udid.clone(), app.sidebar_idx, svc_tx.clone());
                 }
@@ -1748,7 +2132,7 @@ fn handle_service_pane_key(
             if app.sidebar_idx == 4 {
                 let n = BACKUP_MENU_ITEMS.len();
                 app.service_mgr.backup_idx = (app.service_mgr.backup_idx + 1) % n;
-            } else if app.sidebar_idx >= 5 {
+            } else if app.sidebar_idx == 5 {
                 let n = app.service_mgr.firmware_releases.len();
                 if n > 0 {
                     app.service_mgr.firmware_idx = (app.service_mgr.firmware_idx + 1) % n;
@@ -1766,7 +2150,7 @@ fn handle_service_pane_key(
                 } else {
                     app.service_mgr.backup_idx - 1
                 };
-            } else if app.sidebar_idx >= 5 {
+            } else if app.sidebar_idx == 5 {
                 let n = app.service_mgr.firmware_releases.len();
                 if n > 0 {
                     app.service_mgr.firmware_idx = if app.service_mgr.firmware_idx == 0 {
@@ -1782,6 +2166,25 @@ fn handle_service_pane_key(
         }
         KeyCode::Char('p') if app.sidebar_idx == 4 => {
             app.service_mgr.backup_password_prompt = Some(String::new());
+            true
+        }
+        KeyCode::Char('e') | KeyCode::Char('E') if app.sidebar_idx == 4 => {
+            let enable = code == KeyCode::Char('e');
+            if let Some(pw) = app
+                .service_mgr
+                .backup_password
+                .clone()
+                .filter(|s| !s.is_empty())
+            {
+                app.service_mgr.busy_msg = Some(format!(
+                    "Turning backup encryption {}...",
+                    if enable { "ON" } else { "OFF" }
+                ));
+                spawn_backup_encryption(app.udid.clone(), enable, pw, svc_tx.clone());
+            } else {
+                app.service_mgr.backup_password_prompt = Some(String::new());
+                app.status = "Enter backup password first (Enter), then press e / E.".into();
+            }
             true
         }
         KeyCode::Enter if app.sidebar_idx == 4 => {
@@ -1829,11 +2232,35 @@ fn handle_service_pane_key(
             }
             true
         }
-        KeyCode::Char('f') | KeyCode::Char('/') if app.sidebar_idx >= 5 => {
+        KeyCode::Char('p') if app.sidebar_idx == 6 => {
+            if !app.service_mgr.airplay_running {
+                app.service_mgr.airplay_player = match app.service_mgr.airplay_player {
+                    litunes_service::AirPlayPlayer::Mpv => litunes_service::AirPlayPlayer::Ffplay,
+                    litunes_service::AirPlayPlayer::Ffplay => litunes_service::AirPlayPlayer::Mpv,
+                };
+            } else {
+                app.status = "Stop AirPlay first before switching player.".into();
+            }
+            true
+        }
+        KeyCode::Enter | KeyCode::Char('s') if app.sidebar_idx == 6 => {
+            if app.service_mgr.airplay_running || app.service_mgr.airplay_handle.is_some() {
+                if let Some(mut handle) = app.service_mgr.airplay_handle.take() {
+                    handle.signal_stop();
+                }
+                app.service_mgr.airplay_running = false;
+                app.status = "Stopping AirPlay receiver...".into();
+            } else {
+                app.service_mgr.busy_msg = Some("Starting AirPlay receiver...".into());
+                spawn_airplay_start(app.service_mgr.airplay_player, svc_tx.clone());
+            }
+            true
+        }
+        KeyCode::Char('f') | KeyCode::Char('/') if app.sidebar_idx == 5 => {
             app.service_mgr.firmware_model_prompt = Some(app.service_mgr.firmware_model.clone());
             true
         }
-        KeyCode::Enter | KeyCode::Char('d') if app.sidebar_idx >= 5 => {
+        KeyCode::Enter | KeyCode::Char('d') if app.sidebar_idx == 5 => {
             if app.service_mgr.firmware_dl_cancel.is_none()
                 && let Some(rel) = app
                     .service_mgr
@@ -1851,7 +2278,7 @@ fn handle_service_pane_key(
             }
             true
         }
-        KeyCode::Char('u') | KeyCode::Char('e') if app.sidebar_idx >= 5 => {
+        KeyCode::Char('u') | KeyCode::Char('e') if app.sidebar_idx == 5 => {
             let erase = code == KeyCode::Char('e');
             if let Some(rel) = app
                 .service_mgr
@@ -1888,14 +2315,28 @@ fn handle_service_pane_key(
             true
         }
         KeyCode::Char('r') => {
-            if app.sidebar_idx >= 5 {
+            if app.sidebar_idx == 5 {
                 let model = app.service_mgr.firmware_model.clone();
                 app.service_mgr.busy_msg = Some(format!("Refreshing IPSW ({model})..."));
                 spawn_ipsw_search(model, svc_tx.clone());
-            } else {
+            } else if app.sidebar_idx != 6 {
                 app.service_mgr.busy_msg = Some("Refreshing service info...".into());
                 spawn_service_load(app.udid.clone(), app.sidebar_idx, svc_tx.clone());
             }
+            true
+        }
+        KeyCode::Char('w') if app.sidebar_idx == 0 => {
+            let next = !app.service_mgr.wifi_sync_enabled.unwrap_or(false);
+            app.service_mgr.busy_msg = Some(format!(
+                "Setting Wi-Fi Sync {}...",
+                if next { "ON" } else { "OFF" }
+            ));
+            spawn_wifi_sync_toggle(app.udid.clone(), next, svc_tx.clone());
+            true
+        }
+        KeyCode::Char('d') if app.sidebar_idx == 0 => {
+            app.service_mgr.busy_msg = Some("Revealing Developer Mode menu...".into());
+            spawn_reveal_devmode(app.udid.clone(), svc_tx.clone());
             true
         }
         KeyCode::Char('s') => {

@@ -37,6 +37,14 @@ pub struct AppDocTransferReport {
     pub bytes: usize,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct AppTrashInfo {
+    pub bundle_id: String,
+    pub app_name: String,
+    pub trash_bytes: u64,
+    pub paths: Vec<String>,
+}
+
 /// List all installed apps that expose a `Documents/` folder (`UIFileSharingEnabled = true`).
 pub async fn list_file_sharing_apps(udid: Option<&str>) -> Result<Vec<InstalledApp>> {
     let all = list_installed_apps(udid, AppFilter::All).await?;
@@ -290,4 +298,98 @@ pub async fn remove_app_document(
         .await
         .with_context(|| format!("removing {remote} in {bundle_id}"))?;
     Ok(remote)
+}
+
+/// Empty `.Trash` / `.Trashes` directories inside an app's Documents container.
+pub async fn clean_app_trash(udid: Option<&str>, bundle_id: &str) -> Result<Vec<String>> {
+    let mut afc = connect_app_documents(udid, bundle_id).await?;
+    let mut cleaned = Vec::new();
+    for path in ["/Documents/.Trash", "/Documents/.Trashes", "/.Trash", "/.Trashes"] {
+        if afc.get_file_info(path).await.is_ok() && afc.remove_all(path).await.is_ok() {
+            cleaned.push(path.to_string());
+        }
+    }
+    Ok(cleaned)
+}
+
+async fn sum_afc_subtree_bytes(afc: &mut AfcClient, root: &str) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![root.to_string()];
+    while let Some(cur) = stack.pop() {
+        let Ok(info) = afc.get_file_info(&cur).await else {
+            continue;
+        };
+        if info.st_ifmt != "S_IFDIR" {
+            total = total.saturating_add(info.size as u64);
+            continue;
+        }
+        if let Ok(entries) = afc.list_dir(&cur).await {
+            for name in entries {
+                if name == "." || name == ".." {
+                    continue;
+                }
+                let child = if cur == "/" {
+                    format!("/{name}")
+                } else {
+                    format!("{cur}/{name}")
+                };
+                stack.push(child);
+            }
+        }
+    }
+    total
+}
+
+/// Inspect `.Trash` / `.Trashes` size inside a single app's Documents container.
+pub async fn inspect_app_trash(
+    udid: Option<&str>,
+    bundle_id: &str,
+    app_name: &str,
+) -> Result<AppTrashInfo> {
+    let mut afc = connect_app_documents(udid, bundle_id).await?;
+    let mut trash_bytes = 0u64;
+    let mut paths = Vec::new();
+    for path in ["/Documents/.Trash", "/Documents/.Trashes", "/.Trash", "/.Trashes"] {
+        if afc.get_file_info(path).await.is_ok() {
+            paths.push(path.to_string());
+            trash_bytes = trash_bytes.saturating_add(sum_afc_subtree_bytes(&mut afc, path).await);
+        }
+    }
+    Ok(AppTrashInfo {
+        bundle_id: bundle_id.to_string(),
+        app_name: app_name.to_string(),
+        trash_bytes,
+        paths,
+    })
+}
+
+/// Scan all file-sharing apps for `.Trash` / `.Trashes` usage, sorted largest first.
+pub async fn scan_all_apps_trash(udid: Option<&str>) -> Result<Vec<AppTrashInfo>> {
+    let apps = list_file_sharing_apps(udid).await?;
+    let mut out = Vec::new();
+    for app in apps {
+        if let Ok(info) = inspect_app_trash(udid, &app.bundle_id, &app.name).await
+            && (!info.paths.is_empty() || info.trash_bytes > 0)
+        {
+            out.push(info);
+        }
+    }
+    out.sort_by(|a, b| b.trash_bytes.cmp(&a.trash_bytes));
+    Ok(out)
+}
+
+/// Empty `.Trash` / `.Trashes` across all file-sharing apps and return `(apps_cleaned, freed_bytes)`.
+pub async fn clean_all_apps_trash(udid: Option<&str>) -> Result<(usize, u64)> {
+    let items = scan_all_apps_trash(udid).await?;
+    let mut cleaned_apps = 0usize;
+    let mut freed_bytes = 0u64;
+    for item in items {
+        if let Ok(paths) = clean_app_trash(udid, &item.bundle_id).await
+            && !paths.is_empty()
+        {
+            cleaned_apps += 1;
+            freed_bytes = freed_bytes.saturating_add(item.trash_bytes);
+        }
+    }
+    Ok((cleaned_apps, freed_bytes))
 }

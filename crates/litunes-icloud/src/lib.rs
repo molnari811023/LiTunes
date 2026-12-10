@@ -79,11 +79,25 @@ fn config_file_path() -> PathBuf {
     home_dir().join(".config/litunes/icloud.json")
 }
 
-fn conky_cookie_store_dir() -> PathBuf {
-    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
-        return PathBuf::from(xdg).join("conky-nextgen/pyicloud");
+fn data_base_dir() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local);
     }
-    home_dir().join(".local/share/conky-nextgen/pyicloud")
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+        return PathBuf::from(xdg);
+    }
+    home_dir().join(".local/share")
+}
+
+fn conky_cookie_store_dir() -> PathBuf {
+    let base = data_base_dir();
+    let litunes_dir = base.join("litunes/pyicloud");
+    let legacy_conky = base.join("conky-nextgen/pyicloud");
+    if !litunes_dir.exists() && legacy_conky.is_dir() {
+        return legacy_conky;
+    }
+    litunes_dir
 }
 
 fn tmp_pyicloud_dir() -> PathBuf {
@@ -119,11 +133,7 @@ fn icloud_script_path() -> PathBuf {
     if cwd_candidate.is_file() {
         return cwd_candidate;
     }
-    let manifest_candidate = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/litunes_icloud.py");
-    if manifest_candidate.is_file() {
-        return manifest_candidate;
-    }
-    PathBuf::from("/home/molnar/Projektek/LiTunes/litunes_icloud.py")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/litunes_icloud.py")
 }
 
 fn copy_newer_files(src: &Path, dst: &Path) {

@@ -1,9 +1,15 @@
 //! 2. Service, Diagnostics, SpringBoard, Backup & Firmware module.
 
+pub mod airplay;
 pub mod backup_firmware;
 pub mod diagnostics;
 pub mod extra_diag;
 pub mod springboard;
+
+pub use airplay::{
+    AirPlayConfig, AirPlayEvent, AirPlayHandle, AirPlayPlayer, run_airplay_until_ctrl_c,
+    start_airplay_receiver,
+};
 
 pub use backup_firmware::{
     BackupDirInfo, FirmwareCatalog, IpswDeviceMatch, IpswRelease, ServiceCommandResult,
@@ -20,8 +26,10 @@ pub use diagnostics::{
     read_full_lockdown_info,
 };
 pub use extra_diag::{
-    CableInfo, CheckItem, GalleryAlbumInfo, GallerySummary, LockwatchEvent, PairCheckReport,
-    TestAllReport, lockwatch, pair_check, read_cable_info, read_gallery_summary, run_test_all,
+    CableInfo, CheckItem, GalleryAlbumInfo, GallerySummary, JailbreakStatus, LockwatchEvent,
+    PairCheckReport, TestAllReport, check_jailbreak, decode_signed_ma, get_wifi_connections,
+    lockwatch, pair_check, read_cable_info, read_gallery_summary, reveal_developer_mode_menu,
+    run_test_all, set_wifi_connections,
 };
 pub use springboard::{
     AppIconReport, PreviewMode, SpringBoardLayoutReport, WallpaperPreviewReport, export_app_icon,
@@ -53,6 +61,8 @@ pub struct BatteryInfo {
     pub nominal_charge_capacity: Option<u64>,
     pub health_percent: Option<f64>,
     pub temperature_c: Option<f64>,
+    pub instant_amperage_ma: Option<i64>,
+    pub voltage_mv: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -108,6 +118,8 @@ pub async fn read_battery(udid: Option<&str>) -> Result<BatteryInfo> {
     let mut design_capacity = None;
     let mut nominal_charge_capacity = None;
     let mut temperature_c = None;
+    let mut instant_amperage_ma = None;
+    let mut voltage_mv = None;
 
     if let Ok(mut diag) =
         idevice::diagnostics_relay::DiagnosticsRelayClient::connect(&*provider).await
@@ -118,6 +130,17 @@ pub async fn read_battery(udid: Option<&str>) -> Result<BatteryInfo> {
         design_capacity = as_u64(&ioreg, "DesignCapacity");
         nominal_charge_capacity = as_u64(&ioreg, "NominalChargeCapacity");
         temperature_c = as_u64(&ioreg, "Temperature").map(|t| (t as f64) / 100.0);
+        instant_amperage_ma = ioreg
+            .get("InstantAmperage")
+            .and_then(|v| {
+                v.as_signed_integer()
+                    .or_else(|| v.as_unsigned_integer().map(|u| u as i64))
+            })
+            .map(decode_signed_ma);
+        voltage_mv = ioreg.get("Voltage").and_then(|v| {
+            v.as_signed_integer()
+                .or_else(|| v.as_unsigned_integer().map(|u| u as i64))
+        });
     }
 
     let health_percent = match (nominal_charge_capacity, design_capacity) {
@@ -135,6 +158,8 @@ pub async fn read_battery(udid: Option<&str>) -> Result<BatteryInfo> {
         nominal_charge_capacity,
         health_percent,
         temperature_c,
+        instant_amperage_ma,
+        voltage_mv,
     })
 }
 

@@ -10,12 +10,14 @@ use litunes_icloud::{
     status as icloud_status, storage_info,
 };
 use litunes_service::{
-    CableInfo, GallerySummary, IpswRelease, PairCheckReport, SpeedtestReport, TestAllReport,
-    afc_speedtest, capture_syslog, crashlogs, download_ipsw_url_cancellable,
-    erase_device_factory_reset, export_backup_data, extract_backup, firmware_status,
-    inspect_backup_dir, list_ipsw_firmwares, pair_check, preview_wallpaper, read_cable_info,
-    read_gallery_summary, read_icon_layout, run_backup_restore_streaming, run_backup_streaming,
-    run_idevicerestore_streaming, run_test_all, search_ipsw_device_catalog, udev_rule,
+    AirPlayConfig, AirPlayEvent, AirPlayHandle, AirPlayPlayer, CableInfo, GallerySummary,
+    IpswRelease, JailbreakStatus, PairCheckReport, SpeedtestReport, TestAllReport, afc_speedtest,
+    backup_encryption, capture_syslog, check_jailbreak, crashlogs,
+    download_ipsw_url_cancellable, erase_device_factory_reset, export_backup_data, extract_backup, firmware_status,
+    get_wifi_connections, inspect_backup_dir, list_ipsw_firmwares, pair_check, preview_wallpaper,
+    read_cable_info, read_gallery_summary, read_icon_layout, reveal_developer_mode_menu,
+    run_backup_restore_streaming, run_backup_streaming, run_idevicerestore_streaming, run_test_all,
+    search_ipsw_device_catalog, set_wifi_connections, start_airplay_receiver, udev_rule,
 };
 use ratatui::{
     Frame,
@@ -53,6 +55,10 @@ pub enum ServiceAsyncMsg {
     FirmwareDlDone(Result<String, String>),
     BackupProgress(String),
     ActionText(Result<String, String>),
+    AirplayStarted(Result<AirPlayHandle, String>),
+    AirplayEvent(AirPlayEvent),
+    Jailbreak(Result<JailbreakStatus, String>),
+    WifiSync(Result<bool, String>),
 }
 
 pub const BACKUP_MENU_ITEMS: [(&str, Option<&str>, Option<&str>); 10] = [
@@ -113,6 +119,12 @@ pub struct ServiceUiState {
     pub firmware_dl_status: Option<String>,
     pub danger_modal: Option<ServiceDangerModal>,
     pub last_action_note: Option<String>,
+    pub airplay_handle: Option<AirPlayHandle>,
+    pub airplay_running: bool,
+    pub airplay_player: AirPlayPlayer,
+    pub airplay_logs: Vec<String>,
+    pub jailbreak: Option<JailbreakStatus>,
+    pub wifi_sync_enabled: Option<bool>,
 }
 
 impl ServiceUiState {
@@ -144,13 +156,21 @@ impl ServiceUiState {
             firmware_dl_status: None,
             danger_modal: None,
             last_action_note: None,
+            airplay_handle: None,
+            airplay_running: false,
+            airplay_player: AirPlayPlayer::Mpv,
+            airplay_logs: Vec::new(),
+            jailbreak: None,
+            wifi_sync_enabled: None,
         }
     }
 
     pub fn handle_async(&mut self, msg: ServiceAsyncMsg) -> Option<String> {
         if !matches!(
             msg,
-            ServiceAsyncMsg::FirmwareDlProgress { .. } | ServiceAsyncMsg::BackupProgress(_)
+            ServiceAsyncMsg::FirmwareDlProgress { .. }
+                | ServiceAsyncMsg::BackupProgress(_)
+                | ServiceAsyncMsg::AirplayEvent(_)
         ) {
             self.busy_msg = None;
         }
@@ -266,6 +286,72 @@ impl ServiceUiState {
                 }
                 Some(s)
             }
+            ServiceAsyncMsg::AirplayStarted(Ok(handle)) => {
+                self.airplay_handle = Some(handle);
+                self.airplay_running = true;
+                Some("AirPlay Mirroring receiver started".into())
+            }
+            ServiceAsyncMsg::AirplayStarted(Err(e)) => {
+                self.airplay_running = false;
+                self.airplay_logs.push(format!("Start error: {e}"));
+                Some(format!("AirPlay error: {e}"))
+            }
+            ServiceAsyncMsg::AirplayEvent(ev) => {
+                let line = match &ev {
+                    AirPlayEvent::Started {
+                        port,
+                        name,
+                        player,
+                        mdns_backend,
+                    } => {
+                        self.airplay_running = true;
+                        format!("Listening on 0.0.0.0:{port} ({name}, player={player}, mDNS={mdns_backend})")
+                    }
+                    AirPlayEvent::ClientConnected { address } => {
+                        format!("Client connected: {address}")
+                    }
+                    AirPlayEvent::ClientInfo {
+                        name,
+                        model,
+                        device_id,
+                    } => {
+                        format!("Device: {name} ({model}, {device_id})")
+                    }
+                    AirPlayEvent::VideoStarted => "Video stream started".into(),
+                    AirPlayEvent::AudioStarted { codec } => {
+                        format!("Audio stream: {codec}")
+                    }
+                    AirPlayEvent::ResolutionChanged { width, height } => {
+                        format!("Resolution: {width}x{height}")
+                    }
+                    AirPlayEvent::VideoEnded => "Video stream ended".into(),
+                    AirPlayEvent::ClientDisconnected { address } => {
+                        format!("Client disconnected: {address}")
+                    }
+                    AirPlayEvent::Error(e) => format!("Error: {e}"),
+                    AirPlayEvent::Stopped => {
+                        self.airplay_running = false;
+                        self.airplay_handle = None;
+                        "AirPlay stopped".into()
+                    }
+                };
+                self.airplay_logs.push(line.clone());
+                if self.airplay_logs.len() > 200 {
+                    self.airplay_logs.remove(0);
+                }
+                Some(line)
+            }
+            ServiceAsyncMsg::Jailbreak(Ok(jb)) => {
+                let detail = jb.detail.clone();
+                self.jailbreak = Some(jb);
+                Some(detail)
+            }
+            ServiceAsyncMsg::Jailbreak(Err(e)) => Some(format!("Jailbreak check error: {e}")),
+            ServiceAsyncMsg::WifiSync(Ok(enabled)) => {
+                self.wifi_sync_enabled = Some(enabled);
+                Some(format!("Wi-Fi Sync: {}", if enabled { "ON" } else { "OFF" }))
+            }
+            ServiceAsyncMsg::WifiSync(Err(e)) => Some(format!("Wi-Fi Sync error: {e}")),
         }
     }
 }
@@ -309,6 +395,25 @@ fn documents_dir() -> PathBuf {
     home
 }
 
+pub fn spawn_airplay_start(player: AirPlayPlayer, tx: mpsc::UnboundedSender<ServiceAsyncMsg>) {
+    tokio::spawn(async move {
+        let ev_tx = tx.clone();
+        let res = start_airplay_receiver(
+            AirPlayConfig {
+                name: "LiTunes-AirPlay".to_string(),
+                port: 7000,
+                player,
+            },
+            move |ev| {
+                let _ = ev_tx.send(ServiceAsyncMsg::AirplayEvent(ev));
+            },
+        )
+        .await
+        .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(ServiceAsyncMsg::AirplayStarted(res));
+    });
+}
+
 pub fn spawn_service_load(
     udid: Option<String>,
     sidebar_idx: usize,
@@ -321,6 +426,18 @@ pub fn spawn_service_load(
             tokio::spawn(async move {
                 let res = pair_check(u1.as_deref()).await.map_err(|e| format!("{e:#}"));
                 let _ = tx1.send(ServiceAsyncMsg::PairCheck(res));
+            });
+            let u2 = udid.clone();
+            let tx2 = tx.clone();
+            tokio::spawn(async move {
+                let res = check_jailbreak(u2.as_deref()).await.map_err(|e| format!("{e:#}"));
+                let _ = tx2.send(ServiceAsyncMsg::Jailbreak(res));
+            });
+            let u3 = udid.clone();
+            let tx3 = tx.clone();
+            tokio::spawn(async move {
+                let res = get_wifi_connections(u3.as_deref()).await.map_err(|e| format!("{e:#}"));
+                let _ = tx3.send(ServiceAsyncMsg::WifiSync(res));
             });
             tokio::spawn(async move {
                 let res = read_cable_info(udid.as_deref()).await.map_err(|e| format!("{e:#}"));
@@ -640,6 +757,46 @@ pub fn spawn_erase_device_action(udid: Option<String>, tx: mpsc::UnboundedSender
     });
 }
 
+pub fn spawn_wifi_sync_toggle(
+    udid: Option<String>,
+    enable: bool,
+    tx: mpsc::UnboundedSender<ServiceAsyncMsg>,
+) {
+    tokio::spawn(async move {
+        let res = match set_wifi_connections(udid.as_deref(), enable).await {
+            Ok(_) => Ok(enable),
+            Err(e) => Err(format!("{e:#}")),
+        };
+        let _ = tx.send(ServiceAsyncMsg::WifiSync(res));
+    });
+}
+
+pub fn spawn_backup_encryption(
+    udid: Option<String>,
+    enable: bool,
+    password: String,
+    tx: mpsc::UnboundedSender<ServiceAsyncMsg>,
+) {
+    tokio::spawn(async move {
+        let backup_dir = documents_dir().join("iPhone_Backup");
+        let res = backup_encryption(udid.as_deref(), enable, &password, Some(&backup_dir), true)
+            .await
+            .map(|r| r.output)
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(ServiceAsyncMsg::ActionText(res));
+    });
+}
+
+pub fn spawn_reveal_devmode(udid: Option<String>, tx: mpsc::UnboundedSender<ServiceAsyncMsg>) {
+    tokio::spawn(async move {
+        let res = reveal_developer_mode_menu(udid.as_deref())
+            .await
+            .map(|r| r.output)
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(ServiceAsyncMsg::ActionText(res));
+    });
+}
+
 pub fn spawn_ipsw_flash_action(
     udid: Option<String>,
     ipsw_path: PathBuf,
@@ -684,21 +841,34 @@ pub fn render_service_pane(
             }
             if let Some(b) = battery {
                 lines.push(format!(
-                    "Battery: {}% | cycles: {} | health: {:.1}% | temp: {:.1}°C",
+                    "Battery: {}% | cycles: {} | health: {:.1}% | temp: {:.1}°C | {} mA | {} mV",
                     b.current_capacity.unwrap_or(0),
                     b.cycle_count.unwrap_or(0),
                     b.health_percent.unwrap_or(0.0),
-                    b.temperature_c.unwrap_or(0.0)
+                    b.temperature_c.unwrap_or(0.0),
+                    b.instant_amperage_ma.unwrap_or(0),
+                    b.voltage_mv.unwrap_or(0),
                 ));
             }
             if let Some(c) = &state.cable {
+                let fast = if c.fast_charge_mfi == Some(true) { " [MFi FastCharge]" } else { "" };
+                let usb = c.usb_speed_hint.as_deref().unwrap_or("-");
                 lines.push(format!(
-                    "Cable/Charger: {} ({} W, {} mV, {} mA)",
+                    "Cable/Charger: {} ({} W, {} mV, {} mA){fast} | USB: {usb}",
                     c.description.as_deref().unwrap_or("-"),
                     c.watts.unwrap_or(0),
                     c.voltage_mv.unwrap_or(0),
                     c.current_ma.unwrap_or(0)
                 ));
+            }
+            if let Some(jb) = &state.jailbreak {
+                lines.push(format!("Jailbreak: {}", jb.detail));
+            }
+            if let Some(ws) = state.wifi_sync_enabled {
+                lines.push(format!("Wi-Fi Sync (EnableWifiConnections): {}", if ws { "ON" } else { "OFF" }));
+            }
+            if let Some(note) = &state.last_action_note {
+                lines.push(format!("Note: {note}"));
             }
             if lines.is_empty() {
                 lines.push("Press 'r' or Enter to load diagnostics.".into());
@@ -827,6 +997,31 @@ pub fn render_service_pane(
                 );
             }
         }
+        6 => {
+            let status_str = if state.airplay_running {
+                "RUNNING (select 'LiTunes-AirPlay' on iPhone Screen Mirroring)"
+            } else {
+                "STOPPED"
+            };
+            let mut body_lines = vec![
+                format!("Status: {status_str}"),
+                format!("Player: {}  |  Name: LiTunes-AirPlay  |  Port: 7000", state.airplay_player.as_str()),
+                String::new(),
+                "Event log:".to_string(),
+            ];
+            if state.airplay_logs.is_empty() {
+                body_lines.push("  Press Enter or 's' to start the AirPlay receiver.".into());
+            } else {
+                body_lines.extend(state.airplay_logs.iter().map(|l| format!("  {l}")));
+            }
+            f.render_widget(
+                Paragraph::new(body_lines.join("\n"))
+                    .scroll((state.scroll, 0))
+                    .wrap(Wrap { trim: false })
+                    .block(Block::default().borders(Borders::ALL).title(" AirPlay Screen Mirroring ")),
+                chunks[0],
+            );
+        }
         _ => {
             let sub_chunks = Layout::default()
                 .direction(Direction::Vertical)
@@ -942,10 +1137,18 @@ pub fn render_service_pane(
             Span::styled(" b: Sidebar  ", Style::default().fg(Color::Yellow)),
             Span::styled("↑↓: Category  ", Style::default().fg(Color::Cyan)),
             Span::styled("Enter: Run / Export  ", Style::default().fg(Color::Magenta)),
-            Span::styled("p: Backup password  ", Style::default().fg(Color::Yellow)),
+            Span::styled("p: Password  ", Style::default().fg(Color::Yellow)),
+            Span::styled("e/E: Encrypt ON/OFF  ", Style::default().fg(Color::Red)),
             Span::styled("r: Status", Style::default().fg(Color::Green)),
         ])
-    } else if sidebar_idx >= 5 {
+    } else if sidebar_idx == 6 {
+        Line::from(vec![
+            Span::styled(" b: Sidebar  ", Style::default().fg(Color::Yellow)),
+            Span::styled("Enter/s: Start/Stop AirPlay  ", Style::default().fg(Color::Green)),
+            Span::styled("p: Toggle mpv/ffplay  ", Style::default().fg(Color::Cyan)),
+            Span::styled("↑↓: Scroll", Style::default().fg(Color::Magenta)),
+        ])
+    } else if sidebar_idx == 5 {
         Line::from(vec![
             Span::styled(" b: Sidebar  ", Style::default().fg(Color::Yellow)),
             Span::styled("↑↓: Release  ", Style::default().fg(Color::Cyan)),
@@ -960,8 +1163,9 @@ pub fn render_service_pane(
             Span::styled(" b/Bksp: Sidebar  ", Style::default().fg(Color::Yellow)),
             Span::styled("↑↓: Scroll  ", Style::default().fg(Color::Cyan)),
             Span::styled("r: Refresh  ", Style::default().fg(Color::Green)),
-            Span::styled("s: Speedtest  ", Style::default().fg(Color::Cyan)),
-            Span::styled("m: Start Backup", Style::default().fg(Color::Magenta)),
+            Span::styled("w: Wi-Fi Sync  ", Style::default().fg(Color::Cyan)),
+            Span::styled("d: Reveal DevMode  ", Style::default().fg(Color::Yellow)),
+            Span::styled("s: Speedtest", Style::default().fg(Color::Magenta)),
         ])
     };
     f.render_widget(

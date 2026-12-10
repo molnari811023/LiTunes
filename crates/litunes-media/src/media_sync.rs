@@ -368,7 +368,7 @@ fn prepare_media_item(
     })
 }
 
-fn db_info_op((db_pid, primary_container_pid): (i64, i64)) -> Value {
+pub(crate) fn db_info_op((db_pid, primary_container_pid): (i64, i64)) -> Value {
     dict([
         ("operation", Value::String("update_db_info".into())),
         ("pid", Value::Integer(db_pid.into())),
@@ -862,14 +862,17 @@ pub async fn add_media_items(
     })
 }
 
-/// Remove one or more items by PID (`Music`, `Audiobook`, `Movie`, `Podcast`, `Ringtone`).
-pub async fn remove_media_items(
+/// Execute a metadata-only ATC sync mutation (such as item deletion or playlist CRUD).
+pub(crate) async fn run_media_metadata_mutation<F>(
     udid: Option<&str>,
     kind: MediaKind,
-    pids: &[i64],
     host_name: &str,
-) -> Result<MediaRemoveReport> {
-    ensure!(!pids.is_empty(), "no PIDs provided for removal");
+    failure_label: &str,
+    build_plist: F,
+) -> Result<()>
+where
+    F: FnOnce(u32, Option<(i64, i64)>) -> Result<Vec<u8>>,
+{
     let (_dev, provider) = connect_provider(udid).await?;
     let mut afc = idevice::afc::AfcClient::connect(&*provider)
         .await
@@ -901,7 +904,7 @@ pub async fn remove_media_items(
     let (anchor, grappa) =
         start_sync_handshake(&mut atc, dataclass, &library_id, host_name, deadline).await?;
     let next_anchor = anchor.checked_add(1).context("anchor overflow")?;
-    let plist_bytes = encode_delete_plist(next_anchor, db_info, pids)?;
+    let plist_bytes = build_plist(next_anchor, db_info)?;
     let cig_bytes = FixedHostSession::from_reply(&HOST_REQUEST, &grappa)?.sign(&plist_bytes)?;
 
     let plist_path = format!("{}/Sync_00000000.plist", kind_sync_dir(kind));
@@ -960,11 +963,27 @@ pub async fn remove_media_items(
                     .await?;
                 }
             }
-            Some("SyncFailed") => bail!("device media removal failed: {msg:?}"),
-            Some("ConnectionInvalid") => bail!("device closed media removal unexpectedly"),
+            Some("SyncFailed") => bail!("{failure_label} failed: {msg:?}"),
+            Some("ConnectionInvalid") => bail!("{failure_label} closed unexpectedly"),
             _ => {}
         }
     }
+
+    Ok(())
+}
+
+/// Remove one or more items by PID (`Music`, `Audiobook`, `Movie`, `Podcast`, `Ringtone`).
+pub async fn remove_media_items(
+    udid: Option<&str>,
+    kind: MediaKind,
+    pids: &[i64],
+    host_name: &str,
+) -> Result<MediaRemoveReport> {
+    ensure!(!pids.is_empty(), "no PIDs provided for removal");
+    run_media_metadata_mutation(udid, kind, host_name, "media removal", |next_anchor, db_info| {
+        encode_delete_plist(next_anchor, db_info, pids)
+    })
+    .await?;
 
     Ok(MediaRemoveReport {
         kind,

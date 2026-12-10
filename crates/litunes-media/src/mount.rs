@@ -8,12 +8,11 @@ use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
 #[cfg(windows)]
-fn symlink(src: &Path, dst: &Path) -> std::io::Result<()> {
-    if src.is_dir() {
-        std::os::windows::fs::symlink_dir(src, dst)
-    } else {
-        std::os::windows::fs::symlink_file(src, dst)
-    }
+fn symlink(_src: &Path, _dst: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "symlink mount is only supported on Linux/macOS",
+    ))
 }
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -29,17 +28,7 @@ pub struct MountReport {
 }
 
 fn safe_name(s: &str) -> String {
-    let cleaned: String = s
-        .chars()
-        .filter(|&c| c != '\0')
-        .map(|c| if c == '/' { '_' } else { c })
-        .collect();
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
-        "Unknown".to_string()
-    } else {
-        trimmed.to_string()
-    }
+    litunes_core::sanitize_filename(s, "Unknown")
 }
 
 fn media_type_folder(mtype: i64) -> &'static str {
@@ -303,6 +292,7 @@ fn mount_subdir_tree(afc_subdir: &Path, out_subdir: &Path, exts: Option<&[&str]>
 /// Unmounts `afc_mount` (`fusermount3`/`fusermount`/`umount`) and removes the virtual symlink tree `out_dir`.
 pub fn unmount_media(afc_mount: &Path, out_dir: &Path) -> Result<MountReport> {
     let _ = fs::remove_dir_all(out_dir);
+    #[cfg(not(windows))]
     for (bin, args) in [
         ("fusermount3", vec!["-u".to_string(), afc_mount.display().to_string()]),
         ("fusermount", vec!["-u".to_string(), afc_mount.display().to_string()]),

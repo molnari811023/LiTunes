@@ -117,29 +117,30 @@ def _scan_sysfs_apple_usb() -> list[dict[str, str]]:
 
 
 def detect_device(udid: str | None = None) -> dict[str, Any]:
-    res = subprocess.run(["idevice_id", "-l"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
-    udids = [u.strip() for u in res.stdout.splitlines() if u.strip()]
-    if udids:
-        target = udid or udids[0]
-        info_res = subprocess.run(["ideviceinfo", "-u", target, "-x"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
-        product = ""
-        ios_ver = ""
-        build = ""
-        if info_res.returncode == 0 and b"<?xml" in info_res.stdout:
-            raw = info_res.stdout[info_res.stdout.find(b"<?xml") :]
-            parsed = plistlib.loads(raw)
-            if isinstance(parsed, dict):
-                product = str(parsed.get("ProductType", ""))
-                ios_ver = str(parsed.get("ProductVersion", ""))
-                build = str(parsed.get("BuildVersion", ""))
-        return {
-            "mode": "Normal",
-            "udid": target,
-            "product_type": product,
-            "marketing_name": resolve_marketing_name(product) if product else "",
-            "ios_version": ios_ver,
-            "build_version": build,
-        }
+    if shutil.which("idevice_id") and shutil.which("ideviceinfo"):
+        res = subprocess.run(["idevice_id", "-l"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+        udids = [u.strip() for u in res.stdout.splitlines() if u.strip()]
+        if udids:
+            target = udid or udids[0]
+            info_res = subprocess.run(["ideviceinfo", "-u", target, "-x"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+            product = ""
+            ios_ver = ""
+            build = ""
+            if info_res.returncode == 0 and b"<?xml" in info_res.stdout:
+                raw = info_res.stdout[info_res.stdout.find(b"<?xml") :]
+                parsed = plistlib.loads(raw)
+                if isinstance(parsed, dict):
+                    product = str(parsed.get("ProductType", ""))
+                    ios_ver = str(parsed.get("ProductVersion", ""))
+                    build = str(parsed.get("BuildVersion", ""))
+            return {
+                "mode": "Normal",
+                "udid": target,
+                "product_type": product,
+                "marketing_name": resolve_marketing_name(product) if product else "",
+                "ios_version": ios_ver,
+                "build_version": build,
+            }
 
     # Check Recovery / DFU via irecovery or sysfs
     usb_devs = [u for u in _scan_sysfs_apple_usb() if u["mode"] in ("Recovery", "DFU")]

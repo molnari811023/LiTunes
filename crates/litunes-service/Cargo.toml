@@ -6,10 +6,13 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+bytes.workspace = true
 idevice.workspace = true
 litunes-core = { path = "../litunes-core" }
+mdns-sd.workspace = true
 plist.workspace = true
 reqwest.workspace = true
+rsplay.workspace = true
 rusqlite = { version = "=0.40.2", default-features = false, features = ["bundled", "hooks", "limits"] }
 serde.workspace = true
 serde_json.workspace = true

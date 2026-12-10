@@ -219,6 +219,51 @@ enum MediaCommand {
         #[arg(long)]
         dir: Option<String>,
     },
+    /// List, create, update, or delete Music playlists on the device.
+    Playlist {
+        #[command(subcommand)]
+        action: PlaylistCommand,
+    },
+    /// Serve local photos/videos over Wi-Fi HTTP and print a terminal QR code for Camera Roll import.
+    QrImport {
+        /// Port to bind (defaults to 8080, falls back to any free port if busy).
+        #[arg(long, default_value_t = 8080)]
+        port: u16,
+        /// Local image/video files to share.
+        #[arg(required = true)]
+        files: Vec<std::path::PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum PlaylistCommand {
+    /// List visible Music playlists and their tracks.
+    List,
+    /// Create a new Music playlist (metadata-only ATC sync).
+    Create {
+        name: String,
+        #[arg(allow_hyphen_values = true)]
+        track_pids: Vec<i64>,
+        #[arg(long, default_value = "litunes")]
+        host_name: String,
+    },
+    /// Replace a playlist's name and ordered track list (metadata-only ATC sync).
+    Update {
+        #[arg(allow_hyphen_values = true)]
+        pid: i64,
+        name: String,
+        #[arg(allow_hyphen_values = true)]
+        track_pids: Vec<i64>,
+        #[arg(long, default_value = "litunes")]
+        host_name: String,
+    },
+    /// Delete a PC-synced Music playlist (keeps all tracks).
+    Delete {
+        #[arg(allow_hyphen_values = true)]
+        pid: i64,
+        #[arg(long, default_value = "litunes")]
+        host_name: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -250,6 +295,10 @@ enum AppDocsCommand {
         bundle_id: String,
         remote_path: String,
     },
+    /// Scan `.Trash` / `.Trashes` sizes across all file-sharing apps.
+    TrashScan,
+    /// Empty `.Trash` / `.Trashes` inside an app's `/Documents` container (or all apps if omitted).
+    CleanTrash { bundle_id: Option<String> },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -410,6 +459,28 @@ enum ServiceCommand {
     UdevRule,
     /// Discover Wi-Fi (Network) paired Apple devices.
     Network,
+    /// Start AirPlay Screen Mirroring receiver (pipes video to mpv or ffplay).
+    Airplay {
+        /// Advertised AirPlay receiver name.
+        #[arg(long, default_value = "LiTunes-AirPlay")]
+        name: String,
+        /// TCP port to listen on.
+        #[arg(long, default_value_t = 7000)]
+        port: u16,
+        /// Video player binary (`mpv` or `ffplay`).
+        #[arg(long, default_value = "mpv")]
+        player: String,
+    },
+    /// Run 2-step jailbreak check (com.apple.afc2 + root /bin probe).
+    JailbreakCheck,
+    /// Reveal the hidden Developer Mode toggle in iOS Settings.
+    RevealDevmode,
+    /// Read or toggle Wi-Fi Sync (EnableWifiConnections).
+    WifiSync {
+        /// Set true/false (omit to read current status).
+        #[arg(long)]
+        enable: Option<bool>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -1036,7 +1107,86 @@ async fn main() -> Result<()> {
                         cli.json,
                     )?;
                 }
+                AppDocsCommand::TrashScan => {
+                    let items = litunes_media::scan_all_apps_trash(udid).await?;
+                    print_out("litunes.media.app_docs.trash_scan", &items, cli.json)?;
+                }
+                AppDocsCommand::CleanTrash { bundle_id } => {
+                    if let Some(bundle_id) = bundle_id {
+                        let cleaned = litunes_media::clean_app_trash(udid, &bundle_id).await?;
+                        #[derive(Debug, Serialize)]
+                        struct CleanTrashReport {
+                            bundle_id: String,
+                            cleaned_paths: Vec<String>,
+                        }
+                        print_out(
+                            "litunes.media.app_docs.clean_trash",
+                            &CleanTrashReport {
+                                bundle_id,
+                                cleaned_paths: cleaned,
+                            },
+                            cli.json,
+                        )?;
+                    } else {
+                        let (apps_cleaned, freed_bytes) =
+                            litunes_media::clean_all_apps_trash(udid).await?;
+                        #[derive(Debug, Serialize)]
+                        struct CleanAllTrashReport {
+                            apps_cleaned: usize,
+                            freed_bytes: u64,
+                        }
+                        print_out(
+                            "litunes.media.app_docs.clean_all_trash",
+                            &CleanAllTrashReport {
+                                apps_cleaned,
+                                freed_bytes,
+                            },
+                            cli.json,
+                        )?;
+                    }
+                }
             },
+            MediaCommand::Playlist { action } => match action {
+                PlaylistCommand::List => {
+                    let lists = litunes_media::list_playlists(udid).await?;
+                    print_out("litunes.media.playlist.list", &lists, cli.json)?;
+                }
+                PlaylistCommand::Create {
+                    name,
+                    track_pids,
+                    host_name,
+                } => {
+                    let rep =
+                        litunes_media::create_playlist(udid, &name, &track_pids, &host_name).await?;
+                    print_out("litunes.media.playlist.create", &rep, cli.json)?;
+                }
+                PlaylistCommand::Update {
+                    pid,
+                    name,
+                    track_pids,
+                    host_name,
+                } => {
+                    let rep =
+                        litunes_media::update_playlist(udid, pid, &name, &track_pids, &host_name)
+                            .await?;
+                    print_out("litunes.media.playlist.update", &rep, cli.json)?;
+                }
+                PlaylistCommand::Delete { pid, host_name } => {
+                    let rep = litunes_media::delete_playlist(udid, pid, &host_name).await?;
+                    print_out("litunes.media.playlist.delete", &rep, cli.json)?;
+                }
+            },
+            MediaCommand::QrImport { port, files } => {
+                let srv = litunes_media::start_qr_import_server(files, port).await?;
+                println!("Camera Roll QR Import ({} file(s))", srv.file_count);
+                println!("URL: {}", srv.url);
+                println!("Scan with iPhone Camera (Ctrl+C to stop):\n");
+                for line in &srv.qr_lines {
+                    println!("\x1b[30;47m{line}\x1b[0m");
+                }
+                tokio::signal::ctrl_c().await?;
+                srv.stop();
+            }
         },
         Command::Service { action } => match action {
             ServiceCommand::Battery => {
@@ -1220,6 +1370,37 @@ async fn main() -> Result<()> {
                 let devs = litunes_service::discover_network_devices().await?;
                 print_out("litunes.service.network", &devs, cli.json)?;
             }
+            ServiceCommand::Airplay { name, port, player } => {
+                let player = litunes_service::AirPlayPlayer::parse(&player)?;
+                litunes_service::run_airplay_until_ctrl_c(litunes_service::AirPlayConfig {
+                    name,
+                    port,
+                    player,
+                })
+                .await?;
+            }
+            ServiceCommand::JailbreakCheck => {
+                let rep = litunes_service::check_jailbreak(udid).await?;
+                print_out("litunes.service.jailbreak_check", &rep, cli.json)?;
+            }
+            ServiceCommand::RevealDevmode => {
+                let rep = litunes_service::reveal_developer_mode_menu(udid).await?;
+                print_out("litunes.service.reveal_devmode", &rep, cli.json)?;
+            }
+            ServiceCommand::WifiSync { enable } => match enable {
+                Some(val) => {
+                    let rep = litunes_service::set_wifi_connections(udid, val).await?;
+                    print_out("litunes.service.wifi_sync", &rep, cli.json)?;
+                }
+                None => {
+                    let enabled = litunes_service::get_wifi_connections(udid).await?;
+                    #[derive(Debug, Serialize)]
+                    struct WifiSyncStatus {
+                        enabled: bool,
+                    }
+                    print_out("litunes.service.wifi_sync", &WifiSyncStatus { enabled }, cli.json)?;
+                }
+            },
         },
         Command::Apps { action } => match action {
             AppsCommand::List { filter } => {

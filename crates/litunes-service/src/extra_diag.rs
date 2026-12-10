@@ -36,8 +36,28 @@ pub struct CableInfo {
     pub watts: Option<i64>,
     pub current_ma: Option<i64>,
     pub voltage_mv: Option<i64>,
+    pub instant_amperage_ma: Option<i64>,
+    pub fast_charge_mfi: Option<bool>,
+    pub usb_speed_hint: Option<String>,
     pub description: Option<String>,
     pub adapter_family: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct JailbreakStatus {
+    pub jailbroken: bool,
+    pub afc2_available: bool,
+    pub bin_accessible: bool,
+    pub detail: String,
+}
+
+/// Decode unsigned 16-bit two's complement battery `InstantAmperage` values into signed mA.
+pub fn decode_signed_ma(raw: i64) -> i64 {
+    if (32_768..=65_535).contains(&raw) {
+        raw - 65_536
+    } else {
+        raw
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -125,18 +145,47 @@ pub async fn read_cable_info(udid: Option<&str>) -> Result<CableInfo> {
             .and_then(|v| v.as_signed_integer().or_else(|| v.as_unsigned_integer().map(|u| u as i64)))
     };
 
+    let watts = adapter.and_then(|a| as_i64(a, "Watts"));
+    let voltage_mv = adapter.and_then(|a| as_i64(a, "AdapterVoltage"));
+    let description = adapter
+        .and_then(|a| a.get("Description"))
+        .and_then(|v| v.as_string())
+        .map(ToOwned::to_owned);
+    let instant_amperage_ma = as_i64(&ioreg, "InstantAmperage").map(decode_signed_ma);
+    let fast_charge_mfi = Some(
+        watts.unwrap_or(0) >= 15
+            || voltage_mv.unwrap_or(0) >= 9000
+            || description
+                .as_deref()
+                .is_some_and(|s| s.contains("PD") || s.contains("USB-C")),
+    );
+    let usb_speed_hint = summary_usb_speed_hint(udid).await;
+
     Ok(CableInfo {
         external_connected: ioreg.get("ExternalConnected").and_then(|v| v.as_boolean()),
         is_charging: ioreg.get("IsCharging").and_then(|v| v.as_boolean()),
-        watts: adapter.and_then(|a| as_i64(a, "Watts")),
+        watts,
         current_ma: adapter.and_then(|a| as_i64(a, "Current")),
-        voltage_mv: adapter.and_then(|a| as_i64(a, "AdapterVoltage")),
-        description: adapter
-            .and_then(|a| a.get("Description"))
-            .and_then(|v| v.as_string())
-            .map(ToOwned::to_owned),
+        voltage_mv,
+        instant_amperage_ma,
+        fast_charge_mfi,
+        usb_speed_hint,
+        description,
         adapter_family: adapter.and_then(|a| as_i64(a, "FamilyCode")),
     })
+}
+
+async fn summary_usb_speed_hint(udid: Option<&str>) -> Option<String> {
+    let summary = read_device_summary(udid).await.ok()?;
+    let pro_usb3 = matches!(
+        summary.product_type.as_str(),
+        "iPhone16,1" | "iPhone16,2" | "iPhone17,1" | "iPhone17,2" | "iPhone18,1" | "iPhone18,2"
+    );
+    if pro_usb3 {
+        Some("USB 3.2 (up to 10 Gbps with USB-C 3.2 cable)".into())
+    } else {
+        Some("USB 2.0 (480 Mbps)".into())
+    }
 }
 
 async fn read_afc_opt(afc: &mut AfcClient, path: &str, max_bytes: usize) -> Result<Option<Vec<u8>>> {
@@ -432,4 +481,141 @@ pub async fn run_test_all(udid: Option<&str>) -> TestAllReport {
         total,
         checks,
     }
+}
+
+/// 2-step jailbreak detection (`com.apple.afc2` service + AFC `../../../..//bin` probe).
+pub async fn check_jailbreak(udid: Option<&str>) -> Result<JailbreakStatus> {
+    let (_dev, provider) = connect_provider(udid).await?;
+    let mut lockdown = LockdownClient::connect(&*provider)
+        .await
+        .context("connecting lockdownd")?;
+    let pf = provider.get_pairing_file().await?;
+    lockdown.start_session(&pf).await.context("starting lockdown session")?;
+
+    let afc2_available = lockdown.start_service("com.apple.afc2").await.is_ok();
+    let bin_accessible = match AfcClient::connect(&*provider).await {
+        Ok(mut afc) => afc.get_file_info("../../../..//bin").await.is_ok(),
+        Err(_) => false,
+    };
+
+    let jailbroken = afc2_available || bin_accessible;
+    let detail = if jailbroken {
+        format!("Jailbroken (afc2={afc2_available}, root_bin={bin_accessible})")
+    } else {
+        "Stock iOS (no afc2 / no root /bin access)".into()
+    };
+    Ok(JailbreakStatus {
+        jailbroken,
+        afc2_available,
+        bin_accessible,
+        detail,
+    })
+}
+
+/// Reveal the hidden Developer Mode toggle in iOS Settings (`com.apple.amfi.lockdown` `{"action": 0}`).
+pub async fn reveal_developer_mode_menu(udid: Option<&str>) -> Result<crate::ServiceCommandResult> {
+    let (_dev, provider) = connect_provider(udid).await?;
+    let mut lockdown = LockdownClient::connect(&*provider)
+        .await
+        .context("connecting lockdownd")?;
+    let pf = provider.get_pairing_file().await?;
+    lockdown.start_session(&pf).await.context("starting lockdown session")?;
+
+    let (port, ssl) = lockdown
+        .start_service("com.apple.amfi.lockdown")
+        .await
+        .context("starting com.apple.amfi.lockdown")?;
+    let mut idev = provider
+        .connect(port)
+        .await
+        .context("connecting com.apple.amfi.lockdown port")?;
+    if ssl {
+        idev.start_session(&pf, false)
+            .await
+            .context("starting SSL session on com.apple.amfi.lockdown")?;
+    }
+
+    let mut req = plist::Dictionary::new();
+    req.insert("action".into(), plist::Value::Integer(0.into()));
+    let mut xml_buf = Vec::new();
+    plist::to_writer_xml(&mut xml_buf, &plist::Value::Dictionary(req))
+        .context("encoding reveal-devmode plist")?;
+    let mut frame = Vec::with_capacity(4 + xml_buf.len());
+    frame.extend_from_slice(&(xml_buf.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&xml_buf);
+    idev.send_raw(&frame)
+        .await
+        .context("sending reveal-devmode action")?;
+
+    let reply = match idev.read_raw(4).await {
+        Ok(hdr) if hdr.len() == 4 => {
+            let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+            if len > 0 && len <= 1024 * 1024 {
+                idev.read_raw(len)
+                    .await
+                    .ok()
+                    .and_then(|b| plist::from_bytes::<plist::Value>(&b).ok())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
+    Ok(crate::ServiceCommandResult {
+        command: "reveal-devmode".into(),
+        ok: true,
+        output: format!(
+            "Developer Mode menu reveal sent (reply: {})",
+            reply.map_or_else(|| "none".into(), |v| format!("{v:?}"))
+        ),
+    })
+}
+
+/// Read Wi-Fi Sync (`EnableWifiConnections`) setting from `com.apple.mobile.wireless_lockdown`.
+pub async fn get_wifi_connections(udid: Option<&str>) -> Result<bool> {
+    let (_dev, provider) = connect_provider(udid).await?;
+    let mut lockdown = LockdownClient::connect(&*provider)
+        .await
+        .context("connecting lockdownd")?;
+    lockdown
+        .start_session(&provider.get_pairing_file().await?)
+        .await
+        .context("starting lockdown session")?;
+    let val = lockdown
+        .get_value(Some("EnableWifiConnections"), Some("com.apple.mobile.wireless_lockdown"))
+        .await
+        .ok()
+        .and_then(|v| v.as_boolean())
+        .unwrap_or(false);
+    Ok(val)
+}
+
+/// Enable or disable Wi-Fi Sync (`EnableWifiConnections`) via `com.apple.mobile.wireless_lockdown`.
+pub async fn set_wifi_connections(udid: Option<&str>, enabled: bool) -> Result<crate::ServiceCommandResult> {
+    let (_dev, provider) = connect_provider(udid).await?;
+    let mut lockdown = LockdownClient::connect(&*provider)
+        .await
+        .context("connecting lockdownd")?;
+    lockdown
+        .start_session(&provider.get_pairing_file().await?)
+        .await
+        .context("starting lockdown session")?;
+    lockdown
+        .set_value(
+            "EnableWifiConnections",
+            plist::Value::Boolean(enabled),
+            Some("com.apple.mobile.wireless_lockdown"),
+        )
+        .await
+        .context("setting EnableWifiConnections")?;
+
+    Ok(crate::ServiceCommandResult {
+        command: "wifi-sync".into(),
+        ok: true,
+        output: format!(
+            "Wi-Fi Sync (EnableWifiConnections) set to {}",
+            if enabled { "ON" } else { "OFF" }
+        ),
+    })
 }

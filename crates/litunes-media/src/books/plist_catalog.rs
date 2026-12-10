@@ -195,37 +195,7 @@ pub fn encode_books_plist_xml(entries: &[BookEntry]) -> Result<Vec<u8>> {
 
 /// Generate a fresh uppercase UUID v4 string (`XXXXXXXX-XXXX-4XXX-YXXX-XXXXXXXXXXXX`).
 pub fn new_uppercase_uuid_v4() -> Result<String> {
-    let mut bytes = [0u8; 16];
-    read_random_bytes(&mut bytes)?;
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    Ok(format!(
-        "{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
-        bytes[0],
-        bytes[1],
-        bytes[2],
-        bytes[3],
-        bytes[4],
-        bytes[5],
-        bytes[6],
-        bytes[7],
-        bytes[8],
-        bytes[9],
-        bytes[10],
-        bytes[11],
-        bytes[12],
-        bytes[13],
-        bytes[14],
-        bytes[15]
-    ))
-}
-
-fn read_random_bytes(buf: &mut [u8]) -> Result<()> {
-    use std::io::Read;
-    let mut f = std::fs::File::open("/dev/urandom").context("opening /dev/urandom for UUID")?;
-    f.read_exact(buf)
-        .context("reading random bytes from /dev/urandom")?;
-    Ok(())
+    Ok(uuid::Uuid::new_v4().to_string().to_ascii_uppercase())
 }
 
 #[cfg(test)]

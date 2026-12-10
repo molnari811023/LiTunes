@@ -74,7 +74,7 @@ pub struct GroupedMediaListing {
     pub items: Vec<MediaItemEntry>,
 }
 
-async fn with_copied_media_db<T, F>(udid: Option<&str>, f: F) -> Result<Option<T>>
+pub(crate) async fn with_copied_media_db<T, F>(udid: Option<&str>, f: F) -> Result<Option<T>>
 where
     F: FnOnce(&Connection) -> Result<T>,
 {

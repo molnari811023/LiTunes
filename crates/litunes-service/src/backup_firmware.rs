@@ -65,13 +65,9 @@ fn litunes_py(name: &str) -> PathBuf {
     if cwd_candidate.is_file() {
         return cwd_candidate;
     }
-    let manifest_candidate = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../scripts")
-        .join(name);
-    if manifest_candidate.is_file() {
-        return manifest_candidate;
-    }
-    PathBuf::from("/home/molnar/Projektek/LiTunes").join(name)
+        .join(name)
 }
 
 async fn run_cmd(program: &str, args: &[String], label: &str) -> Result<ServiceCommandResult> {
@@ -365,65 +361,138 @@ where
     })
 }
 
-/// Run `idevicebackup2` streaming stdout/stderr progress lines (`\r` / `\n`) to `on_progress`.
+fn check_mb2_reply(reply: Option<plist::Dictionary>, action: &str) -> Result<()> {
+    if let Some(dict) = reply
+        && let Some(code) = dict.get("ErrorCode").and_then(|v| v.as_signed_integer())
+        && code != 0
+    {
+        let desc = dict
+            .get("ErrorDescription")
+            .and_then(|v| v.as_string())
+            .unwrap_or("unknown mobilebackup2 error");
+        anyhow::bail!("{action} failed (ErrorCode {code}): {desc}");
+    }
+    Ok(())
+}
+
+/// Run an incremental or full backup into `backup_dir` using pure-Rust `mobilebackup2`.
 pub async fn run_backup_streaming<F>(
     udid: Option<&str>,
     backup_dir: &Path,
     full: bool,
-    on_progress: F,
+    mut on_progress: F,
 ) -> Result<ServiceCommandResult>
 where
     F: FnMut(String) + Send,
 {
+    use idevice::{
+        IdeviceService,
+        services::mobilebackup2::{FsBackupDelegate, MobileBackup2Client},
+    };
+
     std::fs::create_dir_all(backup_dir)?;
-    let mut args = Vec::new();
-    if let Some(u) = udid {
-        args.push("-u".into());
-        args.push(u.into());
-    }
-    args.push("backup".into());
-    if full {
-        args.push("--full".into());
-    }
-    args.push(backup_dir.display().to_string());
-    run_streaming_cmd("idevicebackup2", &args, "backup", on_progress).await
+    on_progress("Connecting to com.apple.mobilebackup2...".into());
+    let (dev, provider) = litunes_core::connect_provider(udid).await?;
+    let mut mb2 = MobileBackup2Client::connect(&*provider)
+        .await
+        .context("connecting com.apple.mobilebackup2")?;
+
+    let options = if full {
+        let mut dict = plist::Dictionary::new();
+        dict.insert("ForceFullBackup".into(), plist::Value::Boolean(true));
+        Some(dict)
+    } else {
+        None
+    };
+
+    on_progress(format!(
+        "Starting {} backup for {} -> {}",
+        if full { "full" } else { "incremental" },
+        dev.udid,
+        backup_dir.display()
+    ));
+    let reply = mb2
+        .backup_from_path(backup_dir, Some(&dev.udid), options, &FsBackupDelegate)
+        .await
+        .context("running mobilebackup2 backup")?;
+    check_mb2_reply(reply, "backup")?;
+    on_progress("Backup completed.".into());
+
+    Ok(ServiceCommandResult {
+        command: "backup".into(),
+        ok: true,
+        output: format!(
+            "Backup completed for {} at {}",
+            dev.udid,
+            backup_dir.join(&dev.udid).display()
+        ),
+    })
 }
 
-/// Restore a backup from `backup_dir` onto the connected device via `idevicebackup2`.
+/// Restore a backup from `backup_dir` onto the connected device using pure-Rust `mobilebackup2`.
 pub async fn run_backup_restore_streaming<F>(
     udid: Option<&str>,
     backup_dir: &Path,
     password: Option<&str>,
     system: bool,
     settings: bool,
-    on_progress: F,
+    mut on_progress: F,
 ) -> Result<ServiceCommandResult>
 where
     F: FnMut(String) + Send,
 {
+    use idevice::{
+        IdeviceService,
+        services::mobilebackup2::{FsBackupDelegate, MobileBackup2Client, RestoreOptions},
+    };
+
     ensure!(
         inspect_backup_dir(backup_dir).has_manifest_db,
         "No valid Manifest.db found in {}",
         backup_dir.display()
     );
-    let mut args = Vec::new();
-    if let Some(u) = udid {
-        args.push("-u".into());
-        args.push(u.into());
-    }
-    args.push("restore".into());
-    if system {
-        args.push("--system".into());
-    }
-    if settings {
-        args.push("--settings".into());
-    }
+
+    let (backup_root, source_id): (&Path, String) = if backup_dir.join("Manifest.db").is_file() {
+        let parent = backup_dir
+            .parent()
+            .context("backup directory has no parent root")?;
+        let name = backup_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("invalid backup directory name")?
+            .to_string();
+        (parent, name)
+    } else {
+        let (dev, _) = litunes_core::connect_provider(udid).await?;
+        (backup_dir, dev.udid)
+    };
+
+    on_progress("Connecting to com.apple.mobilebackup2...".into());
+    let (_dev, provider) = litunes_core::connect_provider(udid).await?;
+    let mut mb2 = MobileBackup2Client::connect(&*provider)
+        .await
+        .context("connecting com.apple.mobilebackup2")?;
+
+    let mut opts = RestoreOptions::new()
+        .with_system_files(system)
+        .with_preserve_settings(settings);
     if let Some(pw) = password.filter(|s| !s.is_empty()) {
-        args.push("--password".into());
-        args.push(pw.to_string());
+        opts = opts.with_password(pw);
     }
-    args.push(backup_dir.display().to_string());
-    run_streaming_cmd("idevicebackup2", &args, "backup-restore", on_progress).await
+
+    on_progress(format!("Restoring backup '{source_id}'..."));
+    let reply = mb2
+        .restore_from_path(backup_root, Some(&source_id), Some(opts), &FsBackupDelegate)
+        .await
+        .context("running mobilebackup2 restore")?;
+    check_mb2_reply(reply, "backup-restore")?;
+    on_progress("Restore completed.".into());
+
+    Ok(ServiceCommandResult {
+        command: "backup-restore".into(),
+        ok: true,
+        output: format!("Backup restore completed for {source_id}"),
+    })
 }
 
 /// Update or clean-restore iOS using a local `.ipsw` file via `idevicerestore`.
@@ -518,15 +587,36 @@ pub async fn export_backup_data(
 }
 
 pub async fn firmware_status() -> Result<ServiceCommandResult> {
+    if let Ok(summary) = litunes_core::read_device_summary(None).await {
+        let output = format!(
+            "Mode: Normal\n  udid: {}\n  product_type: {}\n  marketing_name: {}\n  ios_version: {}\n  build_version: {}",
+            summary.udid,
+            summary.product_type,
+            summary.model_name,
+            summary.product_version,
+            summary.build_version,
+        );
+        return Ok(ServiceCommandResult {
+            command: "firmware-status".into(),
+            ok: true,
+            output,
+        });
+    }
     run_python_script("litunes_firmware.py", &["status".into()], "firmware-status").await
 }
 
 pub async fn firmware_download(version: &str, output_dir: &Path) -> Result<ServiceCommandResult> {
-    let args = vec![
+    let mut args = vec![
         "download".into(),
         version.to_string(),
         output_dir.display().to_string(),
     ];
+    if let Ok(summary) = litunes_core::read_device_summary(None).await
+        && !summary.product_type.is_empty()
+    {
+        args.push("--product".into());
+        args.push(summary.product_type);
+    }
     run_python_script("litunes_firmware.py", &args, "firmware-download").await
 }
 
@@ -541,22 +631,54 @@ pub async fn firmware_apply(ipsw: &Path, restore_erase: bool) -> Result<ServiceC
 }
 
 pub async fn list_profiles(udid: Option<&str>) -> Result<ServiceCommandResult> {
-    let mut args = vec!["list".to_string()];
-    if let Some(u) = udid {
-        args.push("-u".into());
-        args.push(u.into());
+    use idevice::{IdeviceService, services::misagent::MisagentClient};
+
+    let (_dev, provider) = litunes_core::connect_provider(udid).await?;
+    let mut mis = MisagentClient::connect(&*provider)
+        .await
+        .context("connecting com.apple.misagent")?;
+    let profiles = mis.copy_all().await.context("copying provisioning profiles")?;
+    let mut lines = vec![format!("Found {} provisioning profile(s)", profiles.len())];
+    for (idx, raw) in profiles.iter().enumerate() {
+        let text = String::from_utf8_lossy(raw);
+        let name = extract_plist_string(&text, "Name").unwrap_or_else(|| format!("Profile #{}", idx + 1));
+        let uuid = extract_plist_string(&text, "UUID").unwrap_or_default();
+        lines.push(format!("  - {name} ({uuid}, {} B)", raw.len()));
     }
-    run_cmd("ideviceprovision", &args, "profiles").await
+    Ok(ServiceCommandResult {
+        command: "profiles".into(),
+        ok: true,
+        output: lines.join("\n"),
+    })
+}
+
+fn extract_plist_string(xml: &str, key: &str) -> Option<String> {
+    let needle = format!("<key>{key}</key>");
+    let pos = xml.find(&needle)?;
+    let rest = &xml[pos + needle.len()..];
+    let s_start = rest.find("<string>")? + "<string>".len();
+    let s_end = rest[s_start..].find("</string>")?;
+    Some(rest[s_start..s_start + s_end].trim().to_string())
 }
 
 pub async fn dev_screenshot(udid: Option<&str>, output: &Path) -> Result<ServiceCommandResult> {
-    let mut args = Vec::new();
-    if let Some(u) = udid {
-        args.push("-u".into());
-        args.push(u.into());
+    use idevice::{IdeviceService, services::screenshotr::ScreenshotService};
+
+    let (_dev, provider) = litunes_core::connect_provider(udid).await?;
+    let mut scr = ScreenshotService::connect(&*provider)
+        .await
+        .context("connecting com.apple.mobile.screenshotr (requires Developer Mode + DDI)")?;
+    let bytes = scr.take_screenshot().await.context("taking screenshot")?;
+    if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
     }
-    args.push(output.display().to_string());
-    run_cmd("idevicescreenshot", &args, "screenshot").await
+    std::fs::write(output, &bytes)
+        .with_context(|| format!("writing screenshot to {}", output.display()))?;
+    Ok(ServiceCommandResult {
+        command: "screenshot".into(),
+        ok: true,
+        output: format!("Screenshot saved to {} ({} B)", output.display(), bytes.len()),
+    })
 }
 
 pub async fn dev_set_location(udid: Option<&str>, lat: f64, lon: f64) -> Result<ServiceCommandResult> {
@@ -586,7 +708,7 @@ pub async fn pair_device(udid: Option<&str>, unpair: bool, yes: bool) -> Result<
     run_cmd("idevicepair", &args, sub).await
 }
 
-/// Enable or disable iOS backup encryption (`idevicebackup2 encryption on|off <password>`).
+/// Enable or disable iOS backup encryption using pure-Rust `mobilebackup2`.
 pub async fn backup_encryption(
     udid: Option<&str>,
     enable: bool,
@@ -594,6 +716,11 @@ pub async fn backup_encryption(
     backup_dir: Option<&Path>,
     yes: bool,
 ) -> Result<ServiceCommandResult> {
+    use idevice::{
+        IdeviceService,
+        services::mobilebackup2::{FsBackupDelegate, MobileBackup2Client},
+    };
+
     anyhow::ensure!(
         yes,
         "Refusing to change backup encryption state without --yes"
@@ -602,18 +729,33 @@ pub async fn backup_encryption(
         !password.is_empty(),
         "Backup encryption password cannot be empty"
     );
-    let mut args = Vec::new();
-    if let Some(u) = udid {
-        args.push("-u".into());
-        args.push(u.into());
-    }
-    args.push("encryption".into());
-    args.push(if enable { "on" } else { "off" }.into());
-    args.push(password.into());
-    if let Some(dir) = backup_dir {
-        args.push(dir.display().to_string());
-    }
-    run_cmd("idevicebackup2", &args, "backup-encryption").await
+
+    let (_dev, provider) = litunes_core::connect_provider(udid).await?;
+    let mut mb2 = MobileBackup2Client::connect(&*provider)
+        .await
+        .context("connecting com.apple.mobilebackup2")?;
+    let root = backup_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| std::env::temp_dir().join("litunes_mb2_enc"));
+    std::fs::create_dir_all(&root)?;
+
+    let (old_pw, new_pw) = if enable {
+        (None, Some(password))
+    } else {
+        (Some(password), None)
+    };
+    mb2.change_password_from_path(&root, old_pw, new_pw, &FsBackupDelegate)
+        .await
+        .context("changing backup encryption via mobilebackup2")?;
+
+    Ok(ServiceCommandResult {
+        command: "backup-encryption".into(),
+        ok: true,
+        output: format!(
+            "Backup encryption turned {}",
+            if enable { "ON" } else { "OFF" }
+        ),
+    })
 }
 
 #[derive(Clone, Debug, Serialize)]

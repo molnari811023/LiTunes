@@ -12,6 +12,8 @@ pub mod library_db;
 pub mod media_sync;
 pub mod mount;
 pub mod photos_sync;
+pub mod playlists;
+pub mod qr_import;
 pub mod signing;
 pub mod smart_send;
 
@@ -32,8 +34,9 @@ pub use smart_send::{
     SmartSendOption, SmartSendPlan, execute_smart_send, plan_smart_send,
 };
 pub use app_docs::{
-    AppDocEntry, AppDocTransferReport, AppDocsListing, list_app_documents,
-    list_file_sharing_apps, pull_app_document, push_app_document, remove_app_document,
+    AppDocEntry, AppDocTransferReport, AppDocsListing, AppTrashInfo, clean_all_apps_trash,
+    clean_app_trash, inspect_app_trash, list_app_documents, list_file_sharing_apps,
+    pull_app_document, push_app_document, remove_app_document, scan_all_apps_trash,
 };
 pub use books_photos::{
     BookAuthorGroup, BookEntry, BooksListing, PhotoAlbumEntry, PhotoAssetEntry, PhotosListing,
@@ -47,6 +50,11 @@ pub use mount::{MountReport, mount_media, unmount_media};
 pub use media_sync::{
     AddedMediaItem, MediaAddReport, MediaRemoveReport, add_media_items, remove_media_items,
 };
+pub use playlists::{
+    PlaylistEntry, PlaylistMutationReport, PlaylistTrackEntry, create_playlist, delete_playlist,
+    list_playlists, update_playlist,
+};
+pub use qr_import::{QrImportServer, detect_lan_ip, render_qr_halfblocks, start_qr_import_server};
 
 use serde::{Deserialize, Serialize};
 

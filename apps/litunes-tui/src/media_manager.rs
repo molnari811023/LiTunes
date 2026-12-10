@@ -8,11 +8,11 @@ use litunes_apps::InstalledApp;
 use litunes_core::Section;
 use litunes_media::{
     GroupedMediaListing, MediaEditPatch, MediaKind, MusicLibrary, PhoneBrowseItem,
-    PhoneItemCapabilities, SmartSendAssignment, SmartSendPlan, browse_app_documents,
-    browse_phone_category, edit_media_item, execute_smart_send, list_app_documents,
-    list_audiobooks, list_file_sharing_apps, list_music, list_podcasts, plan_smart_send,
-    pull_afc_file, pull_app_document, remove_app_document, remove_dcim_gphoto2,
-    remove_media_items,
+    PhoneItemCapabilities, PlaylistEntry, QrImportServer, SmartSendAssignment, SmartSendPlan,
+    browse_app_documents, browse_phone_category, delete_playlist, edit_media_item,
+    execute_smart_send, list_app_documents, list_audiobooks, list_file_sharing_apps, list_music,
+    list_playlists, list_podcasts, plan_smart_send, pull_afc_file, pull_app_document,
+    remove_app_document, remove_dcim_gphoto2, remove_media_items, start_qr_import_server,
 };
 use ratatui::{
     Frame,
@@ -43,6 +43,8 @@ pub enum PhoneLevel {
     AppDocsApps,
     AppDocsFiles { bundle_id: String, dir: Option<String> },
     CategoryItems { kind: MediaKind },
+    Playlists,
+    PlaylistTracks { sync_id: i64, name: String },
 }
 
 #[derive(Clone, Debug)]
@@ -69,6 +71,14 @@ pub enum MediaModal {
         kind: MediaKind,
         app_bundle: Option<String>,
     },
+    QrImport {
+        server: QrImportServer,
+    },
+    PlaylistEdit {
+        sync_id: Option<i64>,
+        name: String,
+        track_pids: Vec<i64>,
+    },
 }
 
 #[derive(Debug)]
@@ -88,6 +98,9 @@ pub enum MediaAsyncMsg {
         items: Result<Vec<PhoneBrowseItem>, String>,
     },
     AppDocsAppsLoaded(Result<Vec<InstalledApp>, String>),
+    PlaylistsLoaded(Result<Vec<PlaylistEntry>, String>),
+    QrServerStarted(Result<QrImportServer, String>),
+    TrashScanned(Result<Vec<litunes_media::AppTrashInfo>, String>),
     ActionDone {
         msg: Result<String, String>,
         refresh_after: bool,
@@ -131,6 +144,8 @@ pub struct MediaManagerState {
     pub music_lib: Option<MusicLibrary>,
     pub grouped_lib: Option<GroupedMediaListing>,
     pub sharing_apps: Vec<InstalledApp>,
+    pub app_trash_bytes: std::collections::BTreeMap<String, u64>,
+    pub playlists: Vec<PlaylistEntry>,
     pub phone_items: Vec<PhoneBrowseItem>,
 
     pub modal: MediaModal,
@@ -157,6 +172,8 @@ impl MediaManagerState {
             music_lib: None,
             grouped_lib: None,
             sharing_apps: Vec::new(),
+            app_trash_bytes: std::collections::BTreeMap::new(),
+            playlists: Vec::new(),
             phone_items: Vec::new(),
             modal: MediaModal::None,
             busy_msg: None,
@@ -245,6 +262,12 @@ impl MediaManagerState {
                 .and_then(|g| g.groups.iter().find(|c| &c.album == album))
                 .map_or(0, |c| c.items.len()),
             PhoneLevel::AppDocsApps => self.sharing_apps.len(),
+            PhoneLevel::Playlists => self.playlists.len(),
+            PhoneLevel::PlaylistTracks { sync_id, .. } => self
+                .playlists
+                .iter()
+                .find(|p| p.sync_id == *sync_id)
+                .map_or(0, |p| p.tracks.len()),
             PhoneLevel::AppDocsFiles { .. } | PhoneLevel::CategoryItems { .. } => {
                 self.phone_items.len()
             }
@@ -377,11 +400,59 @@ impl MediaManagerState {
         }
     }
 
+    pub fn selected_music_track_pids(&self) -> Vec<i64> {
+        let mut indices: Vec<usize> = self.phone_selected.iter().copied().collect();
+        if indices.is_empty() {
+            indices.push(self.phone_idx);
+        }
+        let mut pids = Vec::new();
+        match &self.phone_level {
+            PhoneLevel::MusicArtists => {
+                if let Some(lib) = &self.music_lib {
+                    for i in indices {
+                        if let Some(art) = lib.artists.get(i) {
+                            for al in &art.albums {
+                                pids.extend(al.pids.iter().copied());
+                            }
+                        }
+                    }
+                }
+            }
+            PhoneLevel::MusicAlbums { artist } => {
+                if let Some(lib) = &self.music_lib
+                    && let Some(art) = lib.artists.iter().find(|a| &a.artist == artist)
+                {
+                    for i in indices {
+                        if let Some(al) = art.albums.get(i) {
+                            pids.extend(al.pids.iter().copied());
+                        }
+                    }
+                }
+            }
+            PhoneLevel::MusicTracks { artist, album } => {
+                if let Some(lib) = &self.music_lib
+                    && let Some(art) = lib.artists.iter().find(|a| &a.artist == artist)
+                    && let Some(al) = art.albums.iter().find(|a| &a.album == album)
+                {
+                    for i in indices {
+                        if let Some(t) = al.tracks.get(i) {
+                            pids.push(t.pid);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        pids
+    }
+
     pub fn active_kind_and_bundle(&self) -> (MediaKind, Option<String>) {
         match &self.phone_level {
             PhoneLevel::MusicArtists
             | PhoneLevel::MusicAlbums { .. }
-            | PhoneLevel::MusicTracks { .. } => (MediaKind::Music, None),
+            | PhoneLevel::MusicTracks { .. }
+            | PhoneLevel::Playlists
+            | PhoneLevel::PlaylistTracks { .. } => (MediaKind::Music, None),
             PhoneLevel::GroupedCollections { kind } | PhoneLevel::GroupedItems { kind, .. } => {
                 (*kind, None)
             }
@@ -399,7 +470,9 @@ impl MediaManagerState {
         let sub = match &self.phone_level {
             PhoneLevel::MusicArtists
             | PhoneLevel::MusicAlbums { .. }
-            | PhoneLevel::MusicTracks { .. } => "iPhone_Zene".to_string(),
+            | PhoneLevel::MusicTracks { .. }
+            | PhoneLevel::Playlists
+            | PhoneLevel::PlaylistTracks { .. } => "iPhone_Zene".to_string(),
             PhoneLevel::GroupedCollections { kind } | PhoneLevel::GroupedItems { kind, .. } => {
                 match kind {
                     MediaKind::Audiobook => "iPhone_Hangoskonyvek".to_string(),
@@ -578,7 +651,7 @@ impl MediaManagerState {
                     }
                 }
             }
-            PhoneLevel::Categories | PhoneLevel::AppDocsApps => {}
+            PhoneLevel::Categories | PhoneLevel::AppDocsApps | PhoneLevel::Playlists | PhoneLevel::PlaylistTracks { .. } => {}
         }
         out
     }
@@ -674,6 +747,36 @@ impl MediaManagerState {
                 Some(format!("{} file-sharing apps loaded", self.sharing_apps.len()))
             }
             MediaAsyncMsg::AppDocsAppsLoaded(Err(e)) => Some(format!("AppDocs hiba: {e}")),
+            MediaAsyncMsg::PlaylistsLoaded(Ok(lists)) => {
+                let cnt = lists.len();
+                self.playlists = lists;
+                self.phone_level = PhoneLevel::Playlists;
+                self.phone_idx = 0;
+                self.phone_selected.clear();
+                self.phone_loaded_label = format!("Music Playlists ({cnt})");
+                Some(format!("{cnt} playlists loaded"))
+            }
+            MediaAsyncMsg::PlaylistsLoaded(Err(e)) => Some(format!("Playlists error: {e}")),
+            MediaAsyncMsg::QrServerStarted(Ok(server)) => {
+                let url = server.url.clone();
+                self.modal = MediaModal::QrImport { server };
+                Some(format!("QR Camera Roll import ready: {url}"))
+            }
+            MediaAsyncMsg::QrServerStarted(Err(e)) => Some(format!("QR import error: {e}")),
+            MediaAsyncMsg::TrashScanned(Ok(items)) => {
+                self.app_trash_bytes.clear();
+                let mut total = 0u64;
+                for it in items {
+                    total = total.saturating_add(it.trash_bytes);
+                    self.app_trash_bytes.insert(it.bundle_id, it.trash_bytes);
+                }
+                Some(format!(
+                    "App .Trash scan: {} ({} app(s))",
+                    fmt_size(total),
+                    self.app_trash_bytes.len()
+                ))
+            }
+            MediaAsyncMsg::TrashScanned(Err(e)) => Some(format!("Trash scan error: {e}")),
             MediaAsyncMsg::ActionDone { msg, refresh_after } => {
                 self.modal = MediaModal::None;
                 self.phone_selected.clear();
@@ -695,6 +798,9 @@ impl MediaManagerState {
                         }
                         PhoneLevel::CategoryItems { .. } => {
                             spawn_phone_load(udid, self.phone_category_idx, None, None, tx);
+                        }
+                        PhoneLevel::Playlists | PhoneLevel::PlaylistTracks { .. } => {
+                            spawn_phone_load(udid, 9, None, None, tx);
                         }
                         _ => {}
                     }
@@ -722,6 +828,15 @@ pub fn sidebar_idx_to_kind(idx: usize) -> MediaKind {
     }
 }
 
+pub fn spawn_qr_import(files: Vec<PathBuf>, tx: mpsc::UnboundedSender<MediaAsyncMsg>) {
+    tokio::spawn(async move {
+        let res = start_qr_import_server(files, 8080)
+            .await
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(MediaAsyncMsg::QrServerStarted(res));
+    });
+}
+
 pub fn spawn_phone_load(
     udid: Option<String>,
     sidebar_idx: usize,
@@ -729,6 +844,15 @@ pub fn spawn_phone_load(
     app_dir: Option<String>,
     tx: mpsc::UnboundedSender<MediaAsyncMsg>,
 ) {
+    if sidebar_idx == 9 {
+        tokio::spawn(async move {
+            let res = list_playlists(udid.as_deref())
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(MediaAsyncMsg::PlaylistsLoaded(res));
+        });
+        return;
+    }
     let kind = sidebar_idx_to_kind(sidebar_idx);
     tokio::spawn(async move {
         if kind == MediaKind::Music {
@@ -819,17 +943,7 @@ pub fn spawn_smart_send(
 }
 
 fn safe_fs_name(s: &str) -> String {
-    let cleaned: String = s
-        .chars()
-        .filter(|&c| c != '\0')
-        .map(|c| if c == '/' { '_' } else { c })
-        .collect();
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
-        "Unknown".to_string()
-    } else {
-        trimmed.to_string()
-    }
+    litunes_core::sanitize_filename(s, "Unknown")
 }
 
 fn clean_track_filename(track_num: u32, title: &str, afc_path: &str) -> String {
@@ -1277,11 +1391,62 @@ pub fn render_media_pane(f: &mut Frame, area: Rect, state: &MediaManagerState) {
                     let list: Vec<ListItem> = state
                         .sharing_apps
                         .iter()
-                        .map(|a| ListItem::new(format!("📂 {}  ({})", a.name, a.bundle_id)))
+                        .map(|a| {
+                            let trash = state
+                                .app_trash_bytes
+                                .get(&a.bundle_id)
+                                .map(|&b| format!("  [Trash: {}]", fmt_size(b)))
+                                .unwrap_or_default();
+                            ListItem::new(format!("📂 {}  ({}){trash}", a.name, a.bundle_id))
+                        })
                         .collect();
                     (
-                        " App Documents Apps (Enter: open | Backspace: Categories) "
+                        " App Documents Apps (Enter: open | t: Trash size | T: Empty all Trash | Backspace: Back) "
                             .to_string(),
+                        list,
+                    )
+                }
+                PhoneLevel::Playlists => {
+                    let list: Vec<ListItem> = state
+                        .playlists
+                        .iter()
+                        .map(|p| {
+                            let tag = if p.sync_id != 0 { "PC" } else { "iOS" };
+                            ListItem::new(format!(
+                                "🎵 {}  ({} tracks)  [{}]",
+                                p.name, p.track_count, tag
+                            ))
+                        })
+                        .collect();
+                    (
+                        " Music Playlists (Enter: tracks | n: New | e: Rename | x/Del: Delete | Backspace: Back) "
+                            .to_string(),
+                        list,
+                    )
+                }
+                PhoneLevel::PlaylistTracks { sync_id, name } => {
+                    let list: Vec<ListItem> = state
+                        .playlists
+                        .iter()
+                        .find(|p| p.sync_id == *sync_id)
+                        .map(|p| {
+                            p.tracks
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, t)| {
+                                    ListItem::new(format!(
+                                        "{:>2}. {} — {} ({})",
+                                        idx + 1,
+                                        t.title,
+                                        t.artist,
+                                        t.album
+                                    ))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    (
+                        format!(" Playlist: {name} (x/Del: remove track | Backspace: Playlists) "),
                         list,
                     )
                 }
@@ -1538,6 +1703,70 @@ fn render_modal(f: &mut Frame, area: Rect, state: &MediaManagerState) {
                     .borders(Borders::ALL)
                     .style(Style::default().bg(Color::Black).fg(Color::Red))
                     .title(" Confirm Delete "),
+            );
+            f.render_widget(p, popup);
+        }
+        MediaModal::QrImport { server } => {
+            let popup = centered_rect(70, 82, area);
+            f.render_widget(Clear, popup);
+            let outer = Block::default()
+                .borders(Borders::ALL)
+                .style(Style::default().bg(Color::Black).fg(Color::Cyan))
+                .title(format!(
+                    " Camera Roll QR Import ({} file(s)) — [Esc / Enter: Close] ",
+                    server.file_count
+                ));
+            let inner = outer.inner(popup);
+            f.render_widget(outer, popup);
+
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(10), Constraint::Length(3)])
+                .split(inner);
+
+            let qr_lines: Vec<Line> = server
+                .qr_lines
+                .iter()
+                .map(|l| Line::from(Span::styled(l.as_str(), Style::default().fg(Color::Black).bg(Color::White))))
+                .collect();
+            f.render_widget(
+                Paragraph::new(qr_lines)
+                    .alignment(ratatui::layout::Alignment::Center)
+                    .style(Style::default().bg(Color::White)),
+                chunks[0],
+            );
+            f.render_widget(
+                Paragraph::new(format!(
+                    "URL: {}\nScan with iPhone Camera -> Save to Photos (or Apple Shortcut /list.json)",
+                    server.url
+                ))
+                .alignment(ratatui::layout::Alignment::Center)
+                .style(Style::default().fg(Color::Green)),
+                chunks[1],
+            );
+        }
+        MediaModal::PlaylistEdit {
+            sync_id,
+            name,
+            track_pids,
+        } => {
+            let popup = centered_rect(58, 28, area);
+            f.render_widget(Clear, popup);
+            let title = if sync_id.is_some() {
+                " Edit Playlist Name "
+            } else {
+                " Create New Playlist "
+            };
+            let p = Paragraph::new(format!(
+                "\nTracks in playlist: {}\n\nName: > {name}_\n\n[Enter: Save]   |   [Esc: Cancel]",
+                track_pids.len()
+            ))
+            .wrap(Wrap { trim: false })
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .style(Style::default().bg(Color::Black).fg(Color::Cyan))
+                    .title(title),
             );
             f.render_widget(p, popup);
         }

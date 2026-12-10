@@ -603,17 +603,7 @@ pub fn spawn_store_download(
 }
 
 fn safe_fs_name(s: &str) -> String {
-    let cleaned: String = s
-        .chars()
-        .filter(|&c| c != '\0')
-        .map(|c| if c == '/' { '_' } else { c })
-        .collect();
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
-        "App".to_string()
-    } else {
-        trimmed.to_string()
-    }
+    litunes_core::sanitize_filename(s, "App")
 }
 
 fn xdg_documents_dir() -> PathBuf {

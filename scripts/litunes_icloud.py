@@ -45,10 +45,17 @@ from pyicloud import PyiCloudService
 
 CONF_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "litunes"
 CONF_FILE = CONF_DIR / "icloud.json"
+_DATA_BASE = (
+    Path(os.environ["LOCALAPPDATA"])
+    if os.name == "nt" and os.environ.get("LOCALAPPDATA")
+    else Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
+)
+_LITUNES_COOKIES = _DATA_BASE / "litunes" / "pyicloud"
+_LEGACY_CONKY_COOKIES = _DATA_BASE / "conky-nextgen" / "pyicloud"
 PERSISTENT_COOKIES = (
-    Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
-    / "conky-nextgen"
-    / "pyicloud"
+    _LEGACY_CONKY_COOKIES
+    if not _LITUNES_COOKIES.exists() and _LEGACY_CONKY_COOKIES.is_dir()
+    else _LITUNES_COOKIES
 )
 _USER_NAME = os.environ.get("USER") or os.environ.get("USERNAME") or getpass.getuser()
 TEMP_COOKIES = Path(tempfile.gettempdir()) / "pyicloud" / _USER_NAME
