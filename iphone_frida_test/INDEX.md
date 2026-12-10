@@ -1,14 +1,14 @@
 # iPhone USB Protocol Reverse Engineering — Master Summary (`INDEX.md`)
 
-> **Date:** 2026-12-03 – 2026-12-04  
+> **Date:** 2026-12-03 – 2026-12-09  
 > **Test Device:** `iPhone16,2` (iPhone 15 Pro Max), iOS `27.2.1` (`24B156`), UDID `<UDID>`  
-> **Method:** Frida `17.30.1` (51 dynamic hooks on `MobileDevice.dll`, `AirTrafficHost.dll`, `CoreFoundation.dll`, `DDNAToolKit.DLL`, with live `bplist00` and raw `CFA6LPAA` AFC decoding) attached to `iMazing.exe` (x64).  
+> **Method:** Frida `17.30.1` (51 dynamic hooks on `MobileDevice.dll`, `AirTrafficHost.dll`, `CoreFoundation.dll`, `DDNAToolKit.DLL`, with live `bplist00` and raw `CFA6LPAA` AFC decoding) attached to `iMazing.exe` (x64), plus Windows driver/log analysis, source review, and live Windows/Linux build tests for follow-up notes.  
 > **Goal:** A complete, Windows- and iMazing-free open-source **Linux iTunes / iMazing alternative** (`rustunes_patched` + `libimobiledevice` / `idevice*` + `ifuse` + `libgphoto2` + GTK3/mpv GUI).  
 > **Planned Project Names:** **`LiTunes`** (`litunes`) / **`LiMazing`** (`limazing`)
 
 ---
 
-## 1. Test Capture Index (`00` → `16`)
+## 1. Capture & Research Note Index (`00` → `21`)
 
 Each folder contains a detailed `NOTES.md` specification. The raw Frida captures (`readable.log`, `events.jsonl`, `raw_plists/`, `afc_written_files/`) are archived in [`raw_frida_captures.tar.zst`](./raw_frida_captures.tar.zst) (extract with `tar --zstd -xf raw_frida_captures.tar.zst`):
 
@@ -33,6 +33,10 @@ Each folder contains a detailed `NOTES.md` specification. The raw Frida captures
 | **15** | [15_lock_unlock_screen/NOTES.md](./15_lock_unlock_screen/NOTES.md) | Device Preview (Locked / Unlocked screen) | **Discovery!** `com.apple.springboardservices` → **`getWallpaperPreviewImage`** (`lockscreen` / `homescreen`) → full 1290×2796 PNG **WITHOUT Developer Mode** + `DeviceLockStatusChanged`! |
 | **16** | [16_device_console/NOTES.md](./16_device_console/NOTES.md) | Device Console (*Show Device Console*) | One-way `com.apple.syslog_relay` stream (NULL-delimited ASCII syslog) = Linux **`idevicesyslog`**! (Save/Clear/Pause is 100% client-side UI.) |
 | **17** | [17_windows_apple_drivers/NOTES.md](./17_windows_apple_drivers/NOTES.md) | Windows Apple Drivers & `usbmuxd` | Windows only needs `usbaapl64.sys` + `usbmuxd` (`127.0.0.1:27015` via `Apple Devices` / `AppleMobileDeviceSupport64.msi`) — zero `MobileDevice.dll` needed! |
+| **18** | [18_playlists_idescriptor_airplay/NOTES.md](./18_playlists_idescriptor_airplay/NOTES.md) | Music Playlists + AirPlay / Rust crate reference | `rustunes` ATC playlist protocol (`insert_playlist` / `update_playlist` / `delete_playlist`, no audio/artwork transfer) + `rsplay` vs `shairplay-rust` comparison, GPL-3.0 / firewall notes, and useful `iDescriptor`/`idevice` crates (`izeroconf`, `ifuse`+WinFsp, RSD mirroring/HID). |
+| **19** | [19_idescriptor_windows/NOTES.md](./19_idescriptor_windows/NOTES.md) | `iDescriptor` (Windows) dependencies, pitfalls & live Frida/network analysis | Apple/Bonjour/WinFsp installer sources, `127.0.0.1:27015` AMDS vs Store `AppleMobileDeviceProcess` conflict, LSA `mdnsNSP.dll` note, and live service flows (`EnableWifiConnections`, 2-step jailbreak check, `DeveloperModeStatus`, storage/battery/apps, Wi-Fi backup, location/AMFI reveal, QR Camera Roll import, iFuse). |
+| **20** | [20_litunes_audit_and_planning/NOTES.md](./20_litunes_audit_and_planning/NOTES.md) | `LiTunes` code audit & `0.2.0` planning | Concrete cross-platform fixes (Windows-safe filenames, hardcoded paths, symlink/WinFsp, `.unwrap()` parsers, external CLI deps, `InstantAmperage` sign), plus Wi-Fi/heartbeat/SSL/multi-device rules, AirPlay licensing options, and next-step checklist. |
+| **21** | [21_new_ideas_and_windows_test/NOTES.md](./21_new_ideas_and_windows_test/NOTES.md) | New ideas + Windows 11 build/live tests | Apple Health encrypted-backup export plan (`healthdb_secure.sqlite`) and scanned-doc locations; Windows GNU build/live CLI tests passed; fixed Windows `/dev/urandom` UUID bug (`uuid` crate); AirPlay AAC-ELD/ALAC audio fix (Matroska pipe to `mpv`/`ffplay`) verified live with Linux re-test checklist. |
 
 ---
 
