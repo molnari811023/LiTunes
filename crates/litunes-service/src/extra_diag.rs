@@ -563,6 +563,7 @@ pub async fn reveal_developer_mode_menu(udid: Option<&str>) -> Result<crate::Ser
     };
 
     Ok(crate::ServiceCommandResult {
+        report: None,
         command: "reveal-devmode".into(),
         ok: true,
         output: format!(
@@ -611,6 +612,7 @@ pub async fn set_wifi_connections(udid: Option<&str>, enabled: bool) -> Result<c
         .context("setting EnableWifiConnections")?;
 
     Ok(crate::ServiceCommandResult {
+        report: None,
         command: "wifi-sync".into(),
         ok: true,
         output: format!(

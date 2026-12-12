@@ -7,6 +7,9 @@ use crate::atc::{
     random_nonzero_i64, read_db_info_over_afc, read_library_id_or_default,
     read_next_artwork_cache_id_over_afc, remove_if_exists, write_afc_file,
 };
+use crate::cover::{
+    CoverSelection, DEFAULT_MAX_PX, NormalizedCover, normalize_for_device, select_cover,
+};
 use crate::signing::{FixedHostSession, HOST_REQUEST};
 use anyhow::{Context, Result, bail, ensure};
 use idevice::IdeviceService;
@@ -32,6 +35,12 @@ pub struct AddedMediaItem {
     pub track_number: u32,
     pub ext: String,
     pub has_cover: bool,
+    /// Detected cover source format (`jpeg`, `png`, `tiff`, ...).
+    pub cover_source: Option<String>,
+    /// True when the cover was re-encoded to JPEG before upload.
+    pub cover_converted: bool,
+    /// Why a cover was present but could not be prepared, if applicable.
+    pub cover_skipped: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -39,6 +48,17 @@ pub struct MediaAddReport {
     pub kind: MediaKind,
     pub added_count: usize,
     pub items: Vec<AddedMediaItem>,
+    /// Read-back verification; `None` for categories without a Media catalogue.
+    pub verification: Option<crate::verify::MediaVerifyReport>,
+}
+
+/// Per-asset upload progress for the TUI bottom bar. `done` counts assets the
+/// device has acknowledged, `total` is the prepared item count.
+#[derive(Clone, Debug, Serialize)]
+pub struct MediaAddProgress {
+    pub done: usize,
+    pub total: usize,
+    pub phase: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -61,7 +81,8 @@ struct PreparedItem {
     audio_format: u64,
     ext: String,
     bytes: Vec<u8>,
-    cover_jpeg: Option<Vec<u8>>,
+    cover: Option<NormalizedCover>,
+    cover_skipped: Option<String>,
     artwork_cache_id: u32,
 }
 
@@ -104,9 +125,7 @@ fn kind_location_kind(kind: MediaKind, ext: &str) -> &'static str {
     match kind {
         MediaKind::Movie => "MPEG-4 video file",
         MediaKind::Ringtone => "Ringtone",
-        _ if ext.eq_ignore_ascii_case("m4a") || ext.eq_ignore_ascii_case("m4b") => {
-            "AAC audio file"
-        }
+        _ if ext.eq_ignore_ascii_case("m4a") || ext.eq_ignore_ascii_case("m4b") => "AAC audio file",
         _ => "MPEG audio file",
     }
 }
@@ -136,7 +155,9 @@ fn sanitize_tag_str(raw: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-fn infer_from_filename_and_parent(path: &Path) -> (Option<String>, String, Option<String>, Option<u32>) {
+fn infer_from_filename_and_parent(
+    path: &Path,
+) -> (Option<String>, String, Option<String>, Option<u32>) {
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -178,7 +199,14 @@ fn infer_from_filename_and_parent(path: &Path) -> (Option<String>, String, Optio
             !dir.is_empty()
                 && !matches!(
                     dir.to_ascii_lowercase().as_str(),
-                    "music" | "zenék" | "downloads" | "letöltések" | "desktop" | "asztal" | "tmp" | "/"
+                    "music"
+                        | "zenék"
+                        | "downloads"
+                        | "letöltések"
+                        | "desktop"
+                        | "asztal"
+                        | "tmp"
+                        | "/"
                 )
         })
         .map(ToString::to_string);
@@ -199,9 +227,13 @@ pub fn inspect_local_media_tags(path: &Path) -> LocalAudioTagInspection {
         infer_from_filename_and_parent(path);
 
     let mut warnings = Vec::new();
-    let probed = lofty::probe::Probe::open(path).ok().and_then(|p| p.read().ok());
+    let probed = lofty::probe::Probe::open(path)
+        .ok()
+        .and_then(|p| p.read().ok());
     if probed.is_none() {
-        warnings.push("Nem sikerült beolvasni az ID/konténer taget (hiányzó vagy sérült tag)".to_string());
+        warnings.push(
+            "Nem sikerült beolvasni az ID/konténer taget (hiányzó vagy sérült tag)".to_string(),
+        );
     }
     let tag = probed
         .as_ref()
@@ -220,7 +252,10 @@ pub fn inspect_local_media_tags(path: &Path) -> LocalAudioTagInspection {
         });
 
     let raw_artist = tag.and_then(|t| t.artist().map(|s| s.into_owned()));
-    if raw_artist.as_deref().is_some_and(|s| s.contains('\u{FFFD}')) {
+    if raw_artist
+        .as_deref()
+        .is_some_and(|s| s.contains('\u{FFFD}'))
+    {
         warnings.push("Hibás karakterkódolás az Előadó (Artist) tagben".to_string());
     }
     let artist = raw_artist
@@ -296,14 +331,16 @@ fn prepare_media_item(
         _ => "Music".into(),
     });
     let track_number = insp.track_number.unwrap_or(default_track);
-    let cover_jpeg = tag.and_then(|t| {
-        t.pictures().iter().find_map(|pic| {
-            let data = pic.data();
-            let is_jpeg = matches!(pic.mime_type(), Some(lofty::picture::MimeType::Jpeg))
-                || data.starts_with(&[0xFF, 0xD8, 0xFF]);
-            is_jpeg.then(|| data.to_vec())
-        })
-    });
+    // Pick the front cover and normalize any JPEG/PNG/GIF/BMP/TIFF/WebP image
+    // to a white-flattened JPEG. A cover failure never drops the track.
+    let (cover, cover_skipped) = match tag.map(|t| select_cover(t.pictures())) {
+        Some(CoverSelection::Chosen(raw)) => match normalize_for_device(&raw, DEFAULT_MAX_PX) {
+            Ok(normalized) => (Some(normalized), None),
+            Err(err) => (None, Some(format!("cover skipped: {err}"))),
+        },
+        Some(CoverSelection::None { reason }) => (None, Some(format!("cover skipped: {reason}"))),
+        None => (None, None),
+    };
 
     // Audiobooks from MP3 are transcoded to M4B via ffmpeg so Apple Books accepts them.
     let (final_ext, bytes, props_opt) = if kind == MediaKind::Audiobook && ext == "mp3" {
@@ -324,7 +361,9 @@ fn prepare_media_item(
             .context("running ffmpeg to convert MP3 audiobook to M4B")?;
         ensure!(status.success(), "ffmpeg failed converting MP3 audiobook");
         let b = std::fs::read(&tmp_m4b)?;
-        let p2 = lofty::probe::Probe::open(&tmp_m4b).ok().and_then(|p| p.read().ok());
+        let p2 = lofty::probe::Probe::open(&tmp_m4b)
+            .ok()
+            .and_then(|p| p.read().ok());
         let _ = std::fs::remove_file(&tmp_m4b);
         ("m4b".to_string(), b, p2)
     } else {
@@ -363,7 +402,8 @@ fn prepare_media_item(
         audio_format,
         ext: final_ext,
         bytes,
-        cover_jpeg,
+        cover,
+        cover_skipped,
         artwork_cache_id: 0,
     })
 }
@@ -420,7 +460,7 @@ fn encode_insert_plist(
             Value::Integer((ch.total_time_ms as i64).into()),
         );
         item.insert("date_created".into(), Value::Date(now));
-        if let Some(cover) = &ch.cover_jpeg
+        if let Some(cover) = &ch.cover
             && ch.artwork_cache_id >= 100
         {
             item.insert(
@@ -429,7 +469,7 @@ fn encode_insert_plist(
             );
             item.insert(
                 "artwork_checksum".into(),
-                Value::Integer((fnv1a_nonzero_u32(cover) as i64).into()),
+                Value::Integer((fnv1a_nonzero_u32(&cover.bytes) as i64).into()),
             );
         } else {
             item.insert("artwork_checksum".into(), Value::Integer(0.into()));
@@ -444,7 +484,10 @@ fn encode_insert_plist(
             ("skip_count_recent", Value::Integer(0.into())),
         ]);
         let avformat = dict([
-            ("audio_format", Value::Integer((ch.audio_format as i64).into())),
+            (
+                "audio_format",
+                Value::Integer((ch.audio_format as i64).into()),
+            ),
             ("bit_rate", Value::Integer((ch.bit_rate as i64).into())),
             ("sample_rate", Value::Real(ch.sample_rate)),
         ]);
@@ -546,7 +589,10 @@ async fn start_sync_handshake(
         &dict([
             ("Session", Value::Integer(0.into())),
             ("Command", Value::String("Capabilities".into())),
-            ("Params", dict([("LibraryID", Value::String(library_id.into()))])),
+            (
+                "Params",
+                dict([("LibraryID", Value::String(library_id.into()))]),
+            ),
         ]),
         deadline,
     )
@@ -647,6 +693,56 @@ pub async fn add_media_items(
     artist_override: Option<&str>,
     host_name: &str,
 ) -> Result<MediaAddReport> {
+    add_media_items_with_options(
+        udid,
+        kind,
+        files,
+        album_override,
+        artist_override,
+        host_name,
+        true,
+    )
+    .await
+}
+
+/// As [`add_media_items`], with read-back verification switchable.
+pub async fn add_media_items_with_options(
+    udid: Option<&str>,
+    kind: MediaKind,
+    files: &[&Path],
+    album_override: Option<&str>,
+    artist_override: Option<&str>,
+    host_name: &str,
+    verify: bool,
+) -> Result<MediaAddReport> {
+    add_media_items_with_progress(
+        udid,
+        kind,
+        files,
+        album_override,
+        artist_override,
+        host_name,
+        verify,
+        |_| {},
+    )
+    .await
+}
+
+/// As [`add_media_items_with_options`], invoking `on_progress` after every
+/// asset the device acknowledges (and once before read-back verification).
+pub async fn add_media_items_with_progress<F>(
+    udid: Option<&str>,
+    kind: MediaKind,
+    files: &[&Path],
+    album_override: Option<&str>,
+    artist_override: Option<&str>,
+    host_name: &str,
+    verify: bool,
+    mut on_progress: F,
+) -> Result<MediaAddReport>
+where
+    F: FnMut(MediaAddProgress) + Send,
+{
     ensure!(!files.is_empty(), "no files provided");
     let mut items = Vec::with_capacity(files.len());
     for (idx, &p) in files.iter().enumerate() {
@@ -673,13 +769,13 @@ pub async fn add_media_items(
     let mut cid_by_cover: HashMap<Vec<u8>, u32> = HashMap::new();
     let mut item_map: HashMap<String, &PreparedItem> = HashMap::new();
     for item in &mut items {
-        if let Some(cover) = &item.cover_jpeg {
-            let cid = if let Some(&existing) = cid_by_cover.get(cover) {
+        if let Some(cover) = &item.cover {
+            let cid = if let Some(&existing) = cid_by_cover.get(&cover.bytes) {
                 existing
             } else {
                 let assigned = next_cid;
                 next_cid = next_cid.saturating_add(1);
-                cid_by_cover.insert(cover.clone(), assigned);
+                cid_by_cover.insert(cover.bytes.clone(), assigned);
                 assigned
             };
             item.artwork_cache_id = cid;
@@ -711,6 +807,13 @@ pub async fn add_media_items(
         .context("connecting com.apple.atc")?;
 
     let dataclass = kind_dataclass(kind);
+    let total = items.len();
+    let mut done = 0usize;
+    on_progress(MediaAddProgress {
+        done,
+        total,
+        phase: "előkészítés".into(),
+    });
     let (anchor, grappa) =
         start_sync_handshake(&mut atc, dataclass, &library_id, host_name, deadline).await?;
     let next_anchor = anchor.checked_add(1).context("anchor overflow")?;
@@ -777,12 +880,12 @@ pub async fn add_media_items(
                     let stage = format!("{}/{asset_id}", kind_airlock_dir(kind));
                     remove_if_exists(&mut afc, &stage).await?;
                     write_afc_file(&mut afc, &stage, &item.bytes).await?;
-                    if let Some(cover) = &item.cover_jpeg
+                    if let Some(cover) = &item.cover
                         && kind != MediaKind::Ringtone
                     {
                         let art_stage = format!("/Airlock/Media/Artwork/{asset_id}");
                         remove_if_exists(&mut afc, &art_stage).await?;
-                        write_afc_file(&mut afc, &art_stage, cover).await?;
+                        write_afc_file(&mut afc, &art_stage, &cover.bytes).await?;
                     }
                     let dest_path = if kind == MediaKind::Ringtone {
                         format!(
@@ -791,10 +894,8 @@ pub async fn add_media_items(
                             item.ext
                         )
                     } else {
-                        let folder = format!(
-                            "/iTunes_Control/Music/F{:02}",
-                            item.pid.unsigned_abs() % 50
-                        );
+                        let folder =
+                            format!("/iTunes_Control/Music/F{:02}", item.pid.unsigned_abs() % 50);
                         ensure_dir(&mut afc, &folder).await?;
                         format!("{folder}/{}.{}", random_four_letters(), item.ext)
                     };
@@ -814,6 +915,12 @@ pub async fn add_media_items(
                         deadline,
                     )
                     .await?;
+                    done += 1;
+                    on_progress(MediaAddProgress {
+                        done,
+                        total,
+                        phase: "feltöltés".into(),
+                    });
                 }
             }
             Some("SyncFailed") => bail!("device media sync failed: {msg:?}"),
@@ -842,23 +949,51 @@ pub async fn add_media_items(
         )
         .await;
 
+    on_progress(MediaAddProgress {
+        done: total,
+        total,
+        phase: "ellenőrzés".into(),
+    });
+    let verification = if verify && kind != MediaKind::Ringtone {
+        let expected: Vec<crate::verify::ExpectedMediaItem> = items
+            .iter()
+            .map(|item| crate::verify::ExpectedMediaItem {
+                pid: item.pid,
+                expected_size: item.bytes.len() as u64,
+                has_cover: item.cover.is_some(),
+            })
+            .collect();
+        Some(crate::verify::verify_written_items(&mut afc, kind, &expected).await?)
+    } else {
+        None
+    };
+
     let added: Vec<AddedMediaItem> = items
         .into_iter()
-        .map(|i| AddedMediaItem {
-            pid: i.pid,
-            track_id_hex: format!("{:016x}", i.pid as u64),
-            title: i.title,
-            artist: i.artist,
-            album: i.album,
-            track_number: i.track_number,
-            ext: i.ext,
-            has_cover: i.cover_jpeg.is_some(),
+        .map(|i| {
+            let has_cover = i.cover.is_some();
+            let cover_source = i.cover.as_ref().map(|c| c.source.to_string());
+            let cover_converted = i.cover.as_ref().is_some_and(|c| c.converted);
+            AddedMediaItem {
+                pid: i.pid,
+                track_id_hex: format!("{:016x}", i.pid as u64),
+                title: i.title,
+                artist: i.artist,
+                album: i.album,
+                track_number: i.track_number,
+                ext: i.ext,
+                has_cover,
+                cover_source,
+                cover_converted,
+                cover_skipped: i.cover_skipped,
+            }
         })
         .collect();
     Ok(MediaAddReport {
         kind,
         added_count: added.len(),
         items: added,
+        verification,
     })
 }
 
@@ -980,9 +1115,13 @@ pub async fn remove_media_items(
     host_name: &str,
 ) -> Result<MediaRemoveReport> {
     ensure!(!pids.is_empty(), "no PIDs provided for removal");
-    run_media_metadata_mutation(udid, kind, host_name, "media removal", |next_anchor, db_info| {
-        encode_delete_plist(next_anchor, db_info, pids)
-    })
+    run_media_metadata_mutation(
+        udid,
+        kind,
+        host_name,
+        "media removal",
+        |next_anchor, db_info| encode_delete_plist(next_anchor, db_info, pids),
+    )
     .await?;
 
     Ok(MediaRemoveReport {

@@ -1,13 +1,13 @@
 //! Shared `com.apple.atc` plist framing and AFC write/DB-identity helpers.
 
 use crate::afc_io::{MAX_DB_BYTES, read_file_if_present};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use idevice::{
     Idevice, IdeviceError, IdeviceService, ReadWrite,
     afc::{AfcClient, errors::AfcError, opcode::AfcFopenMode},
 };
 use plist::{Dictionary, Value};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::{
     borrow::Cow,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -117,6 +117,19 @@ pub async fn write_afc_file(afc: &mut AfcClient, path: &str, bytes: &[u8]) -> Re
 }
 
 pub async fn read_library_id_or_default(afc: &mut AfcClient) -> String {
+    // The identity `media init` (or another host) wrote lives in the prefs
+    // pair. Prefer it over the legacy MediaLibrary-LibraryID.plist and only
+    // fall back to the historical placeholder when nothing usable is present.
+    for path in [
+        "/iTunes_Control/iTunes/iTunesPrefs",
+        "/iTunes_Control/iTunes/iTunesPrefs.plist",
+    ] {
+        if let Ok(Some(bytes)) = read_file_if_present(afc, path, 1024 * 1024).await
+            && let Ok(identity) = crate::prefs::parse_identity(&bytes)
+        {
+            return identity.library_id().to_string();
+        }
+    }
     if let Ok(Some(bytes)) =
         read_file_if_present(afc, "/iTunes_Control/iTunes/MediaLibrary-LibraryID.plist", 65536).await
         && let Ok(val) = plist::from_bytes::<Value>(&bytes)
@@ -170,16 +183,27 @@ where
 }
 
 pub async fn read_db_info_over_afc(afc: &mut AfcClient) -> Result<(i64, i64)> {
-    with_media_db_ro(afc, |conn| {
+    let info = with_media_db_ro(afc, |conn| {
         conn.query_row(
             "SELECT db_pid, primary_container_pid FROM db_info LIMIT 1",
             [],
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
         )
+        .optional()
         .context("reading db_pid and primary_container_pid from db_info")
     })
     .await?
-    .context("MediaLibrary.sqlitedb absent on device")
+    .context("MediaLibrary.sqlitedb absent on device")?;
+
+    match info {
+        Some(info) => Ok(info),
+        None => bail!(
+            "a telefon zenei könyvtára még nincs inicializálva (0 db_info sor).\n\
+             Ez a készülék még soha nem volt számítógéppel szinkronizálva.\n\
+             Első lépés:  litunes media init --yes\n\
+             Utána:       litunes media smart-send --target sync:music <fájlok>"
+        ),
+    }
 }
 
 pub async fn read_next_artwork_cache_id_over_afc(afc: &mut AfcClient) -> Result<u32> {

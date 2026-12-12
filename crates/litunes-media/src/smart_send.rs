@@ -4,7 +4,7 @@
 
 use crate::app_docs::{list_file_sharing_apps, push_app_documents_with_names};
 use crate::books;
-use crate::media_sync::{LocalAudioTagInspection, add_media_items, inspect_local_media_tags};
+use crate::media_sync::{LocalAudioTagInspection, add_media_items_with_progress, inspect_local_media_tags};
 use crate::{MediaKind, photos_sync};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -60,6 +60,14 @@ pub struct SmartSendExecutionItem {
 pub struct SmartSendExecutionReport {
     pub completed: usize,
     pub results: Vec<SmartSendExecutionItem>,
+}
+
+/// Aggregate progress for a Smart Send run, reported after every uploaded file.
+#[derive(Clone, Debug, Serialize)]
+pub struct SmartSendProgress {
+    pub done: usize,
+    pub total: usize,
+    pub phase: String,
 }
 
 fn is_audio_or_video_ext(ext: &str) -> bool {
@@ -252,36 +260,126 @@ pub async fn plan_smart_send(udid: Option<&str>, files: &[PathBuf]) -> Result<Sm
     })
 }
 
+struct ExpandedFile {
+    path: PathBuf,
+    /// Remote name for App Documents: an explicit override for files passed
+    /// directly, or the path relative to the selected folder for recursive
+    /// expansions.
+    remote_name: Option<String>,
+}
+
+/// Expands the input list the same way the planner does: explicit files are
+/// kept as-is, folders are walked recursively (hidden entries skipped). This
+/// lets `smart-send` accept a music folder directly instead of forcing the
+/// caller to run `find | xargs`.
+fn expand_input_files(
+    files: &[PathBuf],
+    remote_names: Option<&Vec<Option<String>>>,
+) -> Result<Vec<ExpandedFile>> {
+    let mut out = Vec::new();
+    for (index, root) in files.iter().enumerate() {
+        if root.is_file() {
+            out.push(ExpandedFile {
+                path: root.clone(),
+                remote_name: remote_names
+                    .and_then(|names| names.get(index))
+                    .and_then(|name| name.clone()),
+            });
+        } else if root.is_dir() {
+            let base = root.parent().unwrap_or(root.as_path());
+            let mut stack = vec![root.clone()];
+            while let Some(dir) = stack.pop() {
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+                children.sort();
+                for child in children {
+                    let name = child.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if name.starts_with('.') {
+                        continue;
+                    }
+                    if child.is_dir() {
+                        stack.push(child);
+                    } else if child.is_file() {
+                        let rel = child
+                            .strip_prefix(base)
+                            .ok()
+                            .and_then(|r| r.to_str())
+                            .map(|s| s.replace('\\', "/"));
+                        out.push(ExpandedFile {
+                            path: child,
+                            remote_name: rel,
+                        });
+                    }
+                }
+            }
+        } else {
+            bail!("Path not found: {}", root.display());
+        }
+    }
+    ensure!(!out.is_empty(), "Selected folder(s) contain no files");
+    Ok(out)
+}
+
 /// Executes one or more Smart Send assignments (syncing to native iOS media libraries or App Documents).
 pub async fn execute_smart_send(
     udid: Option<&str>,
     assignments: &[SmartSendAssignment],
     host_name: &str,
 ) -> Result<SmartSendExecutionReport> {
-    ensure!(!assignments.is_empty(), "No Smart Send assignments provided");
-    let mut results = Vec::with_capacity(assignments.len());
+    execute_smart_send_with_progress(udid, assignments, host_name, |_| {}).await
+}
 
+/// As [`execute_smart_send`], reporting aggregate file-level progress so the
+/// TUI can animate its bottom bar.
+pub async fn execute_smart_send_with_progress<F>(
+    udid: Option<&str>,
+    assignments: &[SmartSendAssignment],
+    host_name: &str,
+    mut on_progress: F,
+) -> Result<SmartSendExecutionReport>
+where
+    F: FnMut(SmartSendProgress) + Send,
+{
+    ensure!(!assignments.is_empty(), "No Smart Send assignments provided");
+
+    // Expand everything up front so the total file count (and therefore a real
+    // percentage) is known before the first upload starts.
+    let mut prepared: Vec<Vec<ExpandedFile>> = Vec::with_capacity(assignments.len());
     for item in assignments {
         ensure!(!item.files.is_empty(), "Assignment '{}' has no files", item.target_id);
-        let file_refs: Vec<&std::path::Path> = item.files.iter().map(PathBuf::as_path).collect();
+        prepared.push(expand_input_files(&item.files, item.remote_names.as_ref())?);
+    }
+    let total: usize = prepared.iter().map(Vec::len).sum();
+    let mut done = 0usize;
+    on_progress(SmartSendProgress {
+        done,
+        total,
+        phase: "indítás".into(),
+    });
+
+    let mut results = Vec::with_capacity(assignments.len());
+    for (item, expanded) in assignments.iter().zip(prepared) {
+        let file_refs: Vec<&std::path::Path> =
+            expanded.iter().map(|entry| entry.path.as_path()).collect();
 
         if let Some(bundle_id) = item.target_id.strip_prefix("app:") {
-            let pairs: Vec<(&std::path::Path, Option<&str>)> = file_refs
+            let pairs: Vec<(&std::path::Path, Option<&str>)> = expanded
                 .iter()
-                .enumerate()
-                .map(|(i, &p)| {
-                    let rname = item
-                        .remote_names
-                        .as_ref()
-                        .and_then(|v| v.get(i))
-                        .and_then(|opt| opt.as_deref());
-                    (p, rname)
-                })
+                .map(|entry| (entry.path.as_path(), entry.remote_name.as_deref()))
                 .collect();
+            let phase = item.target_id.clone();
             let pushed = push_app_documents_with_names(udid, bundle_id, &pairs).await?;
+            done += expanded.len();
+            on_progress(SmartSendProgress {
+                done,
+                total,
+                phase: format!("{phase} (kész)"),
+            });
             results.push(SmartSendExecutionItem {
                 target_id: item.target_id.clone(),
-                file_count: file_refs.len(),
+                file_count: expanded.len(),
                 detail: serde_json::to_value(pushed)?,
             });
             continue;
@@ -312,6 +410,12 @@ pub async fn execute_smart_send(
                     &trace_dir,
                 )
                 .await?;
+                done += expanded.len();
+                on_progress(SmartSendProgress {
+                    done,
+                    total,
+                    phase: format!("{} (kész)", item.target_id),
+                });
                 serde_json::json!({
                     "added_count": rep.added.len(),
                     "total_books": rep.total_books,
@@ -324,6 +428,12 @@ pub async fn execute_smart_send(
                 let rep = photos_sync::add_photos(&*provider, album, &file_refs, host_name, &trace_dir)
                     .await
                     .context("Smart Send photos")?;
+                done += expanded.len();
+                on_progress(SmartSendProgress {
+                    done,
+                    total,
+                    phase: format!("{} (kész)", item.target_id),
+                });
                 serde_json::json!({
                     "album": album,
                     "added_count": rep.added.len(),
@@ -334,15 +444,31 @@ pub async fn execute_smart_send(
             | MediaKind::Movie
             | MediaKind::Podcast
             | MediaKind::Ringtone => {
-                let rep = add_media_items(
+                let base = done;
+                let target = item.target_id.clone();
+                let rep = add_media_items_with_progress(
                     udid,
                     kind,
                     &file_refs,
                     item.album.as_deref(),
                     item.artist.as_deref(),
                     host_name,
+                    true,
+                    |p| {
+                        on_progress(SmartSendProgress {
+                            done: base + p.done.min(expanded.len()),
+                            total,
+                            phase: format!("{target} ({})", p.phase),
+                        });
+                    },
                 )
                 .await?;
+                done = base + expanded.len();
+                on_progress(SmartSendProgress {
+                    done,
+                    total,
+                    phase: format!("{} (kész)", item.target_id),
+                });
                 serde_json::to_value(rep)?
             }
             _ => unreachable!(),
@@ -350,7 +476,7 @@ pub async fn execute_smart_send(
 
         results.push(SmartSendExecutionItem {
             target_id: item.target_id.clone(),
-            file_count: file_refs.len(),
+            file_count: expanded.len(),
             detail,
         });
     }

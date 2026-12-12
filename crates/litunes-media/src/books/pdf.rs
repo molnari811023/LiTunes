@@ -109,12 +109,12 @@ mod tests {
     #[test]
     fn extracts_pdf_title_and_author_or_falls_back() {
         let pdf = b"%PDF-1.4\n1 0 obj\n<< /Title (My Book) /Author (Jane Doe) >>\nendobj\n";
-        let parsed = parse_pdf_bytes(pdf.to_vec(), "fallback").unwrap();
+        let parsed = parse_pdf_bytes(pdf.to_vec(), "fallback").expect("parse titled PDF");
         assert_eq!(parsed.title, "My Book");
         assert_eq!(parsed.author, "Jane Doe");
 
         let bare = b"%PDF-1.7\n%%EOF\n";
-        let parsed2 = parse_pdf_bytes(bare.to_vec(), "test_book_pdf").unwrap();
+        let parsed2 = parse_pdf_bytes(bare.to_vec(), "test_book_pdf").expect("parse bare PDF");
         assert_eq!(parsed2.title, "test_book_pdf");
         assert_eq!(parsed2.author, "");
     }

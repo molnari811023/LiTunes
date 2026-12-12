@@ -1,8 +1,7 @@
 //! Native app `Documents/` file sharing (`com.apple.mobile.house_arrest` -> AFC)
 //! for apps with `UIFileSharingEnabled = true` (VLC, Brave, MDX Reader, etc.).
 
-use crate::afc_io::{MAX_AFC_BYTES, read_file_if_present};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result};
 use idevice::{
     IdeviceService,
     afc::{AfcClient, opcode::AfcFopenMode},

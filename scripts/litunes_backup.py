@@ -11,9 +11,21 @@ LiTunes - Incremental iOS Backup Runner and Encrypted/Plain Category Extractor.
      - messages    (HomeDomain: Library/SMS/sms.db)
      - contacts    (HomeDomain: Library/AddressBook/AddressBook.sqlitedb + Images)
      - calls       (HomeDomain: Library/CallHistoryDB/CallHistory.storedata)
-     - voicememos  (MediaDomain: Library/Recordings/CloudRecordings.db + *.m4a)
+     - voicememos  (AppDomainGroup-group.com.apple.VoiceMemos.shared: Recordings/CloudRecordings.db + *.m4a; legacy iOS < 26: MediaDomain/Library/Recordings/)
      - notes       (AppDomainGroup-group.com.apple.notes: NoteStore.sqlite)
      - whatsapp    (AppDomainGroup-group.net.whatsapp.WhatsApp.shared: ChatStorage.sqlite)
+     - safari-bookmarks (HomeDomain: Library/Safari/Bookmarks.db)
+     - safari-history   (HomeDomain: Library/Safari/History.db)
+     - safari-tabs      (HomeDomain: Library/Safari/SafariTabs.db)
+     - calendar         (HomeDomain: Library/Calendar/Calendar.sqlitedb)
+     - health           (HealthDomain: Health/healthdb_secure.sqlite + healthdb.sqlite)
+     - journal          (AppDomainGroup-group.com.apple.moments: Library/moments.sqlite)
+     - books-annotations (AppDomain-com.apple.iBooks: Documents/storeFiles/AEAnnotation_*.sqlite
+                          + Documents/BKLibrary/BKLibrary-*.sqlite for title/author lookup)
+     - shortcuts        (HomeDomain: Library/Shortcuts/Shortcuts.sqlite + ExternalTriggers.sqlite)
+     - maps             (AppDomainGroup-group.com.apple.Maps: Maps/MapsSync_0.0.1)
+
+   Pass `--json` to print one machine-readable manifest instead of human lines.
 
 Requirements:
   - `idevicebackup2` (`libimobiledevice`) for `run`
@@ -30,6 +42,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import hashlib
+import json
 import plistlib
 import shutil
 import sqlite3
@@ -49,10 +62,44 @@ CATEGORY_TARGETS: dict[str, tuple[str, str]] = {
     "contacts": ("HomeDomain", "Library/AddressBook/AddressBook.sqlitedb"),
     "contacts-images": ("HomeDomain", "Library/AddressBook/AddressBookImages.sqlitedb"),
     "calls": ("HomeDomain", "Library/CallHistoryDB/CallHistory.storedata"),
-    "voicememos": ("MediaDomain", "Library/Recordings/CloudRecordings.db"),
+    "voicememos": ("AppDomainGroup-group.com.apple.VoiceMemos.shared", "Recordings/CloudRecordings.db"),
     "notes": ("AppDomainGroup-group.com.apple.notes", "NoteStore.sqlite"),
     "whatsapp": ("AppDomainGroup-group.net.whatsapp.WhatsApp.shared", "ChatStorage.sqlite"),
+    "safari-bookmarks": ("HomeDomain", "Library/Safari/Bookmarks.db"),
+    "safari-history": ("HomeDomain", "Library/Safari/History.db"),
+    "safari-tabs": ("HomeDomain", "Library/Safari/SafariTabs.db"),
+    "calendar": ("HomeDomain", "Library/Calendar/Calendar.sqlitedb"),
+    "health": ("HealthDomain", "Health/healthdb_secure.sqlite"),
+    "journal": ("AppDomainGroup-group.com.apple.moments", "Library/moments.sqlite"),
+    "books-annotations": ("AppDomain-com.apple.iBooks", "Documents/"),
+    "shortcuts": ("HomeDomain", "Library/Shortcuts/Shortcuts.sqlite"),
+    "maps": ("AppDomainGroup-group.com.apple.Maps", "Maps/MapsSync_0.0.1"),
 }
+
+# Legacy iOS (< 26) locations, tried only when the primary target is absent.
+CATEGORY_FALLBACKS: dict[str, tuple[str, str]] = {
+    "voicememos": ("MediaDomain", "Library/Recordings/CloudRecordings.db"),
+}
+
+# SQLite databases are only consistent when their write-ahead log is extracted
+# alongside them.
+SQLITE_SIBLINGS = ("", "-wal", "-shm")
+
+# Extra files a category needs besides its main database.
+AUXILIARY_TARGETS: dict[str, list[tuple[str, str]]] = {
+    "health": [("HealthDomain", "Health/healthdb.sqlite")],
+    "shortcuts": [("HomeDomain", "Library/Shortcuts/ExternalTriggers.sqlite")],
+}
+
+# `books-annotations` has no fixed file name: iOS ships versioned
+# `AEAnnotation_*.sqlite` databases plus a `BKLibrary-*.sqlite` catalogue. We
+# search the whole `Documents/` tree of both Books domains and pull every file
+# whose basename starts with one of these prefixes.
+BOOKS_DOMAINS = (
+    "AppDomain-com.apple.iBooks",
+    "AppDomainGroup-group.com.apple.iBooks",
+)
+BOOKS_PREFIXES = ("AEAnnotation_", "BKLibrary-")
 
 
 class EncryptedBackupDecryptor:
@@ -269,55 +316,97 @@ def _locate_udid_backup(root: Path, udid: str | None) -> Path:
     )
 
 
-def _summarize_extracted(out_dir: Path) -> None:
-    sms_db = out_dir / "messages" / "sms.db"
-    if sms_db.exists():
-        con = sqlite3.connect(str(sms_db))
-        msg_cnt = con.execute("SELECT COUNT(*) FROM message").fetchone()[0]
-        chat_cnt = con.execute("SELECT COUNT(*) FROM chat").fetchone()[0]
-        print(f"  [messages] {msg_cnt} messages across {chat_cnt} chats -> {sms_db}")
-        con.close()
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
-    ab_db = out_dir / "contacts" / "AddressBook.sqlitedb"
-    if ab_db.exists():
-        con = sqlite3.connect(str(ab_db))
-        people = con.execute("SELECT COUNT(*) FROM ABPerson").fetchone()[0]
-        print(f"  [contacts] {people} contacts -> {ab_db}")
-        con.close()
 
-    call_db = out_dir / "calls" / "CallHistory.storedata"
-    if call_db.exists():
-        con = sqlite3.connect(str(call_db))
-        calls = con.execute("SELECT COUNT(*) FROM ZCALLRECORD").fetchone()[0]
-        print(f"  [calls] {calls} call records -> {call_db}")
-        con.close()
+def _manifest_file(out_dir: Path, path: Path) -> dict[str, Any]:
+    return {
+        "relative_path": path.relative_to(out_dir).as_posix(),
+        "size": path.stat().st_size,
+        "sha256": _sha256(path),
+    }
 
-    vm_db = out_dir / "voicememos" / "CloudRecordings.db"
-    if vm_db.exists():
-        con = sqlite3.connect(str(vm_db))
-        cnt = con.execute("SELECT COUNT(*) FROM ZCLOUDRECORDING").fetchone()[0]
-        print(f"  [voicememos] {cnt} recordings -> {vm_db}")
-        con.close()
 
-    notes_db = out_dir / "notes" / "NoteStore.sqlite"
-    if notes_db.exists():
-        con = sqlite3.connect(str(notes_db))
-        cnt = con.execute("SELECT COUNT(*) FROM ZICCLOUDSYNCINGOBJECT WHERE ZTITLE1 IS NOT NULL").fetchone()[0]
-        print(f"  [notes] {cnt} notes -> {notes_db}")
-        con.close()
+def _summarize_extracted(out_dir: Path, human=print) -> None:
+    def count(db: Path, sql: str) -> int | None:
+        if not db.exists():
+            return None
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            return int(con.execute(sql).fetchone()[0])
+        except sqlite3.Error:
+            return None
+        finally:
+            con.close()
 
-    wa_db = out_dir / "whatsapp" / "ChatStorage.sqlite"
-    if wa_db.exists():
-        con = sqlite3.connect(str(wa_db))
-        cnt = con.execute("SELECT COUNT(*) FROM ZWAMESSAGE").fetchone()[0]
-        print(f"  [whatsapp] {cnt} messages -> {wa_db}")
-        con.close()
+    for rel, label, sql in [
+        ("messages/sms.db", "messages", "SELECT COUNT(*) FROM message"),
+        ("contacts/AddressBook.sqlitedb", "contacts", "SELECT COUNT(*) FROM ABPerson"),
+        ("calls/CallHistory.storedata", "calls", "SELECT COUNT(*) FROM ZCALLRECORD"),
+        ("voicememos/CloudRecordings.db", "voicememos", "SELECT COUNT(*) FROM ZCLOUDRECORDING"),
+        ("notes/NoteStore.sqlite", "notes", "SELECT COUNT(*) FROM ZICCLOUDSYNCINGOBJECT WHERE ZTITLE1 IS NOT NULL"),
+        ("whatsapp/ChatStorage.sqlite", "whatsapp", "SELECT COUNT(*) FROM ZWAMESSAGE"),
+        ("safari-bookmarks/Bookmarks.db", "safari-bookmarks", "SELECT COUNT(*) FROM bookmarks"),
+        ("safari-history/History.db", "safari-history", "SELECT COUNT(*) FROM history_items"),
+        ("safari-tabs/SafariTabs.db", "safari-tabs", "SELECT COUNT(*) FROM tabs"),
+        ("calendar/Calendar.sqlitedb", "calendar", "SELECT COUNT(*) FROM CalendarItem"),
+        ("health/healthdb_secure.sqlite", "health", "SELECT COUNT(*) FROM samples"),
+        ("journal/Library/moments.sqlite", "journal", "SELECT COUNT(*) FROM ZJOURNALENTRYMO"),
+        ("shortcuts/Shortcuts.sqlite", "shortcuts", "SELECT COUNT(*) FROM ZSHORTCUT"),
+        ("maps/MapsSync_0.0.1", "maps", "SELECT COUNT(*) FROM ZFAVORITEITEM"),
+    ]:
+        db = out_dir / rel
+        value = count(db, sql)
+        if value is not None:
+            human(f"  [{label}] {value} record(s) -> {db}")
+
+    for db in sorted((out_dir / "books-annotations").glob("AEAnnotation*.sqlite")):
+        value = count(db, "SELECT COUNT(*) FROM ZAEANNOTATION")
+        if value is not None:
+            human(f"  [books-annotations] {value} record(s) -> {db}")
+
+
+def _extract_with_siblings(
+    reader: BackupReader,
+    out_dir: Path,
+    domain: str,
+    rel: str,
+    target_sub: str,
+    entry: dict[str, Any],
+    human=print,
+) -> bool:
+    """Extract a SQLite database and its -wal/-shm siblings, if present."""
+    parent = Path(rel).parent
+    base = Path(rel).name
+    copied = False
+    for suffix in SQLITE_SIBLINGS:
+        candidate = (parent / (base + suffix)).as_posix() if parent.parts else base + suffix
+        found = reader.find_file(domain, candidate)
+        if not found:
+            continue
+        fid, fblob = found
+        dest = out_dir / target_sub / (base + suffix)
+        reader.extract_entry(fid, fblob, dest)
+        entry["files"].append(_manifest_file(out_dir, dest))
+        human(f"    + {dest.relative_to(out_dir)} ({dest.stat().st_size} B)")
+        copied = True
+    return copied
 
 
 def cmd_extract(args: argparse.Namespace) -> int:
     bkp_dir = _locate_udid_backup(Path(args.backup_dir).expanduser().resolve(), args.udid)
     out_dir = Path(args.output).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    json_mode = bool(getattr(args, "json", False))
+
+    def human(*parts: Any) -> None:
+        print(*parts, file=sys.stderr if json_mode else sys.stdout)
 
     password = args.password
     mp = plistlib.loads((bkp_dir / "Manifest.plist").read_bytes())
@@ -326,29 +415,188 @@ def cmd_extract(args: argparse.Namespace) -> int:
             raise RuntimeError("A backup titkosított: nyomj 'p'-t a jelszó megadásához (vagy add meg `-p <jelszó>`-val).")
         password = getpass.getpass("Backup password: ")
 
+    manifest: dict[str, Any] = {
+        "backup_dir": str(bkp_dir),
+        "output_dir": str(out_dir),
+        "udid": bkp_dir.name,
+        "encrypted": bool(mp.get("IsEncrypted")),
+        "categories": [],
+    }
+
     reader = BackupReader(bkp_dir, password=password)
     try:
         cats = list(CATEGORY_TARGETS.keys()) if args.category == "all" else [args.category]
         for cat in cats:
+            entry: dict[str, Any] = {"name": cat, "present": False, "files": [], "warnings": []}
+            manifest["categories"].append(entry)
+
             domain, rel = CATEGORY_TARGETS[cat]
-            found = reader.find_file(domain, rel)
-            if not found:
-                print(f"  [{cat}] not present in backup ({domain}: {rel})")
-                continue
-            fid, fblob = found
             target_sub = "contacts" if cat == "contacts-images" else cat
-            dest = out_dir / target_sub / Path(rel).name
-            reader.extract_entry(fid, fblob, dest)
 
-        if args.category in ("all", "voicememos"):
-            for fid, rel, fblob in reader.list_domain_files("MediaDomain", "Library/Recordings/"):
-                if rel.endswith(".m4a"):
-                    reader.extract_entry(fid, fblob, out_dir / "voicememos" / Path(rel).name)
+            if cat == "books-annotations":
+                # Versioned Core Data stores: match by basename across both
+                # Books containers, not by a fixed relativePath.
+                seen: set[str] = set()
+                for bdomain in BOOKS_DOMAINS:
+                    for _fid, child, _fblob in reader.list_domain_files(bdomain, rel):
+                        name = Path(child).name
+                        if name in seen or not name.endswith(".sqlite"):
+                            continue
+                        if not name.startswith(BOOKS_PREFIXES):
+                            continue
+                        seen.add(name)
+                        _extract_with_siblings(
+                            reader, out_dir, bdomain, child, target_sub, entry, human
+                        )
+                if seen:
+                    entry["present"] = True
+                else:
+                    entry["warnings"].append(
+                        "no AEAnnotation*/BKLibrary* database found"
+                    )
+                    human(f"  [{cat}] not present in backup ({domain}: {rel})")
+                continue
 
-        print("Extraction complete:")
-        _summarize_extracted(out_dir)
+            found = reader.find_file(domain, rel)
+            if not found and cat in CATEGORY_FALLBACKS:
+                fdomain, frel = CATEGORY_FALLBACKS[cat]
+                found = reader.find_file(fdomain, frel)
+                if found:
+                    domain, rel = fdomain, frel
+            if not found and cat == "maps":
+                # `MapsSync_0.0.1` is normally a single Core Data file, but on
+                # some iOS builds it is a directory. Take its SQLite store (or
+                # the first member) and publish it under the canonical name so
+                # the exporter can always open `maps/MapsSync_0.0.1`.
+                children = reader.list_domain_files(domain, rel.rstrip("/") + "/")
+                stores = [row for row in children if row[1].endswith(".sqlite")]
+                matches = stores or children
+                if matches:
+                    _fid, _child, _fblob = matches[0]
+                    dest = out_dir / target_sub / "MapsSync_0.0.1"
+                    reader.extract_entry(_fid, _fblob, dest)
+                    entry["files"].append(_manifest_file(out_dir, dest))
+                    human(f"    + {dest.relative_to(out_dir)} ({dest.stat().st_size} B)")
+                    entry["present"] = True
+                    continue
+            if not found:
+                entry["warnings"].append(f"not found: {domain}: {rel}")
+                human(f"  [{cat}] not present in backup ({domain}: {rel})")
+                continue
+            entry["present"] = True
+
+            if cat == "journal":
+                # The journal keeps entries, attachments and external support
+                # data in one app-group container; copy all of it, preserving
+                # relative paths.
+                for fid, child, fblob in reader.list_domain_files(domain, ""):
+                    dest = out_dir / target_sub / child
+                    reader.extract_entry(fid, fblob, dest)
+                    entry["files"].append(_manifest_file(out_dir, dest))
+                    human(f"    + {dest.relative_to(out_dir)} ({dest.stat().st_size} B)")
+            else:
+                if not _extract_with_siblings(
+                    reader, out_dir, domain, rel, target_sub, entry, human
+                ):
+                    entry["warnings"].append(f"empty extraction: {domain}: {rel}")
+                for aux_domain, aux_rel in AUXILIARY_TARGETS.get(cat, []):
+                    _extract_with_siblings(
+                        reader, out_dir, aux_domain, aux_rel, target_sub, entry, human
+                    )
+
+            if cat == "calendar":
+                # Calendar file attachments live beside the database under
+                # `Library/Calendar/Attachments/...`; `AttachmentFile.local_path`
+                # stores them relative to the database (`Attachments/...`).
+                calendar_dir = Path("Library/Calendar")
+                for fid, child, fblob in reader.list_domain_files(
+                    domain, "Library/Calendar/Attachments/"
+                ):
+                    try:
+                        relative = Path(child).relative_to(calendar_dir)
+                    except ValueError:
+                        relative = Path(child).name
+                    dest = out_dir / target_sub / relative
+                    reader.extract_entry(fid, fblob, dest)
+                    entry["files"].append(_manifest_file(out_dir, dest))
+                    human(f"    + {dest.relative_to(out_dir)} ({dest.stat().st_size} B)")
+
+            if cat == "voicememos":
+                # iOS 26+ stores recordings in the VoiceMemos app-group domain;
+                # fall back to the old MediaDomain path for older backups.
+                vm_sources = [
+                    ("AppDomainGroup-group.com.apple.VoiceMemos.shared", "Recordings/"),
+                    ("MediaDomain", "Library/Recordings/"),
+                ]
+                seen: set[str] = set()
+                copied_audio = 0
+                for vm_domain, vm_prefix in vm_sources:
+                    for fid, audio_rel, fblob in reader.list_domain_files(vm_domain, vm_prefix):
+                        rel_path = Path(audio_rel)
+                        if rel_path.suffix.lower() not in {".m4a", ".qta", ".caf", ".wav", ".aac"}:
+                            continue
+                        # `ApplicationAssets/<UUID>/composedAsset.m4a` is byte-identical
+                        # to the main recording; extract it only if the edited version
+                        # is explicitly wanted.
+                        if "ApplicationAssets" in rel_path.parts:
+                            continue
+                        name = rel_path.name
+                        if name in seen:
+                            continue
+                        seen.add(name)
+                        dest = out_dir / "voicememos" / name
+                        reader.extract_entry(fid, fblob, dest)
+                        entry["files"].append(_manifest_file(out_dir, dest))
+                        human(f"    + {dest.relative_to(out_dir)} ({dest.stat().st_size} B)")
+                        copied_audio += 1
+                if copied_audio == 0:
+                    entry["warnings"].append("no Voice Memos audio files found")
+
+            if cat == "messages":
+                # SMS/iMessage attachments live next to the database in
+                # `Library/SMS/Attachments/` (modern) or `Library/SMS/Parts/`
+                # (legacy). Preserve their relative paths so the exporter can
+                # resolve the `attachment.filename` values from sms.db.
+                copied_attachments = 0
+                for att_domain in (
+                    domain,
+                    "MediaDomain",
+                ):
+                    for prefix in ("Library/SMS/Attachments/", "Library/SMS/Parts/"):
+                        for fid, child, fblob in reader.list_domain_files(att_domain, prefix):
+                            rel_after = child[len("Library/SMS/") :]
+                            if not rel_after:
+                                continue
+                            dest = out_dir / target_sub / rel_after
+                            reader.extract_entry(fid, fblob, dest)
+                            entry["files"].append(_manifest_file(out_dir, dest))
+                            copied_attachments += 1
+                if copied_attachments:
+                    human(f"    + {copied_attachments} message attachment(s)")
+
+            if cat == "notes":
+                # Notes attachments live under
+                # `Accounts/<account>/Media/<media-uuid>/<version>/<file>` in
+                # the notes app-group. The exporter resolves them through
+                # `ZICCLOUDSYNCINGOBJECT.ZMEDIA -> ZIDENTIFIER`.
+                copied_media = 0
+                for fid, child, fblob in reader.list_domain_files(domain, "Accounts/"):
+                    if "Media" not in Path(child).parts:
+                        continue
+                    dest = out_dir / target_sub / child
+                    reader.extract_entry(fid, fblob, dest)
+                    entry["files"].append(_manifest_file(out_dir, dest))
+                    copied_media += 1
+                if copied_media:
+                    human(f"    + {copied_media} note media file(s)")
+
+        human("Extraction complete:")
+        _summarize_extracted(out_dir, human)
     finally:
         reader.close()
+
+    if json_mode:
+        print(json.dumps(manifest, indent=2, ensure_ascii=False))
     return 0
 
 
@@ -380,7 +628,14 @@ def main() -> int:
     p_run.add_argument("backup_dir", help="Backup root directory")
     p_run.set_defaults(func=cmd_run)
 
-    p_ext = sub.add_parser("extract", help="Extract Messages, Contacts, Calls, Voice Memos, Notes, WhatsApp")
+    p_ext = sub.add_parser(
+        "extract",
+        help=(
+            "Extract Messages, Contacts, Calls, Voice Memos, Notes, WhatsApp, "
+            "Safari (bookmarks/history/tabs), Calendar, Health, Journal, "
+            "Books annotations, Shortcuts and Maps"
+        ),
+    )
     p_ext.add_argument("backup_dir", help="Backup root or <root>/<UDID> directory")
     p_ext.add_argument("output", help="Destination directory for extracted SQLite/media")
     p_ext.add_argument(
@@ -391,10 +646,26 @@ def main() -> int:
         help="Category to extract (default: %(default)s)",
     )
     p_ext.add_argument("-p", "--password", help="Backup encryption password (prompted interactively if omitted)")
+    p_ext.add_argument("-j", "--json", action="store_true", help="Print one JSON manifest instead of human lines")
     p_ext.set_defaults(func=cmd_extract)
 
     args = p.parse_args()
-    return args.func(args)
+    try:
+        return args.func(args)
+    except Exception as exc:  # noqa: BLE001 - CLI boundary
+        if getattr(args, "json", False):
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": {"code": type(exc).__name__, "message": str(exc)},
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return 1
+        raise
 
 
 if __name__ == "__main__":

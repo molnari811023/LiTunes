@@ -7,31 +7,23 @@ pub mod atc;
 pub mod books;
 pub mod books_photos;
 pub mod browser;
+pub mod cover;
 pub mod edit_media;
+pub mod init;
 pub mod library_db;
 pub mod media_sync;
 pub mod mount;
 pub mod photos_sync;
 pub mod playlists;
+pub mod prefs;
 pub mod qr_import;
 pub mod signing;
 pub mod smart_send;
+pub mod verify;
 
 pub use afc_io::{
     CameraPullReport, DcimEntry, DcimListing, list_dcim, pull_afc_file, pull_dcim_all,
     remove_dcim_gphoto2,
-};
-pub use browser::{
-    PhoneBrowseItem, PhoneBrowseListing, PhoneItemCapabilities, browse_app_documents,
-    browse_phone_category,
-};
-pub use edit_media::{
-    MediaClearReport, MediaEditPatch, MediaEditReport, clear_media_category, edit_media_item,
-};
-pub use media_sync::{LocalAudioTagInspection, inspect_local_media_tags};
-pub use smart_send::{
-    SmartSendAssignment, SmartSendExecutionItem, SmartSendExecutionReport, SmartSendGroup,
-    SmartSendOption, SmartSendPlan, execute_smart_send, plan_smart_send,
 };
 pub use app_docs::{
     AppDocEntry, AppDocTransferReport, AppDocsListing, AppTrashInfo, clean_all_apps_trash,
@@ -42,19 +34,43 @@ pub use books_photos::{
     BookAuthorGroup, BookEntry, BooksListing, PhotoAlbumEntry, PhotoAssetEntry, PhotosListing,
     list_books, list_photos,
 };
+pub use browser::{
+    PhoneBrowseItem, PhoneBrowseListing, PhoneItemCapabilities, browse_app_documents,
+    browse_phone_category,
+};
+pub use cover::{
+    CoverSelection, DEFAULT_MAX_PX, NormalizedCover, normalize_for_device, select_cover, sniff,
+};
+pub use edit_media::{
+    MediaClearReport, MediaEditPatch, MediaEditReport, clear_media_category, edit_media_item,
+};
+pub use init::{
+    DbState, InitPlan, InitReadiness, InitReport, LibraryPlaylist, plan_init, run_init,
+};
 pub use library_db::{
     AlbumGroup, ArtistGroup, CollectionGroup, GroupedMediaListing, MediaItemEntry, MusicLibrary,
     list_audiobooks, list_movies, list_music, list_podcasts, list_ringtones,
 };
-pub use mount::{MountReport, mount_media, unmount_media};
 pub use media_sync::{
-    AddedMediaItem, MediaAddReport, MediaRemoveReport, add_media_items, remove_media_items,
+    AddedMediaItem, MediaAddProgress, MediaAddReport, MediaRemoveReport, add_media_items,
+    add_media_items_with_options, add_media_items_with_progress, remove_media_items,
 };
+pub use media_sync::{LocalAudioTagInspection, inspect_local_media_tags};
+pub use mount::{MountReport, mount_media, unmount_media};
 pub use playlists::{
     PlaylistEntry, PlaylistMutationReport, PlaylistTrackEntry, create_playlist, delete_playlist,
     list_playlists, update_playlist,
 };
 pub use qr_import::{QrImportServer, detect_lan_ip, render_qr_halfblocks, start_qr_import_server};
+pub use smart_send::{
+    SmartSendAssignment, SmartSendExecutionItem, SmartSendExecutionReport, SmartSendGroup,
+    SmartSendOption, SmartSendPlan, SmartSendProgress, execute_smart_send,
+    execute_smart_send_with_progress, plan_smart_send,
+};
+pub use verify::{
+    ExpectedMediaItem, MediaVerifyReport, VerifyItemReport, audit_media_category,
+    verify_written_items,
+};
 
 use serde::{Deserialize, Serialize};
 

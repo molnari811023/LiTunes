@@ -9,5 +9,4 @@ anyhow.workspace = true
 idevice.workspace = true
 plist.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 tokio.workspace = true

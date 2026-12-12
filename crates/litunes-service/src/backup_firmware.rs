@@ -40,6 +40,9 @@ pub struct ServiceCommandResult {
     pub command: String,
     pub ok: bool,
     pub output: String,
+    /// Parsed `--json` payload when the underlying script supports it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report: Option<serde_json::Value>,
 }
 
 fn litunes_py(name: &str) -> PathBuf {
@@ -86,13 +89,18 @@ async fn run_cmd(program: &str, args: &[String], label: &str) -> Result<ServiceC
         if stderr.is_empty() { &stdout } else { &stderr }
     );
     Ok(ServiceCommandResult {
+        report: None,
         command: label.to_string(),
         ok: true,
         output: if stdout.is_empty() { stderr } else { stdout },
     })
 }
 
-async fn run_python_script(script_name: &str, args: &[String], label: &str) -> Result<ServiceCommandResult> {
+async fn run_python_script(
+    script_name: &str,
+    args: &[String],
+    label: &str,
+) -> Result<ServiceCommandResult> {
     let script = litunes_py(script_name);
     ensure!(script.is_file(), "script not found: {}", script.display());
     let mut full = Vec::with_capacity(args.len() + 1);
@@ -103,6 +111,70 @@ async fn run_python_script(script_name: &str, args: &[String], label: &str) -> R
     #[cfg(not(windows))]
     let py = "python3";
     run_cmd(py, &full, label).await
+}
+
+/// Run a Python helper with `--json`, keeping its structured manifest in
+/// [`ServiceCommandResult::report`] and its human lines in `output`.
+async fn run_python_script_json(
+    script_name: &str,
+    args: &[String],
+    label: &str,
+) -> Result<ServiceCommandResult> {
+    let script = litunes_py(script_name);
+    ensure!(script.is_file(), "script not found: {}", script.display());
+    let mut full = Vec::with_capacity(args.len() + 2);
+    full.push(script.display().to_string());
+    full.extend(args.iter().cloned());
+    full.push("--json".into());
+    #[cfg(windows)]
+    let py = "python";
+    #[cfg(not(windows))]
+    let py = "python3";
+    let out = tokio::process::Command::new(py)
+        .args(&full)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .with_context(|| format!("running {py} ({label})"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let report = serde_json::from_str::<serde_json::Value>(&stdout).ok();
+    if !out.status.success() {
+        let from_json = report
+            .as_ref()
+            .and_then(|value| value.get("error"))
+            .and_then(|error| error.get("message"))
+            .and_then(|message| message.as_str())
+            .filter(|message| !message.is_empty())
+            .map(str::to_string);
+        let detail = from_json.unwrap_or_else(|| {
+            if stderr.is_empty() {
+                stdout.clone()
+            } else {
+                stderr.clone()
+            }
+        });
+        anyhow::bail!("{label} failed ({}): {detail}", out.status);
+    }
+    let ok = report
+        .as_ref()
+        .and_then(|value| value.get("ok"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    let output = if stderr.is_empty() {
+        report
+            .as_ref()
+            .and_then(|value| serde_json::to_string_pretty(value).ok())
+            .unwrap_or_else(|| stdout.clone())
+    } else {
+        stderr
+    };
+    Ok(ServiceCommandResult {
+        report,
+        command: label.to_string(),
+        ok,
+        output,
+    })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -178,9 +250,7 @@ where
             let _ = tokio::fs::remove_file(&part_path).await;
             anyhow::bail!("IPSW letöltés megszakítva (cancelled)");
         }
-        file.write_all(&chunk)
-            .await
-            .context("writing IPSW chunk")?;
+        file.write_all(&chunk).await.context("writing IPSW chunk")?;
         downloaded = downloaded.saturating_add(chunk.len() as u64);
         on_progress(downloaded, total);
         if cancel.load(Ordering::Relaxed) {
@@ -193,7 +263,13 @@ where
     drop(file);
     tokio::fs::rename(&part_path, &final_path)
         .await
-        .with_context(|| format!("renaming {} -> {}", part_path.display(), final_path.display()))?;
+        .with_context(|| {
+            format!(
+                "renaming {} -> {}",
+                part_path.display(),
+                final_path.display()
+            )
+        })?;
     Ok(final_path)
 }
 
@@ -240,8 +316,37 @@ pub fn inspect_backup_dir(path: &Path) -> BackupDirInfo {
     }
 }
 
-pub async fn run_backup(udid: Option<&str>, backup_dir: &Path, full: bool) -> Result<ServiceCommandResult> {
+pub async fn run_backup(
+    udid: Option<&str>,
+    backup_dir: &Path,
+    full: bool,
+) -> Result<ServiceCommandResult> {
     run_backup_streaming(udid, backup_dir, full, |_| {}).await
+}
+
+/// Locates libimobiledevice's `idevicebackup2` tool on `PATH`.
+fn external_backup_tool() -> Option<PathBuf> {
+    let exe = format!("idevicebackup2{}", std::env::consts::EXE_SUFFIX);
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|dir| dir.join(&exe))
+            .find(|candidate| candidate.is_file())
+    })
+}
+
+/// Builds the `idevicebackup2` command line used for the backup.
+fn backup_tool_args(udid: Option<&str>, backup_dir: &Path, full: bool) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(udid) = udid {
+        args.push("-u".to_string());
+        args.push(udid.to_string());
+    }
+    args.push("backup".to_string());
+    if full {
+        args.push("--full".to_string());
+    }
+    args.push(backup_dir.display().to_string());
+    args
 }
 
 async fn run_streaming_cmd<F>(
@@ -351,6 +456,7 @@ where
         }
     );
     Ok(ServiceCommandResult {
+        report: None,
         command: label.to_string(),
         ok: true,
         output: if out_txt.trim().is_empty() {
@@ -375,7 +481,87 @@ fn check_mb2_reply(reply: Option<plist::Dictionary>, action: &str) -> Result<()>
     Ok(())
 }
 
-/// Run an incremental or full backup into `backup_dir` using pure-Rust `mobilebackup2`.
+/// Connect to `com.apple.mobilebackup2` the same way `idevicebackup2` does:
+/// start the service with the pairing record's **escrow bag**
+/// (`lockdownd_start_service_with_escrow_bag`), which lets the device unlock
+/// data protection for this service session. Without it an encrypted backup
+/// cannot read `BackupAgent:BackupPassword` from the keychain while the phone
+/// is locked (`MBErrorDomain/208`).
+async fn connect_mobilebackup2(
+    provider: &dyn idevice::provider::IdeviceProvider,
+) -> Result<idevice::services::mobilebackup2::MobileBackup2Client> {
+    use idevice::{
+        IdeviceService,
+        lockdown::LockdownClient,
+        services::mobilebackup2::MobileBackup2Client,
+    };
+
+    let mut lockdown = LockdownClient::connect(provider)
+        .await
+        .context("connecting lockdownd")?;
+    let pairing = provider
+        .get_pairing_file()
+        .await
+        .context("reading pairing record")?;
+    let legacy = lockdown
+        .start_session(&pairing)
+        .await
+        .context("starting lockdown session")?;
+    let (port, ssl) = lockdown
+        .start_service_with_escrow(
+            MobileBackup2Client::service_name(),
+            pairing.escrow_bag.clone(),
+        )
+        .await
+        .context("starting com.apple.mobilebackup2 with escrow bag")?;
+    let mut idevice = provider
+        .connect(port)
+        .await
+        .context("connecting to the mobilebackup2 port")?;
+    if ssl {
+        idevice
+            .start_session(&pairing, legacy)
+            .await
+            .context("starting the mobilebackup2 SSL session")?;
+    }
+    if let Some(udid) = pairing.udid.clone() {
+        idevice.set_udid(udid);
+    }
+    MobileBackup2Client::from_stream(idevice)
+        .await
+        .context("mobilebackup2 handshake")
+}
+
+// Sync notifications used by `idevicebackup2` (see libimobiledevice's
+// notification_proxy.h).
+const NP_SYNC_WILL_START: &str = "com.apple.itunes-mobdev.syncWillStart";
+const NP_SYNC_LOCK_REQUEST: &str = "com.apple.itunes-mobdev.syncLockRequest";
+const NP_SYNC_DID_START: &str = "com.apple.itunes-mobdev.syncDidStart";
+const NP_SYNC_DID_FINISH: &str = "com.apple.itunes-mobdev.syncDidFinish";
+// iOS >= 16.1 presents the device passcode UI instead of failing immediately
+// when a backup needs the keychain while the device is locked.
+const NP_PASSCODE_PRESENTED: &str = "com.apple.LocalAuthentication.ui.presented";
+
+/// Posts a notification through a short-lived `notification_proxy` connection,
+/// exactly like `idevicebackup2`'s `do_post_notification()`.
+async fn post_sync_notification(provider: &dyn idevice::provider::IdeviceProvider, name: &str) {
+    use idevice::{IdeviceService, services::notification_proxy::NotificationProxyClient};
+
+    match NotificationProxyClient::connect(provider).await {
+        Ok(mut np) => {
+            if let Err(e) = np.post_notification(name).await {
+                eprintln!("notification_proxy: could not post '{name}': {e}");
+            }
+        }
+        Err(e) => eprintln!("notification_proxy unavailable for '{name}': {e}"),
+    }
+}
+
+/// Run an incremental or full backup into `backup_dir`.
+///
+/// Uses libimobiledevice's `idevicebackup2` child process when it is on
+/// `PATH` (it handles the locked-device passcode prompt), otherwise falls
+/// back to the pure-Rust `mobilebackup2` client.
 pub async fn run_backup_streaming<F>(
     udid: Option<&str>,
     backup_dir: &Path,
@@ -385,40 +571,184 @@ pub async fn run_backup_streaming<F>(
 where
     F: FnMut(String) + Send,
 {
+    // Prefer libimobiledevice's `idevicebackup2` in a child process: it is the
+    // reference implementation and handles the locked-device passcode prompt
+    // correctly (the device presents the passcode UI and the tool waits for
+    // it). The pure-Rust mobilebackup2 client below stays as a fallback for
+    // hosts without the libimobiledevice tools installed.
+    if let Some(tool) = external_backup_tool() {
+        on_progress(format!(
+            "Running {} (enter the device passcode on the iPhone if asked)",
+            tool.display()
+        ));
+        let args = backup_tool_args(udid, backup_dir, full);
+        let mut result = run_streaming_cmd(
+            &tool.to_string_lossy(),
+            &args,
+            "idevicebackup2 backup",
+            on_progress,
+        )
+        .await
+        .with_context(|| format!("running {}", tool.display()))?;
+        result.command = "backup".into();
+        return Ok(result);
+    }
+    on_progress("idevicebackup2 not found on PATH, using the built-in mobilebackup2 client".into());
+
     use idevice::{
         IdeviceService,
-        services::mobilebackup2::{FsBackupDelegate, MobileBackup2Client},
+        afc::{
+            AfcClient,
+            errors::AfcError,
+            opcode::{AfcFopenMode, AfcLockOp},
+        },
+        services::{
+            mobilebackup2::FsBackupDelegate, notification_proxy::NotificationProxyClient,
+        },
     };
 
     std::fs::create_dir_all(backup_dir)?;
     on_progress("Connecting to com.apple.mobilebackup2...".into());
     let (dev, provider) = litunes_core::connect_provider(udid).await?;
-    let mut mb2 = MobileBackup2Client::connect(&*provider)
-        .await
-        .context("connecting com.apple.mobilebackup2")?;
 
-    let options = if full {
-        let mut dict = plist::Dictionary::new();
-        dict.insert("ForceFullBackup".into(), plist::Value::Boolean(true));
-        Some(dict)
-    } else {
-        None
+    // Mirror `idevicebackup2`: announce the sync over notification_proxy and
+    // watch for the passcode UI *before* starting mobilebackup2. On a device
+    // that was booted but not yet unlocked, iOS answers an encrypted backup's
+    // keychain request by presenting the device passcode prompt; the backup
+    // must then simply keep waiting for the user instead of erroring out.
+    let mut np_observer = match NotificationProxyClient::connect(&*provider).await {
+        Ok(mut np) => {
+            let observed = [
+                "com.apple.itunes-client.syncCancelRequest",
+                "com.apple.itunes-client.syncSuspendRequest",
+                "com.apple.itunes-client.syncResumeRequest",
+                "com.apple.mobile.backup.domain_changed",
+                NP_PASSCODE_PRESENTED,
+                "com.apple.LocalAuthentication.ui.dismissed",
+            ];
+            if let Err(e) = np.observe_notifications(&observed).await {
+                eprintln!("notification_proxy: could not observe notifications: {e}");
+            }
+            Some(np)
+        }
+        Err(e) => {
+            eprintln!("notification_proxy unavailable: {e}");
+            None
+        }
     };
 
-    on_progress(format!(
-        "Starting {} backup for {} -> {}",
-        if full { "full" } else { "incremental" },
-        dev.udid,
-        backup_dir.display()
-    ));
-    let reply = mb2
-        .backup_from_path(backup_dir, Some(&dev.udid), options, &FsBackupDelegate)
+    post_sync_notification(&*provider, NP_SYNC_WILL_START).await;
+
+    // Take the exclusive AFC sync lock (`/com.apple.itunes.lock_sync`), as
+    // `idevicebackup2` does. It tells the device a sync session is active and
+    // keeps other sync clients out while we run.
+    let mut afc = AfcClient::connect(&*provider)
         .await
-        .context("running mobilebackup2 backup")?;
+        .context("connecting com.apple.afc for the sync lock")?;
+    let mut lockfile = afc
+        .open("/com.apple.itunes.lock_sync", AfcFopenMode::Rw)
+        .await
+        .context("opening /com.apple.itunes.lock_sync")?;
+    post_sync_notification(&*provider, NP_SYNC_LOCK_REQUEST).await;
+    let mut passcode_prompted = false;
+    // Everything that touches the sync lock runs in this block so the lock is
+    // always released and the AFC fd always closed (dropping an AFC fd
+    // unclosed panics), even when the backup fails.
+    let outcome: Result<Option<plist::Dictionary>> = async {
+        for attempt in 0..50u32 {
+            match lockfile.lock(AfcLockOp::ExclusiveLock).await {
+                Ok(()) => break,
+                Err(idevice::IdeviceError::Afc(AfcError::OpWouldBlock)) => {
+                    if attempt == 49 {
+                        anyhow::bail!("timeout while locking for sync");
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+                Err(e) => return Err(e).context("locking /com.apple.itunes.lock_sync"),
+            }
+        }
+        post_sync_notification(&*provider, NP_SYNC_DID_START).await;
+
+        let mut mb2 = connect_mobilebackup2(&*provider)
+            .await
+            .context("connecting com.apple.mobilebackup2")?;
+
+        let options = if full {
+            let mut dict = plist::Dictionary::new();
+            dict.insert("ForceFullBackup".into(), plist::Value::Boolean(true));
+            Some(dict)
+        } else {
+            None
+        };
+
+        on_progress(format!(
+            "Starting {} backup for {} -> {} (enter the device passcode on the iPhone if asked)",
+            if full { "full" } else { "incremental" },
+            dev.udid,
+            backup_dir.display()
+        ));
+
+        // Relay notifications while the backup runs, so the passcode prompt
+        // shows up in the output instead of being mistaken for a hang.
+        let (notify_tx, mut notify_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let mut observer_alive = false;
+        if let Some(mut np) = np_observer.take() {
+            observer_alive = true;
+            tokio::spawn(async move {
+                loop {
+                    match np.receive_notification().await {
+                        Ok(name) => {
+                            if notify_tx.send(name).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
+        let backup =
+            mb2.backup_from_path(backup_dir, Some(&dev.udid), options, &FsBackupDelegate);
+        tokio::pin!(backup);
+        let reply = loop {
+            tokio::select! {
+                result = &mut backup => break result.context("running mobilebackup2 backup")?,
+                maybe_name = notify_rx.recv(), if observer_alive => match maybe_name {
+                    Some(name) if name == NP_PASSCODE_PRESENTED => {
+                        passcode_prompted = true;
+                        on_progress(
+                            "*** Waiting for passcode to be entered on the device ***".into(),
+                        );
+                    }
+                    Some(name) => {
+                        on_progress(format!("device notification: {name}"));
+                    }
+                    None => observer_alive = false,
+                },
+            }
+        };
+        Ok(reply)
+    }
+    .await;
+
+    if let Err(e) = lockfile.lock(AfcLockOp::Unlock).await {
+        eprintln!("could not release the sync lock: {e}");
+    }
+    if let Err(e) = lockfile.close().await {
+        eprintln!("could not close the sync lock file: {e}");
+    }
+    drop(afc);
+    post_sync_notification(&*provider, NP_SYNC_DID_FINISH).await;
+
+    let reply = outcome?;
+    if passcode_prompted {
+        on_progress("Device passcode accepted, finishing backup...".into());
+    }
     check_mb2_reply(reply, "backup")?;
     on_progress("Backup completed.".into());
 
     Ok(ServiceCommandResult {
+        report: None,
         command: "backup".into(),
         ok: true,
         output: format!(
@@ -441,10 +771,7 @@ pub async fn run_backup_restore_streaming<F>(
 where
     F: FnMut(String) + Send,
 {
-    use idevice::{
-        IdeviceService,
-        services::mobilebackup2::{FsBackupDelegate, MobileBackup2Client, RestoreOptions},
-    };
+    use idevice::services::mobilebackup2::{FsBackupDelegate, RestoreOptions};
 
     ensure!(
         inspect_backup_dir(backup_dir).has_manifest_db,
@@ -469,7 +796,7 @@ where
 
     on_progress("Connecting to com.apple.mobilebackup2...".into());
     let (_dev, provider) = litunes_core::connect_provider(udid).await?;
-    let mut mb2 = MobileBackup2Client::connect(&*provider)
+    let mut mb2 = connect_mobilebackup2(&*provider)
         .await
         .context("connecting com.apple.mobilebackup2")?;
 
@@ -489,6 +816,7 @@ where
     on_progress("Restore completed.".into());
 
     Ok(ServiceCommandResult {
+        report: None,
         command: "backup-restore".into(),
         ok: true,
         output: format!("Backup restore completed for {source_id}"),
@@ -520,7 +848,11 @@ where
     }
     args.push("--no-input".into());
     args.push(ipsw_path.display().to_string());
-    let label = if erase { "ipsw-erase-restore" } else { "ipsw-update" };
+    let label = if erase {
+        "ipsw-erase-restore"
+    } else {
+        "ipsw-update"
+    };
     run_streaming_cmd("idevicerestore", &args, label, on_progress).await
 }
 
@@ -529,13 +861,13 @@ pub async fn erase_device_factory_reset(
     udid: Option<&str>,
     confirm_erase: bool,
 ) -> Result<ServiceCommandResult> {
-    ensure!(confirm_erase, "Refusing to erase device without explicit confirmation");
-    use idevice::{
-        IdeviceService,
-        services::mobilebackup2::{FsBackupDelegate, MobileBackup2Client},
-    };
+    ensure!(
+        confirm_erase,
+        "Refusing to erase device without explicit confirmation"
+    );
+    use idevice::services::mobilebackup2::FsBackupDelegate;
     let (_dev, provider) = litunes_core::connect_provider(udid).await?;
-    let mut mb2 = MobileBackup2Client::connect(&*provider)
+    let mut mb2 = connect_mobilebackup2(&*provider)
         .await
         .context("connecting com.apple.mobilebackup2")?;
     let tmp = std::env::temp_dir().join("litunes_erase_tmp");
@@ -545,6 +877,7 @@ pub async fn erase_device_factory_reset(
         .await
         .context("sending EraseDevice over mobilebackup2")?;
     Ok(ServiceCommandResult {
+        report: None,
         command: "erase-device".into(),
         ok: true,
         output: "EraseDevice (gyári visszaállítás) elküldve a készüléknek.".into(),
@@ -570,7 +903,7 @@ pub async fn extract_backup(
         args.push("-p".into());
         args.push(p.into());
     }
-    run_python_script("litunes_backup.py", &args, "backup-extract").await
+    run_python_script_json("litunes_backup.py", &args, "backup-extract").await
 }
 
 pub async fn export_backup_data(
@@ -583,7 +916,7 @@ pub async fn export_backup_data(
         extracted_dir.display().to_string(),
         output_dir.display().to_string(),
     ];
-    run_python_script("litunes_backup_export.py", &args, "backup-export").await
+    run_python_script_json("litunes_backup_export.py", &args, "backup-export").await
 }
 
 pub async fn firmware_status() -> Result<ServiceCommandResult> {
@@ -597,6 +930,7 @@ pub async fn firmware_status() -> Result<ServiceCommandResult> {
             summary.build_version,
         );
         return Ok(ServiceCommandResult {
+        report: None,
             command: "firmware-status".into(),
             ok: true,
             output,
@@ -622,11 +956,7 @@ pub async fn firmware_download(version: &str, output_dir: &Path) -> Result<Servi
 
 pub async fn firmware_apply(ipsw: &Path, restore_erase: bool) -> Result<ServiceCommandResult> {
     let sub = if restore_erase { "restore" } else { "update" };
-    let args = vec![
-        sub.into(),
-        ipsw.display().to_string(),
-        "--yes".into(),
-    ];
+    let args = vec![sub.into(), ipsw.display().to_string(), "--yes".into()];
     run_python_script("litunes_firmware.py", &args, sub).await
 }
 
@@ -637,15 +967,20 @@ pub async fn list_profiles(udid: Option<&str>) -> Result<ServiceCommandResult> {
     let mut mis = MisagentClient::connect(&*provider)
         .await
         .context("connecting com.apple.misagent")?;
-    let profiles = mis.copy_all().await.context("copying provisioning profiles")?;
+    let profiles = mis
+        .copy_all()
+        .await
+        .context("copying provisioning profiles")?;
     let mut lines = vec![format!("Found {} provisioning profile(s)", profiles.len())];
     for (idx, raw) in profiles.iter().enumerate() {
         let text = String::from_utf8_lossy(raw);
-        let name = extract_plist_string(&text, "Name").unwrap_or_else(|| format!("Profile #{}", idx + 1));
+        let name =
+            extract_plist_string(&text, "Name").unwrap_or_else(|| format!("Profile #{}", idx + 1));
         let uuid = extract_plist_string(&text, "UUID").unwrap_or_default();
         lines.push(format!("  - {name} ({uuid}, {} B)", raw.len()));
     }
     Ok(ServiceCommandResult {
+        report: None,
         command: "profiles".into(),
         ok: true,
         output: lines.join("\n"),
@@ -675,13 +1010,22 @@ pub async fn dev_screenshot(udid: Option<&str>, output: &Path) -> Result<Service
     std::fs::write(output, &bytes)
         .with_context(|| format!("writing screenshot to {}", output.display()))?;
     Ok(ServiceCommandResult {
+        report: None,
         command: "screenshot".into(),
         ok: true,
-        output: format!("Screenshot saved to {} ({} B)", output.display(), bytes.len()),
+        output: format!(
+            "Screenshot saved to {} ({} B)",
+            output.display(),
+            bytes.len()
+        ),
     })
 }
 
-pub async fn dev_set_location(udid: Option<&str>, lat: f64, lon: f64) -> Result<ServiceCommandResult> {
+pub async fn dev_set_location(
+    udid: Option<&str>,
+    lat: f64,
+    lon: f64,
+) -> Result<ServiceCommandResult> {
     let mut args = Vec::new();
     if let Some(u) = udid {
         args.push("-u".into());
@@ -694,7 +1038,11 @@ pub async fn dev_set_location(udid: Option<&str>, lat: f64, lon: f64) -> Result<
 }
 
 /// Pair or unpair the device with this host via `idevicepair`.
-pub async fn pair_device(udid: Option<&str>, unpair: bool, yes: bool) -> Result<ServiceCommandResult> {
+pub async fn pair_device(
+    udid: Option<&str>,
+    unpair: bool,
+    yes: bool,
+) -> Result<ServiceCommandResult> {
     if unpair {
         anyhow::ensure!(yes, "Refusing to unpair device without --yes");
     }
@@ -708,7 +1056,12 @@ pub async fn pair_device(udid: Option<&str>, unpair: bool, yes: bool) -> Result<
     run_cmd("idevicepair", &args, sub).await
 }
 
-/// Enable or disable iOS backup encryption using pure-Rust `mobilebackup2`.
+/// Enable or disable iOS backup encryption, verifying the device's response.
+///
+/// The pure-Rust `idevice 0.1.68` helper `change_password_from_path` discards
+/// the device reply (`let _ = ...`), so a rejected request used to look like a
+/// success. We drive `idevicebackup2` instead, whose exit code reflects the
+/// device's answer, and additionally check `Manifest.plist` when it exists.
 pub async fn backup_encryption(
     udid: Option<&str>,
     enable: bool,
@@ -716,11 +1069,6 @@ pub async fn backup_encryption(
     backup_dir: Option<&Path>,
     yes: bool,
 ) -> Result<ServiceCommandResult> {
-    use idevice::{
-        IdeviceService,
-        services::mobilebackup2::{FsBackupDelegate, MobileBackup2Client},
-    };
-
     anyhow::ensure!(
         yes,
         "Refusing to change backup encryption state without --yes"
@@ -730,32 +1078,73 @@ pub async fn backup_encryption(
         "Backup encryption password cannot be empty"
     );
 
-    let (_dev, provider) = litunes_core::connect_provider(udid).await?;
-    let mut mb2 = MobileBackup2Client::connect(&*provider)
-        .await
-        .context("connecting com.apple.mobilebackup2")?;
+    let (dev, _provider) = litunes_core::connect_provider(udid).await?;
     let root = backup_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(|| std::env::temp_dir().join("litunes_mb2_enc"));
     std::fs::create_dir_all(&root)?;
 
-    let (old_pw, new_pw) = if enable {
-        (None, Some(password))
-    } else {
-        (Some(password), None)
-    };
-    mb2.change_password_from_path(&root, old_pw, new_pw, &FsBackupDelegate)
+    // The password is a positional argument here on purpose: for
+    // `encryption on|off [PWD] DIRECTORY`, omitting PWD would make
+    // idevicebackup2 treat the directory as the password.
+    let state = if enable { "on" } else { "off" };
+    let output = tokio::process::Command::new("idevicebackup2")
+        .args(["-u", &dev.udid, "encryption", state, password])
+        .arg(&root)
+        .stdin(std::process::Stdio::null())
+        .output()
         .await
-        .context("changing backup encryption via mobilebackup2")?;
+        .context("running idevicebackup2 (is libimobiledevice installed?)")?;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    anyhow::ensure!(
+        output.status.success(),
+        "idevicebackup2 refused to turn backup encryption {state}: {}",
+        if stderr.is_empty() { &stdout } else { &stderr }
+    );
+
+    // Strong verification when a backup for this device is present.
+    let manifest = root.join(&dev.udid).join("Manifest.plist");
+    let verified = if manifest.is_file() {
+        let encrypted = read_manifest_is_encrypted(&manifest)?;
+        anyhow::ensure!(
+            encrypted == enable,
+            "device accepted the request but Manifest.plist says IsEncrypted = {encrypted} \
+             (expected {enable}); confirm on the iPhone"
+        );
+        true
+    } else {
+        false
+    };
 
     Ok(ServiceCommandResult {
+        report: None,
         command: "backup-encryption".into(),
         ok: true,
         output: format!(
-            "Backup encryption turned {}",
-            if enable { "ON" } else { "OFF" }
+            "Backup encryption turned {} ({})",
+            if enable { "ON" } else { "OFF" },
+            if verified {
+                "verified via Manifest.plist".to_string()
+            } else {
+                format!(
+                    "device accepted the request; verify with: idevicebackup2 info {}",
+                    root.display()
+                )
+            }
         ),
     })
+}
+
+fn read_manifest_is_encrypted(path: &Path) -> Result<bool> {
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let value: plist::Value =
+        plist::from_bytes(&bytes).with_context(|| format!("parsing {}", path.display()))?;
+    value
+        .as_dictionary()
+        .and_then(|d| d.get("IsEncrypted"))
+        .and_then(|v| v.as_boolean())
+        .context("Manifest.plist has no IsEncrypted")
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -823,6 +1212,66 @@ mod tests {
             .map(|rd| rd.count())
             .unwrap_or(0);
         let _ = std::fs::remove_dir_all(&dest_dir);
-        assert_eq!(leftover, 0, "expected .part file to be cleaned up on cancel");
+        assert_eq!(
+            leftover, 0,
+            "expected .part file to be cleaned up on cancel"
+        );
+    }
+
+    /// P0.5 regression: `backup-encryption` must be able to tell the real
+    /// encryption state from `Manifest.plist` instead of reporting success
+    /// unconditionally.
+    #[test]
+    fn manifest_is_encrypted_is_read_correctly() {
+        let dir = std::env::temp_dir().join(format!(
+            "litunes-manifest-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        for expected in [true, false] {
+            let mut dict = plist::Dictionary::new();
+            dict.insert("IsEncrypted".into(), plist::Value::Boolean(expected));
+            let path = dir.join(format!("Manifest-{expected}.plist"));
+            plist::Value::Dictionary(dict)
+                .to_file_xml(&path)
+                .expect("write Manifest.plist fixture");
+            assert_eq!(
+                read_manifest_is_encrypted(&path).expect("read IsEncrypted"),
+                expected
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_without_is_encrypted_is_rejected() {
+        let path = std::env::temp_dir().join(format!(
+            "litunes-manifest-missing-{}.plist",
+            std::process::id()
+        ));
+        let mut dict = plist::Dictionary::new();
+        dict.insert("Version".into(), plist::Value::String("10.0".into()));
+        plist::Value::Dictionary(dict)
+            .to_file_xml(&path)
+            .expect("write Manifest.plist fixture");
+        assert!(read_manifest_is_encrypted(&path).is_err());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn backup_tool_args_targets_device_and_directory() {
+        let dir = std::path::Path::new("/backups/phone");
+        assert_eq!(
+            backup_tool_args(Some("0000ABC"), dir, false),
+            ["-u", "0000ABC", "backup", "/backups/phone"]
+        );
+        assert_eq!(
+            backup_tool_args(None, dir, true),
+            ["backup", "--full", "/backups/phone"]
+        );
     }
 }

@@ -23,7 +23,6 @@ const SESSION_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_PLIST_READ: usize = 32 * 1024 * 1024;
 const BOOKS_PLIST_PATH: &str = "/Books/Books.plist";
 const SYNC_BOOKS_PLIST_PATH: &str = "/Books/Sync/Books.plist";
-const ITUNES_PREFS_PATH: &str = "/iTunes_Control/iTunes/iTunesPrefs";
 
 enum PendingAsset {
     Epub(ParsedEpub),

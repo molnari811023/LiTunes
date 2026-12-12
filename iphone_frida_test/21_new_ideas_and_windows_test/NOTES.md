@@ -7,13 +7,15 @@
 
 ## 1. Extracting Apple Health (`Health`) data from an encrypted backup
 
-Apple Health data **does not require a separate USB service or Developer Mode** — the entire database is included in every **encrypted** (`WillEncrypt = true`) `mobilebackup2` backup! *(For privacy reasons, Apple does NOT include it in unencrypted backups.)*
+Apple Health data **does not require a separate USB service or Developer Mode** — the entire database is included in every **encrypted** (`Manifest.plist` → `IsEncrypted == true`) `mobilebackup2` backup! *(For privacy reasons, Apple does NOT include it in unencrypted backups.)*
 
 ### 1.1. File locations in `Manifest.db`
-- **Domain:** `HomeDomain`
+- **Domain:** `HealthDomain`
 - **Relative paths:**
-  - `Library/Health/healthdb_secure.sqlite` *(+ `-wal`, `-shm` — the actual health measurements and workouts)*
-  - `Library/Health/healthdb.sqlite` *(+ `-wal`, `-shm` — source devices, apps, metadata)*
+  - `Health/healthdb_secure.sqlite` *(+ `-wal`, `-shm` — the actual health measurements and workouts)*
+  - `Health/healthdb.sqlite` *(+ `-wal`, `-shm` — source devices, apps, metadata)*
+
+> **Domain correction (verified on iOS 27.2.1):** the `HomeDomain` / `Library/Health/...` paths are not present in current backups; use `HealthDomain` / `Health/...` as shown above.
 
 ### 1.2. Key SQLite tables (`healthdb_secure.sqlite`)
 - `samples` — base data for every sample (`data_id`, `start_date`, `end_date`, `data_type`; timestamps use the Apple CoreData epoch: `Unix = ts + 978307200`!)
@@ -40,11 +42,17 @@ Apple Health data **does not require a separate USB service or Developer Mode** 
 
 ### 1.4. `LiTunes` integration (`scripts/litunes_backup.py` + `scripts/litunes_backup_export.py`)
 1. Add to `CATEGORY_TARGETS`:
-   - `"health": ("HomeDomain", "Library/Health/healthdb_secure.sqlite")`
-   - `"health-meta": ("HomeDomain", "Library/Health/healthdb.sqlite")`
+   - `"health": ("HealthDomain", "Health/healthdb_secure.sqlite")`
+   - `"health-meta": ("HealthDomain", "Health/healthdb.sqlite")`
 2. New `health` category in `litunes_backup_export.py`:
    - Export daily aggregated **step count, distance, active calories** + **heart rate/SpO2/body weight/sleep/workouts** in **CSV + JSON** format.
    - If the backup is not encrypted (`IsEncrypted == false`) or there is no `healthdb_secure.sqlite`, show a friendly message: *"Apple Health data requires an encrypted backup (`litunes service backup-encryption on`)."*
+
+> **Implemented 2026-12-11 (deviation from the plan above):** the extractor uses a single `health` category targeting `HealthDomain : Health/healthdb_secure.sqlite`, and the metadata store `HealthDomain : Health/healthdb.sqlite` is pulled by the same category through `AUXILIARY_TARGETS` instead of a separate `health-meta` category. This keeps `-c health` atomic (the main DB is useless without its metadata) and avoids a half-extracted state in the TUI/CLI.
+>
+> The exporter (`export_health`) reads `samples` / `quantity_samples` / `category_samples` / `workouts` / `objects` and writes `health.csv`, `workouts.csv` and an Apple Health `export.xml`. The HealthKit type-ID map covers the common identifiers; unknown IDs are exported with a generic identifier **and a warning** instead of being dropped (the real backup produced 59 samples, with 4 newer type IDs 182/187/188/194 that are not yet named).
+>
+> Verification: `scripts/litunes_backup.py extract ... -c health -p <password>` on the encrypted 2026-12-10 backup extracted both databases with their `-wal`/`-shm` siblings; `export_health` produced the three output files. See Note #10, §4 for the full backup-export status.
 
 ---
 

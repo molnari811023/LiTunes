@@ -2,7 +2,7 @@
 
 pkgname=litunes
 pkgver=0.1.0
-pkgrel=2
+pkgrel=3
 pkgdesc="Linux iOS device manager (TUI + CLI) over USB/usbmuxd and iCloud"
 arch=('x86_64' 'aarch64')
 url="https://github.com/molnari811023/LiTunes"
@@ -58,6 +58,8 @@ package() {
 
   install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
   install -Dm644 feature_list.md "${pkgdir}/usr/share/doc/${pkgname}/feature_list.md"
+  install -Dm644 CHANGELOG.md "${pkgdir}/usr/share/doc/${pkgname}/CHANGELOG.md"
+  install -Dm644 docs/CLI.md "${pkgdir}/usr/share/doc/${pkgname}/CLI.md"
   install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
   install -Dm644 THIRD_PARTY_LICENSES.txt "${pkgdir}/usr/share/licenses/${pkgname}/THIRD_PARTY_LICENSES.txt"
 }

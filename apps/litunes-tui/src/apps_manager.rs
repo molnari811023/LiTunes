@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Interactive 3. IPA / Apps & App Store manager for `litunes-tui`:
 //! - 0: Installed apps (filter `Removable/User/System/All`, uninstall `x`)
 //! - 1: App Documents browser (enter app/subfolder, download `d`, delete `x`, upload `u`)

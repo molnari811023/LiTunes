@@ -101,6 +101,7 @@ pub struct QrImportServer {
     pub qr_lines: Vec<String>,
     pub file_count: usize,
     cancel: Arc<Notify>,
+    download_done: Arc<Notify>,
 }
 
 impl QrImportServer {
@@ -108,12 +109,18 @@ impl QrImportServer {
     pub fn stop(&self) {
         self.cancel.notify_waiters();
     }
+
+    /// Wait until at least one file download (`/raw/<idx>` or `/download/<idx>`) completes.
+    pub async fn wait_for_download(&self) {
+        self.download_done.notified().await;
+    }
 }
 
 async fn handle_http_client(
     mut socket: tokio::net::TcpStream,
     files: &[PathBuf],
     base_url: &str,
+    download_done: &Notify,
 ) {
     let peer = socket.peer_addr().ok();
     let mut buf = [0u8; 2048];
@@ -185,6 +192,7 @@ async fn handle_http_client(
             let _ = socket.write_all(header.as_bytes()).await;
             let _ = socket.write_all(&bytes).await;
             let _ = socket.flush().await;
+            download_done.notify_waiters();
             return;
         }
         let _ = socket
@@ -280,6 +288,8 @@ pub async fn start_qr_import_server(
     let qr_lines = render_qr_halfblocks(&url)?;
     let cancel = Arc::new(Notify::new());
     let cancel_bg = cancel.clone();
+    let download_done = Arc::new(Notify::new());
+    let download_bg = download_done.clone();
     let files_arc = Arc::new(files);
     let file_count = files_arc.len();
 
@@ -291,8 +301,9 @@ pub async fn start_qr_import_server(
                     let Ok((socket, _)) = accepted else { break };
                     let files_req = files_arc.clone();
                     let url_req = base_url.clone();
+                    let done_req = download_bg.clone();
                     tokio::spawn(async move {
-                        handle_http_client(socket, &files_req, &url_req).await;
+                        handle_http_client(socket, &files_req, &url_req, &done_req).await;
                     });
                 }
             }
@@ -305,6 +316,7 @@ pub async fn start_qr_import_server(
         qr_lines,
         file_count,
         cancel,
+        download_done,
     })
 }
 

@@ -5,11 +5,12 @@ use clap::{Parser, Subcommand, ValueEnum};
 use litunes_apps::AppFilter;
 use litunes_core::{JsonEnvelope, list_devices, navigation_tree, read_device_summary};
 use serde::Serialize;
+use std::io::Write;
 
 #[derive(Parser)]
 #[command(name = "litunes", version, about = "LiTunes Rust Engine & JSON API")]
 struct Cli {
-    /// Target device UDID (defaults to first connected iPhone).
+    /// Target device UDID (defaults to first connected iOS device).
     #[arg(long, global = true)]
     device: Option<String>,
     /// Emit machine-readable JSON on stdout.
@@ -98,7 +99,24 @@ impl From<CliMediaKind> for litunes_media::MediaKind {
 enum MediaCommand {
     /// List supported media categories and capabilities.
     Categories,
-    /// List media items of the selected category on the iPhone.
+    /// Prepare a never-synced iOS device for media sync (write the library identity and the first ATC session).
+    Init {
+        /// Only inspect the phone and print the plan; write nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Confirm writing to the phone (required unless --dry-run).
+        #[arg(long)]
+        yes: bool,
+        #[arg(long, default_value = "litunes")]
+        host_name: String,
+    },
+    /// Verify a media category against the phone's catalogue (row, file, size, cover).
+    Verify {
+        /// Category to check; defaults to music.
+        #[arg(value_enum)]
+        category: Option<CliMediaKind>,
+    },
+    /// List media items of the selected category on the device.
     List {
         #[arg(value_enum)]
         kind: CliMediaKind,
@@ -120,6 +138,9 @@ enum MediaCommand {
         album: Option<String>,
         #[arg(long)]
         artist: Option<String>,
+        /// Skip the read-back verification after the upload.
+        #[arg(long)]
+        no_verify: bool,
         #[arg(long, default_value = "litunes")]
         host_name: String,
     },
@@ -137,7 +158,7 @@ enum MediaCommand {
         #[command(subcommand)]
         action: AppDocsCommand,
     },
-    /// Mount all playable & browsable iPhone media (Music, Audiobooks, Podcasts, Movies, Ringtones, Books, Camera, SyncedPhotos, VoiceMemos) via ifuse, or export with embedded cover art.
+    /// Mount all playable & browsable iPhone media (Music, Audiobooks, Podcasts, Movies, Ringtones, Books, Camera, SyncedPhotos) via ifuse, or export with embedded cover art. Voice Memos are backup-only: use `service backup-extract -c voicememos`.
     Mount {
         #[arg(long, default_value = "/tmp/iphone-afc")]
         afc_mount: std::path::PathBuf,
@@ -229,6 +250,12 @@ enum MediaCommand {
         /// Port to bind (defaults to 8080, falls back to any free port if busy).
         #[arg(long, default_value_t = 8080)]
         port: u16,
+        /// Stop the HTTP server automatically after serving the first file download.
+        #[arg(long)]
+        once: bool,
+        /// Print URL/QR/JSON metadata and exit immediately without waiting for connections.
+        #[arg(long)]
+        no_wait: bool,
         /// Local image/video files to share.
         #[arg(required = true)]
         files: Vec<std::path::PathBuf>,
@@ -399,17 +426,18 @@ enum ServiceCommand {
     BackupExtract {
         backup_dir: std::path::PathBuf,
         output_dir: std::path::PathBuf,
+        /// Category to extract: all, messages, contacts, contacts-images, calls, voicememos, notes, whatsapp, safari-bookmarks, safari-history, safari-tabs, calendar, health, journal, books-annotations, shortcuts, maps
         #[arg(short, long)]
         category: Option<String>,
         #[arg(short, long)]
         password: Option<String>,
     },
-    /// Export contacts/messages/calls/notes from an extracted backup.
+    /// Export a category from an extracted backup (VCF/CSV/JSON/TXT/ICS/XML).
     BackupExport {
-        #[arg(default_value = "all")]
-        kind: String,
         extracted_dir: std::path::PathBuf,
         output_dir: std::path::PathBuf,
+        #[arg(short, long, default_value = "all")]
+        kind: String,
     },
     /// Detect Normal / Recovery / DFU mode + marketing device name.
     FirmwareStatus,
@@ -437,9 +465,9 @@ enum ServiceCommand {
         #[arg(allow_hyphen_values = true)]
         lon: f64,
     },
-    /// Pair this host with the connected iPhone via Lockdown.
+    /// Pair this host with the connected iOS device via Lockdown.
     Pair,
-    /// Unpair this host from the connected iPhone (requires --yes).
+    /// Unpair this host from the connected iOS device (requires --yes).
     Unpair {
         #[arg(long)]
         yes: bool,
@@ -509,7 +537,7 @@ enum AppsCommand {
         #[arg(long = "type", value_enum, default_value_t = CliAppFilter::Removable)]
         filter: CliAppFilter,
     },
-    /// Install or upgrade a local .ipa file on the iPhone.
+    /// Install or upgrade a local .ipa file on the iOS device.
     Install {
         ipa_path: std::path::PathBuf,
         #[arg(long)]
@@ -692,18 +720,177 @@ enum IcloudCommand {
     },
 }
 
-fn print_out<T: Serialize + std::fmt::Debug>(schema: &'static str, data: &T, json: bool) -> Result<()> {
+fn exit_after_output(code: i32) -> ! {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    std::process::exit(code)
+}
+
+fn format_human_scalar(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::Null => "—".to_string(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::String(s) => s.clone(),
+        _ => v.to_string(),
+    }
+}
+
+fn format_human_value(val: &serde_json::Value, indent: usize) -> String {
+    let pad = " ".repeat(indent);
+    match val {
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::String(_) => format!("{pad}{}", format_human_scalar(val)),
+        serde_json::Value::Array(arr) => {
+            if arr.is_empty() {
+                return format!("{pad}(empty)");
+            }
+            let mut lines = Vec::new();
+            for item in arr {
+                match item {
+                    serde_json::Value::Object(map) => {
+                        let mut first = true;
+                        for (k, v) in map {
+                            let prefix = if first {
+                                first = false;
+                                format!("{pad}- ")
+                            } else {
+                                format!("{pad}  ")
+                            };
+                            match v {
+                                serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
+                                    lines.push(format!("{prefix}{k}:"));
+                                    lines.push(format_human_value(v, indent + 4));
+                                }
+                                _ => lines.push(format!("{prefix}{k}: {}", format_human_scalar(v))),
+                            }
+                        }
+                        if first {
+                            lines.push(format!("{pad}- {{}}"));
+                        }
+                    }
+                    serde_json::Value::Array(_) => {
+                        lines.push(format!("{pad}-"));
+                        lines.push(format_human_value(item, indent + 2));
+                    }
+                    _ => lines.push(format!("{pad}- {}", format_human_scalar(item))),
+                }
+            }
+            lines.join("\n")
+        }
+        serde_json::Value::Object(map) => {
+            if map.is_empty() {
+                return format!("{pad}(empty)");
+            }
+            let mut lines = Vec::new();
+            for (k, v) in map {
+                match v {
+                    serde_json::Value::Array(arr)
+                        if arr.iter().all(|x| !x.is_object() && !x.is_array()) && arr.len() <= 6 =>
+                    {
+                        if arr.is_empty() {
+                            lines.push(format!("{pad}{k}: []"));
+                        } else {
+                            let joined: Vec<String> = arr.iter().map(format_human_scalar).collect();
+                            lines.push(format!("{pad}{k}: {}", joined.join(", ")));
+                        }
+                    }
+                    serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
+                        lines.push(format!("{pad}{k}:"));
+                        lines.push(format_human_value(v, indent + 2));
+                    }
+                    _ => lines.push(format!("{pad}{k}: {}", format_human_scalar(v))),
+                }
+            }
+            lines.join("\n")
+        }
+    }
+}
+
+fn classify_error_code(err: &anyhow::Error) -> &'static str {
+    let msg = format!("{err:#}").to_lowercase();
+    if msg.contains("no ios device") || msg.contains("no device connected") || msg.contains("usbmuxd") {
+        "device_not_found"
+    } else if msg.contains("pair") || msg.contains("trust") {
+        "pairing_required"
+    } else if msg.contains("locked") || msg.contains("passcode") {
+        "device_locked"
+    } else if msg.contains("not found") || msg.contains("no such file") {
+        "not_found"
+    } else if msg.contains("permission denied") {
+        "permission_denied"
+    } else if msg.contains("--yes") || msg.contains("refusing") {
+        "confirmation_required"
+    } else {
+        "command_failed"
+    }
+}
+
+fn print_out<T: Serialize + std::fmt::Debug>(
+    schema: &'static str,
+    data: &T,
+    json: bool,
+) -> Result<()> {
     if json {
-        println!("{}", serde_json::to_string_pretty(&JsonEnvelope::ok(schema, data))?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&JsonEnvelope::ok(schema, data))?
+        );
+    } else if let Ok(val) = serde_json::to_value(data) {
+        println!("{}", format_human_value(&val, 0));
     } else {
         println!("{data:#?}");
     }
     Ok(())
 }
 
+fn print_icloud_out(
+    schema: &'static str,
+    rep: &litunes_icloud::IcloudCommandOutput,
+    json: bool,
+) -> Result<()> {
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&rep.output) {
+        print_out(schema, &val, json)
+    } else if json {
+        print_out(schema, rep, true)
+    } else {
+        if !rep.output.is_empty() {
+            println!("{}", rep.output);
+        }
+        Ok(())
+    }
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() {
     let cli = Cli::parse();
+    let json = cli.json;
+    if let Err(err) = run(cli).await {
+        if json {
+            let payload = serde_json::json!({
+                "schema": "litunes.error",
+                "ok": false,
+                "error": {
+                    "code": classify_error_code(&err),
+                    "message": err.to_string(),
+                    "details": format!("{err:#}"),
+                }
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload).unwrap_or_default()
+            );
+            let _ = std::io::stdout().flush();
+        } else {
+            eprintln!("Error: {err:#}");
+        }
+        std::process::exit(1);
+    }
+}
+
+async fn run(cli: Cli) -> Result<()> {
     let udid = cli.device.as_deref();
     match cli.command {
         Command::Ui {
@@ -723,6 +910,32 @@ async fn main() -> Result<()> {
             }
         },
         Command::Media { action } => match action {
+            MediaCommand::Init {
+                dry_run,
+                yes,
+                host_name,
+            } => {
+                let plan = litunes_media::plan_init(udid, &host_name).await?;
+                if dry_run || plan.readiness == litunes_media::InitReadiness::AlreadyInitialised {
+                    print_out("litunes.media.init.plan", &plan, cli.json)?;
+                } else {
+                    anyhow::ensure!(
+                        yes,
+                        "pass --yes to write to the phone (or --dry-run to only show the plan)"
+                    );
+                    let rep = litunes_media::run_init(udid, &plan).await?;
+                    print_out("litunes.media.init", &rep, cli.json)?;
+                }
+            }
+            MediaCommand::Verify { category } => {
+                let kind: litunes_media::MediaKind =
+                    category.unwrap_or(CliMediaKind::Music).into();
+                let rep = litunes_media::audit_media_category(udid, kind).await?;
+                print_out("litunes.media.verify", &rep, cli.json)?;
+                if !rep.all_ok {
+                    exit_after_output(3);
+                }
+            }
             MediaCommand::Categories => {
                 let cats = litunes_media::supported_categories();
                 print_out("litunes.media.categories", &cats, cli.json)?;
@@ -787,15 +1000,20 @@ async fn main() -> Result<()> {
                 files,
                 album,
                 artist,
+                no_verify,
                 host_name,
             } => {
                 let refs: Vec<&std::path::Path> = files.iter().map(|p| p.as_path()).collect();
                 match kind {
                     CliMediaKind::Book => {
                         let (_dev, provider) = litunes_core::connect_provider(udid).await?;
-                        let trace_dir = std::env::temp_dir().join(format!("litunes-books-{}", std::process::id()));
+                        let trace_dir = std::env::temp_dir()
+                            .join(format!("litunes-books-{}", std::process::id()));
                         let _ = std::fs::create_dir_all(&trace_dir);
-                        let rep = litunes_media::books::add_books(&*provider, &refs, &host_name, &trace_dir).await?;
+                        let rep = litunes_media::books::add_books(
+                            &*provider, &refs, &host_name, &trace_dir,
+                        )
+                        .await?;
                         let _ = std::fs::remove_dir_all(&trace_dir);
                         #[derive(Debug, Serialize)]
                         struct BooksAddOut {
@@ -813,9 +1031,13 @@ async fn main() -> Result<()> {
                     CliMediaKind::Photo => {
                         let (_dev, provider) = litunes_core::connect_provider(udid).await?;
                         let album_name = album.as_deref().unwrap_or("LiTunes");
-                        let trace_dir = std::env::temp_dir().join(format!("litunes-photos-{}", std::process::id()));
+                        let trace_dir = std::env::temp_dir()
+                            .join(format!("litunes-photos-{}", std::process::id()));
                         let _ = std::fs::create_dir_all(&trace_dir);
-                        let rep = litunes_media::photos_sync::add_photos(&*provider, album_name, &refs, &host_name, &trace_dir).await?;
+                        let rep = litunes_media::photos_sync::add_photos(
+                            &*provider, album_name, &refs, &host_name, &trace_dir,
+                        )
+                        .await?;
                         let _ = std::fs::remove_dir_all(&trace_dir);
                         #[derive(Debug, Serialize)]
                         struct PhotosAddOut {
@@ -831,7 +1053,9 @@ async fn main() -> Result<()> {
                         print_out("litunes.media.photo.add", &out_rep, cli.json)?;
                     }
                     CliMediaKind::Camera => {
-                        anyhow::bail!("Camera Roll (/DCIM) does not support USB add; use Photo synced albums instead");
+                        anyhow::bail!(
+                            "Camera Roll (/DCIM) does not support USB add; use Photo synced albums instead"
+                        );
                     }
                     _ => {
                         let mk = match kind {
@@ -842,16 +1066,20 @@ async fn main() -> Result<()> {
                             CliMediaKind::Ringtone => litunes_media::MediaKind::Ringtone,
                             _ => unreachable!(),
                         };
-                        let rep = litunes_media::add_media_items(
+                        let rep = litunes_media::add_media_items_with_options(
                             udid,
                             mk,
                             &refs,
                             album.as_deref(),
                             artist.as_deref(),
                             &host_name,
+                            !no_verify,
                         )
                         .await?;
                         print_out("litunes.media.add", &rep, cli.json)?;
+                        if rep.verification.as_ref().is_some_and(|v| !v.all_ok) {
+                            exit_after_output(3);
+                        }
                     }
                 }
             }
@@ -862,9 +1090,13 @@ async fn main() -> Result<()> {
             } => match kind {
                 CliMediaKind::Book => {
                     let (_dev, provider) = litunes_core::connect_provider(udid).await?;
-                    let trace_dir = std::env::temp_dir().join(format!("litunes-books-rm-{}", std::process::id()));
+                    let trace_dir = std::env::temp_dir()
+                        .join(format!("litunes-books-rm-{}", std::process::id()));
                     let _ = std::fs::create_dir_all(&trace_dir);
-                    let rep = litunes_media::books::remove_books(&*provider, &ids, &host_name, &trace_dir).await?;
+                    let rep = litunes_media::books::remove_books(
+                        &*provider, &ids, &host_name, &trace_dir,
+                    )
+                    .await?;
                     let _ = std::fs::remove_dir_all(&trace_dir);
                     #[derive(Debug, Serialize)]
                     struct BooksRmOut {
@@ -882,9 +1114,13 @@ async fn main() -> Result<()> {
                 }
                 CliMediaKind::Photo => {
                     let (_dev, provider) = litunes_core::connect_provider(udid).await?;
-                    let trace_dir = std::env::temp_dir().join(format!("litunes-photos-rm-{}", std::process::id()));
+                    let trace_dir = std::env::temp_dir()
+                        .join(format!("litunes-photos-rm-{}", std::process::id()));
                     let _ = std::fs::create_dir_all(&trace_dir);
-                    let rep = litunes_media::photos_sync::remove_photos(&*provider, &ids, &host_name, &trace_dir).await?;
+                    let rep = litunes_media::photos_sync::remove_photos(
+                        &*provider, &ids, &host_name, &trace_dir,
+                    )
+                    .await?;
                     let _ = std::fs::remove_dir_all(&trace_dir);
                     #[derive(Debug, Serialize)]
                     struct PhotosRmOut {
@@ -918,8 +1154,9 @@ async fn main() -> Result<()> {
                     let pids: Vec<i64> = ids
                         .iter()
                         .map(|s| {
-                            s.parse::<i64>()
-                                .map_err(|_| anyhow::anyhow!("expected signed 64-bit PID, got '{s}'"))
+                            s.parse::<i64>().map_err(|_| {
+                                anyhow::anyhow!("expected signed 64-bit PID, got '{s}'")
+                            })
                         })
                         .collect::<Result<Vec<_>>>()?;
                     let mk = match kind {
@@ -930,7 +1167,8 @@ async fn main() -> Result<()> {
                         CliMediaKind::Ringtone => litunes_media::MediaKind::Ringtone,
                         _ => unreachable!(),
                     };
-                    let rep = litunes_media::remove_media_items(udid, mk, &pids, &host_name).await?;
+                    let rep =
+                        litunes_media::remove_media_items(udid, mk, &pids, &host_name).await?;
                     print_out("litunes.media.remove", &rep, cli.json)?;
                 }
             },
@@ -1036,8 +1274,7 @@ async fn main() -> Result<()> {
                             artist,
                         }]
                     };
-                let rep =
-                    litunes_media::execute_smart_send(udid, &assignments, &host_name).await?;
+                let rep = litunes_media::execute_smart_send(udid, &assignments, &host_name).await?;
                 print_out("litunes.media.smart_send", &rep, cli.json)?;
             }
             MediaCommand::Browse {
@@ -1060,7 +1297,8 @@ async fn main() -> Result<()> {
                     print_out("litunes.media.app_docs.apps", &apps, cli.json)?;
                 }
                 AppDocsCommand::Ls { bundle_id, dir } => {
-                    let ls = litunes_media::list_app_documents(udid, &bundle_id, dir.as_deref()).await?;
+                    let ls =
+                        litunes_media::list_app_documents(udid, &bundle_id, dir.as_deref()).await?;
                     print_out("litunes.media.app_docs.ls", &ls, cli.json)?;
                 }
                 AppDocsCommand::Push {
@@ -1156,8 +1394,8 @@ async fn main() -> Result<()> {
                     track_pids,
                     host_name,
                 } => {
-                    let rep =
-                        litunes_media::create_playlist(udid, &name, &track_pids, &host_name).await?;
+                    let rep = litunes_media::create_playlist(udid, &name, &track_pids, &host_name)
+                        .await?;
                     print_out("litunes.media.playlist.create", &rep, cli.json)?;
                 }
                 PlaylistCommand::Update {
@@ -1176,15 +1414,51 @@ async fn main() -> Result<()> {
                     print_out("litunes.media.playlist.delete", &rep, cli.json)?;
                 }
             },
-            MediaCommand::QrImport { port, files } => {
+            MediaCommand::QrImport {
+                port,
+                once,
+                no_wait,
+                files,
+            } => {
                 let srv = litunes_media::start_qr_import_server(files, port).await?;
-                println!("Camera Roll QR Import ({} file(s))", srv.file_count);
-                println!("URL: {}", srv.url);
-                println!("Scan with iPhone Camera (Ctrl+C to stop):\n");
-                for line in &srv.qr_lines {
-                    println!("\x1b[30;47m{line}\x1b[0m");
+                if cli.json {
+                    let meta = serde_json::json!({
+                        "url": srv.url,
+                        "port": srv.port,
+                        "file_count": srv.file_count,
+                        "once": once,
+                        "no_wait": no_wait,
+                        "qr_lines": srv.qr_lines,
+                    });
+                    print_out("litunes.media.qr_import", &meta, true)?;
+                    let _ = std::io::stdout().flush();
+                } else {
+                    println!("Camera Roll QR Import ({} file(s))", srv.file_count);
+                    println!("URL: {}", srv.url);
+                    if !no_wait {
+                        println!(
+                            "Scan with iPhone Camera ({}):\n",
+                            if once {
+                                "exits after first download, or Ctrl+C"
+                            } else {
+                                "Ctrl+C to stop"
+                            }
+                        );
+                    }
+                    for line in &srv.qr_lines {
+                        println!("\x1b[30;47m{line}\x1b[0m");
+                    }
                 }
-                tokio::signal::ctrl_c().await?;
+                if !no_wait {
+                    if once {
+                        tokio::select! {
+                            _ = srv.wait_for_download() => {}
+                            _ = tokio::signal::ctrl_c() => {}
+                        }
+                    } else {
+                        tokio::signal::ctrl_c().await?;
+                    }
+                }
                 srv.stop();
             }
         },
@@ -1227,8 +1501,7 @@ async fn main() -> Result<()> {
                 print_out("litunes.service.crashlogs", &rep, cli.json)?;
             }
             ServiceCommand::Syslog { lines, filter } => {
-                let snap =
-                    litunes_service::capture_syslog(udid, lines, filter.as_deref()).await?;
+                let snap = litunes_service::capture_syslog(udid, lines, filter.as_deref()).await?;
                 print_out("litunes.service.syslog", &snap, cli.json)?;
             }
             ServiceCommand::Speedtest { mb } => {
@@ -1350,7 +1623,9 @@ async fn main() -> Result<()> {
                 let enable = match state.to_ascii_lowercase().as_str() {
                     "on" | "enable" | "true" | "1" => true,
                     "off" | "disable" | "false" | "0" => false,
-                    _ => anyhow::bail!("Invalid encryption state '{state}': expected 'on' or 'off'"),
+                    _ => {
+                        anyhow::bail!("Invalid encryption state '{state}': expected 'on' or 'off'")
+                    }
                 };
                 let rep = litunes_service::backup_encryption(
                     udid,
@@ -1398,7 +1673,11 @@ async fn main() -> Result<()> {
                     struct WifiSyncStatus {
                         enabled: bool,
                     }
-                    print_out("litunes.service.wifi_sync", &WifiSyncStatus { enabled }, cli.json)?;
+                    print_out(
+                        "litunes.service.wifi_sync",
+                        &WifiSyncStatus { enabled },
+                        cli.json,
+                    )?;
                 }
             },
         },
@@ -1483,7 +1762,7 @@ async fn main() -> Result<()> {
             }
             IcloudCommand::Logout => {
                 let rep = litunes_icloud::run_subcommand(None, "logout", &[]).await?;
-                print_out("litunes.icloud.logout", &rep, cli.json)?;
+                print_icloud_out("litunes.icloud.logout", &rep, cli.json)?;
             }
             IcloudCommand::Storage { apple_id } => {
                 let st = litunes_icloud::storage_info(apple_id.as_deref()).await?;
@@ -1496,17 +1775,16 @@ async fn main() -> Result<()> {
                     &["--json".to_string()],
                 )
                 .await?;
-                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&rep.output) {
-                    print_out("litunes.icloud.devices", &val, cli.json)?;
-                } else {
-                    print_out("litunes.icloud.devices", &rep, cli.json)?;
-                }
+                print_icloud_out("litunes.icloud.devices", &rep, cli.json)?;
             }
             IcloudCommand::DriveLs { apple_id, path } => {
+                let mut args = vec![path];
+                if cli.json {
+                    args.push("--json".to_string());
+                }
                 let rep =
-                    litunes_icloud::run_subcommand(apple_id.as_deref(), "drive-ls", &[path])
-                        .await?;
-                print_out("litunes.icloud.drive_ls", &rep, cli.json)?;
+                    litunes_icloud::run_subcommand(apple_id.as_deref(), "drive-ls", &args).await?;
+                print_icloud_out("litunes.icloud.drive_ls", &rep, cli.json)?;
             }
             IcloudCommand::DrivePull {
                 apple_id,
@@ -1519,7 +1797,7 @@ async fn main() -> Result<()> {
                     &[remote_path, output.display().to_string()],
                 )
                 .await?;
-                print_out("litunes.icloud.drive_pull", &rep, cli.json)?;
+                print_icloud_out("litunes.icloud.drive_pull", &rep, cli.json)?;
             }
             IcloudCommand::DrivePush {
                 apple_id,
@@ -1532,16 +1810,16 @@ async fn main() -> Result<()> {
                     &["--dir".into(), remote_dir, local_file.display().to_string()],
                 )
                 .await?;
-                print_out("litunes.icloud.drive_push", &rep, cli.json)?;
+                print_icloud_out("litunes.icloud.drive_push", &rep, cli.json)?;
             }
             IcloudCommand::Photos { apple_id, limit } => {
-                let rep = litunes_icloud::run_subcommand(
-                    apple_id.as_deref(),
-                    "photos",
-                    &["-n".to_string(), limit.to_string()],
-                )
-                .await?;
-                print_out("litunes.icloud.photos", &rep, cli.json)?;
+                let mut args = vec!["-n".to_string(), limit.to_string()];
+                if cli.json {
+                    args.push("--json".to_string());
+                }
+                let rep =
+                    litunes_icloud::run_subcommand(apple_id.as_deref(), "photos", &args).await?;
+                print_icloud_out("litunes.icloud.photos", &rep, cli.json)?;
             }
             IcloudCommand::PhotosPull {
                 apple_id,
@@ -1558,7 +1836,7 @@ async fn main() -> Result<()> {
                     ],
                 )
                 .await?;
-                print_out("litunes.icloud.photos_pull", &rep, cli.json)?;
+                print_icloud_out("litunes.icloud.photos_pull", &rep, cli.json)?;
             }
             IcloudCommand::Contacts { apple_id, vcf } => {
                 let mut args = Vec::new();
@@ -1568,7 +1846,7 @@ async fn main() -> Result<()> {
                 }
                 let rep =
                     litunes_icloud::run_subcommand(apple_id.as_deref(), "contacts", &args).await?;
-                print_out("litunes.icloud.contacts", &rep, cli.json)?;
+                print_icloud_out("litunes.icloud.contacts", &rep, cli.json)?;
             }
             IcloudCommand::Calendar { apple_id, days } => {
                 let rep = litunes_icloud::run_subcommand(
@@ -1577,12 +1855,12 @@ async fn main() -> Result<()> {
                     &["--days".to_string(), days.to_string()],
                 )
                 .await?;
-                print_out("litunes.icloud.calendar", &rep, cli.json)?;
+                print_icloud_out("litunes.icloud.calendar", &rep, cli.json)?;
             }
             IcloudCommand::Reminders { apple_id } => {
                 let rep =
                     litunes_icloud::run_subcommand(apple_id.as_deref(), "reminders", &[]).await?;
-                print_out("litunes.icloud.reminders", &rep, cli.json)?;
+                print_icloud_out("litunes.icloud.reminders", &rep, cli.json)?;
             }
             IcloudCommand::ReverseGeocode { lat, lon } => {
                 let addr = litunes_icloud::reverse_geocode(lat, lon).await?;
@@ -1619,7 +1897,8 @@ async fn main() -> Result<()> {
                 index,
                 yes,
             } => {
-                let rep = litunes_icloud::play_findmy_sound(apple_id.as_deref(), index, yes).await?;
+                let rep =
+                    litunes_icloud::play_findmy_sound(apple_id.as_deref(), index, yes).await?;
                 print_out("litunes.icloud.play_sound", &rep, cli.json)?;
             }
             IcloudCommand::Run {
@@ -1629,9 +1908,150 @@ async fn main() -> Result<()> {
             } => {
                 let rep =
                     litunes_icloud::run_subcommand(apple_id.as_deref(), &subcommand, &args).await?;
-                print_out("litunes.icloud.run", &rep, cli.json)?;
+                print_icloud_out("litunes.icloud.run", &rep, cli.json)?;
             }
         },
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Cli {
+        Cli::try_parse_from(args).expect("arguments must parse without a clap panic")
+    }
+
+    #[test]
+    fn backup_export_accepts_kind_as_option() {
+        // Regression for D1: `kind` used to be an optional positional placed
+        // before two required positionals, which made clap panic on every
+        // invocation (including `--help`).
+        let cli = parse(&[
+            "litunes",
+            "service",
+            "backup-export",
+            "/tmp/extracted",
+            "/tmp/out",
+            "--kind",
+            "contacts",
+        ]);
+        match cli.command {
+            Command::Service {
+                action:
+                    ServiceCommand::BackupExport {
+                        extracted_dir,
+                        output_dir,
+                        kind,
+                    },
+            } => {
+                assert_eq!(kind, "contacts");
+                assert_eq!(extracted_dir, std::path::PathBuf::from("/tmp/extracted"));
+                assert_eq!(output_dir, std::path::PathBuf::from("/tmp/out"));
+            }
+            _ => panic!("expected service backup-export"),
+        }
+    }
+
+    #[test]
+    fn backup_export_kind_defaults_to_all() {
+        let cli = parse(&[
+            "litunes",
+            "service",
+            "backup-export",
+            "/tmp/extracted",
+            "/tmp/out",
+        ]);
+        match cli.command {
+            Command::Service {
+                action: ServiceCommand::BackupExport { kind, .. },
+            } => assert_eq!(kind, "all"),
+            _ => panic!("expected service backup-export"),
+        }
+    }
+
+    #[test]
+    fn backup_export_short_kind_flag_works() {
+        let cli = parse(&[
+            "litunes",
+            "service",
+            "backup-export",
+            "/tmp/extracted",
+            "/tmp/out",
+            "-k",
+            "calls",
+        ]);
+        match cli.command {
+            Command::Service {
+                action: ServiceCommand::BackupExport { kind, .. },
+            } => assert_eq!(kind, "calls"),
+            _ => panic!("expected service backup-export"),
+        }
+    }
+
+    #[test]
+    fn qr_import_parses_once_and_no_wait_flags() {
+        let cli = parse(&[
+            "litunes",
+            "--json",
+            "media",
+            "qr-import",
+            "--once",
+            "--no-wait",
+            "--port",
+            "0",
+            "/tmp/a.jpg",
+        ]);
+        assert!(cli.json);
+        match cli.command {
+            Command::Media {
+                action:
+                    MediaCommand::QrImport {
+                        port,
+                        once,
+                        no_wait,
+                        files,
+                    },
+            } => {
+                assert_eq!(port, 0);
+                assert!(once);
+                assert!(no_wait);
+                assert_eq!(files, vec![std::path::PathBuf::from("/tmp/a.jpg")]);
+            }
+            _ => panic!("expected media qr-import"),
+        }
+    }
+
+    #[test]
+    fn format_human_value_renders_clean_text_without_rust_debug() {
+        let val = serde_json::json!({
+            "name": "iPhone",
+            "battery": 85,
+            "missing": null,
+            "tags": ["a", "b"],
+        });
+        let rendered = format_human_value(&val, 0);
+        assert!(rendered.contains("name: iPhone"));
+        assert!(rendered.contains("battery: 85"));
+        assert!(rendered.contains("missing: —"));
+        assert!(rendered.contains("tags: a, b"));
+        assert!(!rendered.contains("Some("));
+    }
+
+    #[test]
+    fn classify_error_code_maps_common_failures() {
+        assert_eq!(
+            classify_error_code(&anyhow::anyhow!("no iOS device connected via usbmuxd")),
+            "device_not_found"
+        );
+        assert_eq!(
+            classify_error_code(&anyhow::anyhow!("device is locked (passcode required)")),
+            "device_locked"
+        );
+        assert_eq!(
+            classify_error_code(&anyhow::anyhow!("refusing destructive action without --yes")),
+            "confirmation_required"
+        );
+    }
 }

@@ -4,13 +4,16 @@
 - **Reviewed Baseline:** `molnari811023/LiTunes` (`6158d81`, v0.1.0, MIT) + reverse-engineering notes `00`–`19`
 - **Goal:** Document concrete code issues, cross-platform (Linux + Windows) pitfalls, and licensing/architecture trade-offs before expanding the core engine and starting the GUI / `0.2.0` milestone.
 
+> **Status 2026-12-11:** The project is now licensed under **`GPL-3.0-or-later`** (`Cargo.toml`, `LICENSE`), so linking `rsplay` is license-compatible and the MIT options in §2.1 are historical. The `safe_name` bug in §1.1 is fixed (`litunes_core::sanitize_filename`, commit `246fb59`); the audit text below is kept for the historical record.
+
 ---
 
 ## 1. Concrete Code Issues & Cross-Platform Pitfalls
 
-### 1.1. Illegal Windows Filename Characters (`safe_name` Bug)
+### 1.1. Illegal Windows Filename Characters (`safe_name` Bug) — **Fixed**
 - **Location:** `crates/litunes-media/src/mount.rs` (lines 31–43), as well as filename-sanitizing helpers across export paths.
 - **Issue:** `safe_name()` currently replaces only `/` with `_`.
+- **Status:** Fixed in `246fb59` — `safe_name` now delegates to `litunes_core::sanitize_filename`, which replaces all nine disallowed characters, trims trailing dots/spaces, and protects Windows reserved device names. Kept below as historical context.
 - **Why this fails on Windows:** Windows NTFS disallows `\`, `:`, `*`, `?`, `"`, `<`, `>`, and `|`, forbids trailing periods (`.`) and spaces, and reserves device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`). Track or album titles such as `"AC/DC - Live: 1991?"` trigger `OS Error 123` (`ERROR_INVALID_NAME`) during export or mount operations on Windows.
 - **Fix:** Replace all nine disallowed characters with `_`, strip trailing `.` and whitespace, and prefix reserved device names with `_` (portable across both Linux and Windows).
 
@@ -48,8 +51,10 @@
 
 ## 2. Architecture & Strategic Decisions
 
-### 2.1. License Decision: `MIT` vs. `GPL-3.0` for AirPlay (`rsplay`)
-`LiTunes` is currently licensed under **MIT** (`LICENSE` and `Cargo.toml`), whereas pure-Rust AirPlay candidates carry copyleft licenses:
+### 2.1. License Decision: `MIT` vs. `GPL-3.0` for AirPlay (`rsplay`) — **Resolved**
+> **Resolved 2026-12-11:** `LiTunes` is now **`GPL-3.0-or-later`** (`Cargo.toml`, `LICENSE`), so `rsplay` (GPL-3.0-or-later) can be linked directly and the crate is vendored under `vendor/rsplay`. The MIT analysis below is historical.
+
+`LiTunes` was licensed under **MIT** at audit time (`LICENSE` and `Cargo.toml`), whereas pure-Rust AirPlay candidates carry copyleft licenses:
 - **`iDescriptor/rsplay`:** **`GPL-3.0-or-later`** (no leaked `airport.key`, supports H.264/HEVC + audio, modern PIN-less handshake).
 - **`metaneutrons/shairplay-rust`:** **`LGPL-3.0-or-later`** (includes an embedded `airport.key` and video support is still WIP).
 
@@ -105,5 +110,5 @@ Live testing (Note #19, Sections 6.4 and 6.7) confirmed that on modern iOS (17+ 
 - [ ] Dashboard fields: `DeviceClass`, `ActivationState`, `HardwarePlatform` → CPU lookup, two-step jailbreak check (`afc2` + `../../../..//bin`), `DeveloperModeStatus` + `amfi.lockdown` (`{"action": 0}`) (Notes #18 & #19)
 - [ ] Camera Roll photo/video import (local HTTP server + QR code + Apple Shortcut, Note #19, Section 6.8)
 - [ ] Port `conky-nextgen` utilities: `IPHONE_MODELS` table through `iPhone 17 Air`, USB 2.0 vs. 3.2 speed + MFi fast-charge status, and App Documents `.Trash` / `.Trashes` cleanup (Note #19, Section 7)
-- [ ] Code cleanup: Windows-safe filenames in `safe_name()`, remove hardcoded `/home/molnar`, `/tmp/`, and `conky-nextgen` paths, replace 12 `.unwrap()` calls, move `.pkg.tar.zst` files out of Git history
-- [ ] Decide AirPlay (`rsplay`) licensing approach (separate `GPL-3.0` helper binary vs. `GPL-3.0-or-later` re-license) and test `rsplay` built from source on Linux
+- [x] Code cleanup: Windows-safe filenames in `safe_name()`, resolve script paths, and vendor `rsplay` under `vendor/rsplay` (no external path dependency); replace production `.unwrap()` calls
+- [x] Decide AirPlay (`rsplay`) licensing approach — resolved as `GPL-3.0-or-later` (see §2.1)

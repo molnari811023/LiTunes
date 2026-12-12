@@ -2,6 +2,7 @@
 //! with a dynamic sidebar driven by `litunes-core` and live async backend loaders.
 
 mod apps_manager;
+mod log;
 mod media_manager;
 mod service_icloud_manager;
 
@@ -19,9 +20,8 @@ use service_icloud_manager::{
 };
 use apps_manager::{
     AppsAsyncMsg, AppsManagerState, AppsModal, InputPromptKind, render_apps_pane, spawn_doc_delete,
-    spawn_doc_download, spawn_doc_upload, spawn_install_ipa, spawn_load_docs,
-    spawn_load_installed, spawn_load_purchases, spawn_load_sharing_apps, spawn_store_auth_info,
-    spawn_store_download, spawn_store_search, spawn_uninstall,
+    spawn_doc_upload, spawn_install_ipa, spawn_load_installed, spawn_load_purchases,
+    spawn_store_auth_info, spawn_store_download, spawn_store_search, spawn_uninstall,
 };
 use media_manager::{
     MediaAsyncMsg, MediaManagerState, MediaModal, MediaViewPane, PhoneLevel, render_media_pane,
@@ -30,7 +30,7 @@ use media_manager::{
 };
 use clap::Parser;
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEventKind},
+    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -55,13 +55,16 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Tabs, Wrap},
 };
-use std::{io, time::Duration};
+use std::{
+    io,
+    time::{Duration, Instant},
+};
 use tokio::sync::mpsc;
 
 #[derive(Parser)]
 #[command(name = "litunes-tui", version, about = "LiTunes interactive TUI")]
 struct Args {
-    /// Target device UDID (defaults to first connected iPhone).
+    /// Target device UDID (defaults to first connected iOS device).
     #[arg(long)]
     device: Option<String>,
 }
@@ -91,6 +94,15 @@ struct AppState {
     apps_idx: usize,
     loading: bool,
     status: String,
+    log: log::LogBuffer,
+    progress: Option<log::ProgressUpdate>,
+    /// The last progress stays visible briefly after a task finishes.
+    progress_hide_at: Option<Instant>,
+    log_hidden: bool,
+    log_full: bool,
+    log_follow: bool,
+    log_scroll: usize,
+    log_filter: log::Level,
     device: Option<DeviceSummary>,
     device_err: Option<String>,
     battery: Option<BatteryInfo>,
@@ -127,6 +139,14 @@ impl AppState {
             apps_idx: 0,
             loading: true,
             status: "Loading device info...".into(),
+            log: log::LogBuffer::new(log::DEFAULT_CAPACITY),
+            progress: None,
+            progress_hide_at: None,
+            log_hidden: false,
+            log_full: false,
+            log_follow: true,
+            log_scroll: 0,
+            log_filter: log::Level::Debug,
             device: None,
             device_err: None,
             battery: None,
@@ -198,6 +218,69 @@ impl AppState {
         }
         let next = (self.apps_idx as isize + delta).rem_euclid(self.apps.len() as isize);
         self.apps_idx = next as usize;
+    }
+
+    /// `true` while a modal owns the keyboard for free-text input, so the log
+    /// toggle keys must not steal printable characters (e.g. the backtick).
+    fn text_input_active(&self) -> bool {
+        if self.service_mgr.danger_modal.is_some()
+            || self.service_mgr.backup_password_prompt.is_some()
+            || self.service_mgr.firmware_model_prompt.is_some()
+            || self.icloud_mgr.upload_target_modal.is_some()
+            || matches!(self.media_mgr.modal, MediaModal::PlaylistEdit { .. })
+            || matches!(self.apps_mgr.modal, AppsModal::InputPrompt { .. })
+        {
+            return true;
+        }
+        matches!(
+            self.media_mgr.modal,
+            MediaModal::SmartSend {
+                editing_field: Some(_),
+                ..
+            }
+        )
+    }
+
+    fn open_full_log(&mut self) {
+        self.log_full = true;
+        self.log_follow = true;
+        self.log_scroll = 0;
+    }
+
+    fn scroll_log_up(&mut self, lines: usize) {
+        self.log_follow = false;
+        // The renderer clamps this to the real maximum; keeping a sane upper
+        // bound here avoids unbounded growth while a key is held down.
+        self.log_scroll = (self.log_scroll + lines).min(self.log.len());
+    }
+
+    fn scroll_log_down(&mut self, lines: usize) {
+        self.log_scroll = self.log_scroll.saturating_sub(lines);
+        if self.log_scroll == 0 {
+            self.log_follow = true;
+        }
+    }
+
+    fn apply_log_event(&mut self, event: log::LogEvent) {
+        match event {
+            log::LogEvent::Line(line) => {
+                let opened_on_error = line.level == log::Level::Error;
+                self.log.push(line);
+                if opened_on_error && !self.log_full {
+                    self.open_full_log();
+                }
+            }
+            log::LogEvent::Progress(Some(update)) => {
+                self.progress = Some(update);
+                self.progress_hide_at = None;
+            }
+            log::LogEvent::Progress(None) => {
+                // Let a completed bar linger for a moment instead of blinking.
+                if self.progress.is_some() {
+                    self.progress_hide_at = Some(Instant::now() + Duration::from_millis(1200));
+                }
+            }
+        }
     }
 }
 
@@ -285,7 +368,11 @@ fn render_header(f: &mut Frame<'_>, area: Rect, app: &AppState) {
         .collect();
     let tabs = Tabs::new(titles)
         .select(app.section.index())
-        .block(Block::default().borders(Borders::ALL).title(" LiTunes "))
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" LiTunes  ·  0-4/Tab: tab  ·  q: kilépés  ·  F12/Ctrl+L: log  ·  `: sáv "),
+        )
         .style(Style::default().fg(Color::Gray))
         .highlight_style(
             Style::default()
@@ -507,7 +594,7 @@ fn render_home(f: &mut Frame<'_>, area: Rect, app: &AppState) {
     let mut lines = Vec::new();
     if let Some(err) = &app.device_err {
         lines.push(Line::from(Span::styled(
-            format!("No iPhone connected: {err}"),
+            format!("No iOS device connected: {err}"),
             Style::default().fg(Color::Red),
         )));
     } else if let Some(dev) = &app.device {
@@ -582,6 +669,7 @@ fn render_home(f: &mut Frame<'_>, area: Rect, app: &AppState) {
     f.render_widget(p, area);
 }
 
+#[allow(dead_code)]
 fn render_media(f: &mut Frame<'_>, area: Rect, app: &AppState) {
     let label = app
         .section
@@ -702,6 +790,7 @@ fn render_media(f: &mut Frame<'_>, area: Rect, app: &AppState) {
     f.render_widget(p, area);
 }
 
+#[allow(dead_code)]
 fn render_grouped_lines(lines: &mut Vec<Line<'_>>, listing: Option<&GroupedMediaListing>) {
     match listing {
         Some(l) if l.groups.is_empty() => {
@@ -738,6 +827,7 @@ fn render_grouped_lines(lines: &mut Vec<Line<'_>>, listing: Option<&GroupedMedia
     }
 }
 
+#[allow(dead_code)]
 fn render_service(f: &mut Frame<'_>, area: Rect, app: &AppState) {
     let active = app
         .section
@@ -775,6 +865,7 @@ fn render_service(f: &mut Frame<'_>, area: Rect, app: &AppState) {
     f.render_widget(p, area);
 }
 
+#[allow(dead_code)]
 fn render_apps(f: &mut Frame<'_>, area: Rect, app: &AppState) {
     if let Some(err) = &app.apps_err {
         let p = Paragraph::new(err.as_str())
@@ -812,6 +903,7 @@ fn render_apps(f: &mut Frame<'_>, area: Rect, app: &AppState) {
     f.render_stateful_widget(list, area, &mut state);
 }
 
+#[allow(dead_code)]
 fn render_icloud(f: &mut Frame<'_>, area: Rect, app: &AppState) {
     let st = litunes_icloud::status();
     let text = format!(
@@ -831,12 +923,13 @@ fn render_icloud(f: &mut Frame<'_>, area: Rect, app: &AppState) {
 }
 
 fn ui(f: &mut Frame<'_>, app: &AppState) {
+    let bar_rows = log_bar_rows(app, f.area().height);
     let root = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),
             Constraint::Min(8),
-            Constraint::Length(2),
+            Constraint::Length(bar_rows),
         ])
         .split(f.area());
 
@@ -867,16 +960,124 @@ fn ui(f: &mut Frame<'_>, app: &AppState) {
         }
     }
 
-    let footer = Paragraph::new(format!(
-        " 0-4 / Tab / ←→: Main Tab   [/]: Category   ↑↓: List   r: Refresh   q / Esc: Exit Menu  |  {}",
-        app.status
-    ))
-    .style(Style::default().fg(Color::DarkGray));
-    f.render_widget(footer, root[2]);
+    if bar_rows > 0 {
+        render_log_bar(f, root[2], app);
+    }
+
+    if app.log_full {
+        render_full_log(f, f.area(), app);
+    }
 
     if app.show_exit_menu {
         render_exit_menu(f, f.area(), app);
     }
+}
+
+/// Height of the bottom bar for the current terminal size.
+fn log_bar_rows(app: &AppState, height: u16) -> u16 {
+    if app.log_hidden || app.log_full {
+        return 0;
+    }
+    match height {
+        h if h >= 32 => 6,
+        h if h >= 26 => 5,
+        h if h >= 20 => 4,
+        h if h >= 14 => 2,
+        _ => 0,
+    }
+}
+
+fn render_progress_line(f: &mut Frame<'_>, area: Rect, app: &AppState) {
+    let line = if let Some(progress) = &app.progress {
+        let width = area.width.saturating_sub(48).clamp(6, 20) as usize;
+        let ratio = progress.ratio().unwrap_or(0.0);
+        let filled = (ratio * width as f64).round() as usize;
+        let bar = format!(
+            "{}{}",
+            "█".repeat(filled.min(width)),
+            "░".repeat(width.saturating_sub(filled))
+        );
+        let lead = match progress.percent() {
+            Some(_) => "▶",
+            None => log::spinner_frame(progress),
+        };
+        let mut spans = vec![
+            Span::styled(format!(" {lead} "), Style::default().fg(Color::Cyan)),
+            Span::styled(
+                progress.task.clone(),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+        ];
+        if let Some(pct) = progress.percent() {
+            spans.push(Span::styled(
+                format!("{pct:>3}% "),
+                Style::default().fg(Color::Green),
+            ));
+            spans.push(Span::styled(bar, Style::default().fg(Color::Green)));
+            spans.push(Span::raw(" "));
+        }
+        spans.push(Span::styled(
+            progress.phase.clone(),
+            Style::default().fg(Color::Gray),
+        ));
+        Line::from(spans)
+    } else {
+        Line::from(Span::styled(
+            format!(" {}", app.status),
+            Style::default().fg(Color::DarkGray),
+        ))
+    };
+    f.render_widget(Paragraph::new(line), area);
+}
+
+fn render_log_bar(f: &mut Frame<'_>, area: Rect, app: &AppState) {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(0)])
+        .split(area);
+    render_progress_line(f, rows[0], app);
+
+    let visible = rows[1].height as usize;
+    let lines: Vec<Line<'_>> = app
+        .log
+        .tail_filtered(app.log_filter, visible)
+        .into_iter()
+        .map(log::LogLine::render)
+        .collect();
+    f.render_widget(Paragraph::new(lines), rows[1]);
+}
+
+fn render_full_log(f: &mut Frame<'_>, area: Rect, app: &AppState) {
+    let title = format!(
+        " Teljes log — F12 / Esc: vissza · f: follow ({}) · 1/2/3: {} · PgUp/PgDn: görgetés ",
+        if app.log_follow { "be" } else { "ki" },
+        app.log_filter.badge()
+    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(title);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(1)])
+        .split(inner);
+
+    let visible = rows[0].height as usize;
+    let scroll = if app.log_follow { 0 } else { app.log_scroll };
+    let lines: Vec<Line<'_>> = app
+        .log
+        .window_filtered(app.log_filter, visible, scroll)
+        .into_iter()
+        .map(log::LogLine::render)
+        .collect();
+    f.render_widget(Paragraph::new(lines), rows[0]);
+    render_progress_line(f, rows[1], app);
 }
 
 fn render_exit_menu(f: &mut Frame<'_>, area: Rect, app: &AppState) {
@@ -934,9 +1135,10 @@ async fn main() -> Result<()> {
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut app = AppState::new(args.device.clone());
+    let mut log_rx = log::init();
     spawn_refresh(args.device.clone(), tx.clone());
 
-    let res = run_loop(&mut terminal, &mut app, &mut rx, &tx).await;
+    let res = run_loop(&mut terminal, &mut app, &mut rx, &tx, &mut log_rx).await;
 
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
@@ -949,29 +1151,73 @@ async fn run_loop(
     app: &mut AppState,
     rx: &mut mpsc::UnboundedReceiver<BackendMsg>,
     tx: &mpsc::UnboundedSender<BackendMsg>,
+    log_rx: &mut mpsc::UnboundedReceiver<log::LogEvent>,
 ) -> Result<()> {
     let (media_tx, mut media_rx) = mpsc::unbounded_channel::<MediaAsyncMsg>();
     let (apps_tx, mut apps_rx) = mpsc::unbounded_channel::<AppsAsyncMsg>();
     let (svc_tx, mut svc_rx) = mpsc::unbounded_channel::<ServiceAsyncMsg>();
     let (ic_tx, mut ic_rx) = mpsc::unbounded_channel::<IcloudAsyncMsg>();
     loop {
+        // Drain at most 50 log events per tick so a burst cannot stall the UI.
+        for _ in 0..50 {
+            match log_rx.try_recv() {
+                Ok(event) => app.apply_log_event(event),
+                Err(_) => break,
+            }
+        }
+        if let Some(hide_at) = app.progress_hide_at
+            && Instant::now() >= hide_at
+        {
+            app.progress = None;
+            app.progress_hide_at = None;
+        }
+
         while let Ok(msg) = media_rx.try_recv() {
+            if matches!(&msg, MediaAsyncMsg::SmartSendDone(_)) {
+                log::progress_clear();
+            }
             if let Some(st) = app.media_mgr.handle_async(msg, app.udid.clone(), media_tx.clone()) {
+                log::info("media", &st);
                 app.status = st;
             }
         }
         while let Ok(msg) = apps_rx.try_recv() {
+            match &msg {
+                AppsAsyncMsg::Progress(line) => {
+                    log::info("apps", line);
+                    log::progress(
+                        log::parse_progress("Install", line).unwrap_or_else(|| {
+                            log::ProgressUpdate::indeterminate("Install", line.clone())
+                        }),
+                    );
+                }
+                AppsAsyncMsg::ActionDone { .. } => log::progress_clear(),
+                _ => {}
+            }
             if let Some(st) = app.apps_mgr.handle_async(msg, app.udid.clone(), apps_tx.clone()) {
+                log::info("apps", &st);
                 app.status = st;
             }
         }
         while let Ok(msg) = svc_rx.try_recv() {
+            match &msg {
+                ServiceAsyncMsg::BackupProgress(line) => {
+                    log::info("backup", line);
+                    log::progress(log::parse_progress("Backup", line).unwrap_or_else(|| {
+                        log::ProgressUpdate::indeterminate("Backup", line.clone())
+                    }));
+                }
+                ServiceAsyncMsg::ActionText(_) => log::progress_clear(),
+                _ => {}
+            }
             if let Some(st) = app.service_mgr.handle_async(msg) {
+                log::info("service", &st);
                 app.status = st;
             }
         }
         while let Ok(msg) = ic_rx.try_recv() {
             if let Some(st) = app.icloud_mgr.handle_async(msg) {
+                log::info("icloud", &st);
                 app.status = st;
             }
         }
@@ -1113,6 +1359,47 @@ async fn run_loop(
                     },
                     _ => {}
                 }
+                continue;
+            }
+            if app.log_full {
+                match key.code {
+                    KeyCode::F(12) | KeyCode::Char('`') | KeyCode::Esc => {
+                        app.log_full = false;
+                    }
+                    KeyCode::PageUp => app.scroll_log_up(10),
+                    KeyCode::PageDown => app.scroll_log_down(10),
+                    KeyCode::Up | KeyCode::Char('k') => app.scroll_log_up(1),
+                    KeyCode::Down | KeyCode::Char('j') => app.scroll_log_down(1),
+                    KeyCode::Home => {
+                        app.log_follow = false;
+                        app.log_scroll = app.log.len();
+                    }
+                    KeyCode::End => {
+                        app.log_follow = true;
+                        app.log_scroll = 0;
+                    }
+                    KeyCode::Char('f') => {
+                        app.log_follow = !app.log_follow;
+                        if app.log_follow {
+                            app.log_scroll = 0;
+                        }
+                    }
+                    KeyCode::Char('1') => app.log_filter = log::Level::Debug,
+                    KeyCode::Char('2') => app.log_filter = log::Level::Info,
+                    KeyCode::Char('3') => app.log_filter = log::Level::Warn,
+                    _ => {}
+                }
+                continue;
+            }
+            let log_toggle = key.code == KeyCode::F(12)
+                || (key.code == KeyCode::Char('l')
+                    && key.modifiers.contains(KeyModifiers::CONTROL));
+            if log_toggle {
+                app.open_full_log();
+                continue;
+            }
+            if key.code == KeyCode::Char('`') && !app.text_input_active() {
+                app.log_hidden = !app.log_hidden;
                 continue;
             }
             if key.code == KeyCode::F(2) && !app.devices.is_empty() {
@@ -2191,7 +2478,7 @@ fn handle_service_pane_key(
             if let Some(&(label, cat_opt, exp_opt)) =
                 BACKUP_MENU_ITEMS.get(app.service_mgr.backup_idx)
             {
-                if app.service_mgr.backup_idx == 8 {
+                if app.service_mgr.backup_idx == 13 {
                     if !app.service_mgr.backup_ready {
                         app.status = "Create a backup first (row 1)!".into();
                         return true;
@@ -2204,7 +2491,7 @@ fn handle_service_pane_key(
                     });
                     return true;
                 }
-                if app.service_mgr.backup_idx == 9 {
+                if app.service_mgr.backup_idx == 14 {
                     app.service_mgr.danger_modal = Some(ServiceDangerModal {
                         kind: ServiceDangerKind::EraseDevice,
                         required_word: "ERASE",

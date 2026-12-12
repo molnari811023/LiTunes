@@ -170,14 +170,39 @@ pub struct DeviceSummary {
     pub wifi_address: Option<String>,
 }
 
-/// Map Apple `ProductType` identifier (up to iPhone 17 Air / 17 Pro Max) to marketing model name.
+/// Map Apple `ProductType` identifier (iPhone, iPad, iPod touch) to a marketing model name.
+///
+/// The table covers every identifier Apple has shipped up to the 2026 iPhone 18 /
+/// iPad Pro M5 generation. iPad identifiers include the connectivity variant
+/// (`Wi-Fi` / `Wi-Fi + Cellular`); `litunes` reads `DeviceClass` alongside this
+/// name so the dashboard works for iPads and iPods as well as iPhones.
 pub fn product_type_to_model_name(product_type: &str) -> &'static str {
-    match product_type {
-        "iPhone10,1" | "iPhone10,4" => "iPhone 8",
-        "iPhone10,2" | "iPhone10,5" => "iPhone 8 Plus",
-        "iPhone10,3" | "iPhone10,6" => "iPhone X",
+    match product_type.trim() {
+        // iPhone
+        "iPhone1,1" => "iPhone (1st gen)",
+        "iPhone1,2" => "iPhone 3G",
+        "iPhone2,1" => "iPhone 3GS",
+        "iPhone3,1" | "iPhone3,2" | "iPhone3,3" => "iPhone 4",
+        "iPhone4,1" | "iPhone4,2" | "iPhone4,3" => "iPhone 4S",
+        "iPhone5,1" | "iPhone5,2" => "iPhone 5",
+        "iPhone5,3" | "iPhone5,4" => "iPhone 5c",
+        "iPhone6,1" | "iPhone6,2" => "iPhone 5s",
+        "iPhone7,1" => "iPhone 6 Plus",
+        "iPhone7,2" => "iPhone 6",
+        "iPhone8,1" => "iPhone 6s",
+        "iPhone8,2" => "iPhone 6s Plus",
+        "iPhone8,4" => "iPhone SE (1st gen)",
+        "iPhone9,1" | "iPhone9,3" => "iPhone 7",
+        "iPhone9,2" | "iPhone9,4" => "iPhone 7 Plus",
+        "iPhone10,1" => "iPhone 8 (Global)",
+        "iPhone10,4" => "iPhone 8 (GSM)",
+        "iPhone10,2" => "iPhone 8 Plus (Global)",
+        "iPhone10,5" => "iPhone 8 Plus (GSM)",
+        "iPhone10,3" => "iPhone X (Global)",
+        "iPhone10,6" => "iPhone X (GSM)",
         "iPhone11,2" => "iPhone XS",
-        "iPhone11,4" | "iPhone11,6" => "iPhone XS Max",
+        "iPhone11,4" => "iPhone XS Max (China / Dual-SIM)",
+        "iPhone11,6" => "iPhone XS Max (Global)",
         "iPhone11,8" => "iPhone XR",
         "iPhone12,1" => "iPhone 11",
         "iPhone12,3" => "iPhone 11 Pro",
@@ -208,28 +233,187 @@ pub fn product_type_to_model_name(product_type: &str) -> &'static str {
         "iPhone18,1" => "iPhone 17 Pro",
         "iPhone18,2" => "iPhone 17 Pro Max",
         "iPhone18,3" => "iPhone 17",
-        "iPhone18,4" => "iPhone 17 Air",
+        "iPhone18,4" => "iPhone Air",
+        "iPhone18,5" => "iPhone 17e",
+        "iPhone19,2" => "iPhone 18 Pro",
+        "iPhone19,3" | "iPhone19,7" => "iPhone 18 Pro Max",
+        "iPhone19,4" => "iPhone Duo",
+
+        // iPod touch (Wi-Fi only)
+        "iPod1,1" => "iPod touch (1st gen)",
+        "iPod2,1" => "iPod touch (2nd gen)",
+        "iPod3,1" => "iPod touch (3rd gen)",
+        "iPod4,1" => "iPod touch (4th gen)",
+        "iPod5,1" => "iPod touch (5th gen)",
+        "iPod7,1" => "iPod touch (6th gen)",
+        "iPod9,1" => "iPod touch (7th gen)",
+
+        // iPad
+        "iPad1,1" => "iPad (1st gen) (Wi-Fi)",
+        "iPad1,2" => "iPad (1st gen) (Wi-Fi + 3G)",
+        "iPad2,1" => "iPad 2 (Wi-Fi)",
+        "iPad2,2" => "iPad 2 (Wi-Fi + 3G GSM)",
+        "iPad2,3" => "iPad 2 (Wi-Fi + 3G CDMA)",
+        "iPad2,4" => "iPad 2 (Wi-Fi, Rev A)",
+        "iPad3,1" => "iPad (3rd gen) (Wi-Fi)",
+        "iPad3,2" => "iPad (3rd gen) (Wi-Fi + Cellular CDMA)",
+        "iPad3,3" => "iPad (3rd gen) (Wi-Fi + Cellular GSM)",
+        "iPad3,4" => "iPad (4th gen) (Wi-Fi)",
+        "iPad3,5" => "iPad (4th gen) (Wi-Fi + Cellular GSM)",
+        "iPad3,6" => "iPad (4th gen) (Wi-Fi + Cellular Global)",
+        "iPad6,11" => "iPad (5th gen) (Wi-Fi)",
+        "iPad6,12" => "iPad (5th gen) (Wi-Fi + Cellular)",
+        "iPad7,5" => "iPad (6th gen) (Wi-Fi)",
+        "iPad7,6" => "iPad (6th gen) (Wi-Fi + Cellular)",
+        "iPad7,11" => "iPad (7th gen) (Wi-Fi)",
+        "iPad7,12" => "iPad (7th gen) (Wi-Fi + Cellular)",
+        "iPad11,6" => "iPad (8th gen) (Wi-Fi)",
+        "iPad11,7" => "iPad (8th gen) (Wi-Fi + Cellular)",
+        "iPad12,1" => "iPad (9th gen) (Wi-Fi)",
+        "iPad12,2" => "iPad (9th gen) (Wi-Fi + Cellular)",
+        "iPad13,18" => "iPad (10th gen) (Wi-Fi)",
+        "iPad13,19" => "iPad (10th gen) (Wi-Fi + Cellular)",
+        "iPad15,7" => "iPad (A16) (Wi-Fi)",
+        "iPad15,8" => "iPad (A16) (Wi-Fi + Cellular)",
+
+        // iPad mini
+        "iPad2,5" => "iPad mini (1st gen) (Wi-Fi)",
+        "iPad2,6" => "iPad mini (1st gen) (Wi-Fi + Cellular GSM)",
+        "iPad2,7" => "iPad mini (1st gen) (Wi-Fi + Cellular Global)",
+        "iPad4,4" => "iPad mini 2 (Wi-Fi)",
+        "iPad4,5" => "iPad mini 2 (Wi-Fi + Cellular)",
+        "iPad4,6" => "iPad mini 2 (Wi-Fi + Cellular China)",
+        "iPad4,7" => "iPad mini 3 (Wi-Fi)",
+        "iPad4,8" => "iPad mini 3 (Wi-Fi + Cellular)",
+        "iPad4,9" => "iPad mini 3 (Wi-Fi + Cellular China)",
+        "iPad5,1" => "iPad mini 4 (Wi-Fi)",
+        "iPad5,2" => "iPad mini 4 (Wi-Fi + Cellular)",
+        "iPad11,1" => "iPad mini (5th gen) (Wi-Fi)",
+        "iPad11,2" => "iPad mini (5th gen) (Wi-Fi + Cellular)",
+        "iPad14,1" => "iPad mini (6th gen) (Wi-Fi)",
+        "iPad14,2" => "iPad mini (6th gen) (Wi-Fi + Cellular)",
+        "iPad16,1" => "iPad mini (A17 Pro) (Wi-Fi)",
+        "iPad16,2" => "iPad mini (A17 Pro) (Wi-Fi + Cellular)",
+        "iPad19,1" => "iPad mini (A20 Pro) (Wi-Fi)",
+        "iPad19,2" => "iPad mini (A20 Pro) (Wi-Fi + Cellular)",
+
+        // iPad Air
+        "iPad4,1" => "iPad Air (1st gen) (Wi-Fi)",
+        "iPad4,2" => "iPad Air (1st gen) (Wi-Fi + Cellular)",
+        "iPad4,3" => "iPad Air (1st gen) (Wi-Fi + Cellular China)",
+        "iPad5,3" => "iPad Air 2 (Wi-Fi)",
+        "iPad5,4" => "iPad Air 2 (Wi-Fi + Cellular)",
+        "iPad11,3" => "iPad Air (3rd gen) (Wi-Fi)",
+        "iPad11,4" => "iPad Air (3rd gen) (Wi-Fi + Cellular)",
+        "iPad13,1" => "iPad Air (4th gen) (Wi-Fi)",
+        "iPad13,2" => "iPad Air (4th gen) (Wi-Fi + Cellular)",
+        "iPad13,16" => "iPad Air (5th gen) (Wi-Fi)",
+        "iPad13,17" => "iPad Air (5th gen) (Wi-Fi + Cellular)",
+        "iPad14,8" => "iPad Air 11-inch (M2) (Wi-Fi)",
+        "iPad14,9" => "iPad Air 11-inch (M2) (Wi-Fi + Cellular)",
+        "iPad14,10" => "iPad Air 13-inch (M2) (Wi-Fi)",
+        "iPad14,11" => "iPad Air 13-inch (M2) (Wi-Fi + Cellular)",
+        "iPad15,3" => "iPad Air 11-inch (M3) (Wi-Fi)",
+        "iPad15,4" => "iPad Air 11-inch (M3) (Wi-Fi + Cellular)",
+        "iPad15,5" => "iPad Air 13-inch (M3) (Wi-Fi)",
+        "iPad15,6" => "iPad Air 13-inch (M3) (Wi-Fi + Cellular)",
+        "iPad16,8" => "iPad Air 11-inch (M4) (Wi-Fi)",
+        "iPad16,9" => "iPad Air 11-inch (M4) (Wi-Fi + Cellular)",
+        "iPad16,10" => "iPad Air 13-inch (M4) (Wi-Fi)",
+        "iPad16,11" => "iPad Air 13-inch (M4) (Wi-Fi + Cellular)",
+
+        // iPad Pro
+        "iPad6,3" => "iPad Pro (9.7-inch) (Wi-Fi)",
+        "iPad6,4" => "iPad Pro (9.7-inch) (Wi-Fi + Cellular)",
+        "iPad6,7" => "iPad Pro (12.9-inch) (1st gen) (Wi-Fi)",
+        "iPad6,8" => "iPad Pro (12.9-inch) (1st gen) (Wi-Fi + Cellular)",
+        "iPad7,1" => "iPad Pro (12.9-inch) (2nd gen) (Wi-Fi)",
+        "iPad7,2" => "iPad Pro (12.9-inch) (2nd gen) (Wi-Fi + Cellular)",
+        "iPad7,3" => "iPad Pro (10.5-inch) (Wi-Fi)",
+        "iPad7,4" => "iPad Pro (10.5-inch) (Wi-Fi + Cellular)",
+        "iPad8,1" => "iPad Pro (11-inch) (1st gen) (Wi-Fi)",
+        "iPad8,2" => "iPad Pro (11-inch) (1st gen) (Wi-Fi, 1TB)",
+        "iPad8,3" => "iPad Pro (11-inch) (1st gen) (Wi-Fi + Cellular)",
+        "iPad8,4" => "iPad Pro (11-inch) (1st gen) (Wi-Fi + Cellular, 1TB)",
+        "iPad8,5" => "iPad Pro (12.9-inch) (3rd gen) (Wi-Fi)",
+        "iPad8,6" => "iPad Pro (12.9-inch) (3rd gen) (Wi-Fi, 1TB)",
+        "iPad8,7" => "iPad Pro (12.9-inch) (3rd gen) (Wi-Fi + Cellular)",
+        "iPad8,8" => "iPad Pro (12.9-inch) (3rd gen) (Wi-Fi + Cellular, 1TB)",
+        "iPad8,9" => "iPad Pro (11-inch) (2nd gen) (Wi-Fi)",
+        "iPad8,10" => "iPad Pro (11-inch) (2nd gen) (Wi-Fi + Cellular)",
+        "iPad8,11" => "iPad Pro (12.9-inch) (4th gen) (Wi-Fi)",
+        "iPad8,12" => "iPad Pro (12.9-inch) (4th gen) (Wi-Fi + Cellular)",
+        "iPad13,4" => "iPad Pro (11-inch) (3rd gen) (Wi-Fi)",
+        "iPad13,5" => "iPad Pro (11-inch) (3rd gen) (Wi-Fi + Cellular US)",
+        "iPad13,6" => "iPad Pro (11-inch) (3rd gen) (Wi-Fi + Cellular Global)",
+        "iPad13,7" => "iPad Pro (11-inch) (3rd gen) (Wi-Fi + Cellular China)",
+        "iPad13,8" => "iPad Pro (12.9-inch) (5th gen) (Wi-Fi)",
+        "iPad13,9" => "iPad Pro (12.9-inch) (5th gen) (Wi-Fi + Cellular US)",
+        "iPad13,10" => "iPad Pro (12.9-inch) (5th gen) (Wi-Fi + Cellular Global)",
+        "iPad13,11" => "iPad Pro (12.9-inch) (5th gen) (Wi-Fi + Cellular China)",
+        "iPad14,3" => "iPad Pro (11-inch) (4th gen) (Wi-Fi)",
+        "iPad14,4" => "iPad Pro (11-inch) (4th gen) (Wi-Fi + Cellular)",
+        "iPad14,5" => "iPad Pro (12.9-inch) (6th gen) (Wi-Fi)",
+        "iPad14,6" => "iPad Pro (12.9-inch) (6th gen) (Wi-Fi + Cellular)",
+        "iPad16,3" => "iPad Pro 11-inch (M4) (Wi-Fi)",
+        "iPad16,4" => "iPad Pro 11-inch (M4) (Wi-Fi + Cellular)",
+        "iPad16,5" => "iPad Pro 13-inch (M4) (Wi-Fi)",
+        "iPad16,6" => "iPad Pro 13-inch (M4) (Wi-Fi + Cellular)",
+        "iPad17,1" => "iPad Pro 11-inch (M5) (Wi-Fi)",
+        "iPad17,2" => "iPad Pro 11-inch (M5) (Wi-Fi + Cellular)",
+        "iPad17,3" => "iPad Pro 13-inch (M5) (Wi-Fi)",
+        "iPad17,4" => "iPad Pro 13-inch (M5) (Wi-Fi + Cellular)",
+
         _ => "Apple iOS Device",
     }
 }
 
-/// Map Apple `HardwarePlatform` SoC code to human-readable Apple Silicon CPU name.
+/// Map Apple `HardwarePlatform` SoC code to a human-readable Apple Silicon CPU name.
+///
+/// `HardwarePlatform` is reported by lockdownd for iPhones, iPads and iPods alike;
+/// legacy Samsung/Apple SoCs (`s5l*`, `s800*`) are included so old iPods and iPads
+/// do not fall back to the generic label.
 pub fn hardware_platform_to_cpu(platform: &str) -> &'static str {
-    match platform {
+    match platform.trim().to_ascii_lowercase().as_str() {
+        // Legacy Samsung / early Apple SiP (ARM11 – A6X)
+        "s5l8900" => "Samsung S5L8900 (ARM11)",
+        "s5l8720" => "Samsung S5L8720 (ARM11)",
+        "s5l8920" => "Samsung S5L8920 (Cortex-A8)",
+        "s5l8922" => "Samsung S5L8922 (Cortex-A8)",
+        "s5l8930" => "Apple A4",
+        "s5l8940" => "Apple A5 (45nm)",
+        "s5l8942" => "Apple A5 (32nm)",
+        "s5l8945" => "Apple A5X",
+        "s5l8950" => "Apple A6",
+        "s5l8955" => "Apple A6X",
+        "s5l8960" | "s5l8965" => "Apple A7",
+
+        // 64-bit A-series
+        "t7000" => "Apple A8",
+        "t7001" => "Apple A8X",
+        "s8000" | "s8003" => "Apple A9",
+        "s8001" => "Apple A9X",
+        "t8010" => "Apple A10 Fusion",
+        "t8011" => "Apple A10X Fusion",
         "t8015" => "Apple A11 Bionic",
         "t8020" => "Apple A12 Bionic",
         "t8027" => "Apple A12X / A12Z Bionic",
         "t8030" => "Apple A13 Bionic",
         "t8101" => "Apple A14 Bionic",
-        "t8103" => "Apple M1",
         "t8110" => "Apple A15 Bionic",
-        "t8112" => "Apple M2",
         "t8120" => "Apple A16 Bionic",
-        "t8122" => "Apple M3",
         "t8130" => "Apple A17 Pro",
-        "t8132" => "Apple M4",
         "t8140" => "Apple A18 / A18 Pro",
         "t8150" => "Apple A19 / A19 Pro",
+        "t8160" => "Apple A20 Pro",
+
+        // M-series (iPad Air / iPad Pro)
+        "t8103" => "Apple M1",
+        "t8112" => "Apple M2",
+        "t8122" => "Apple M3",
+        "t8132" => "Apple M4",
+        "t8142" => "Apple M5",
+
         _ => "Apple Silicon",
     }
 }
@@ -300,7 +484,7 @@ pub async fn connect_provider(udid: Option<&str>) -> Result<(DiscoveredDevice, B
         None => devs
             .into_iter()
             .next()
-            .context("no iPhone connected to usbmuxd")?,
+            .context("no iOS device connected to usbmuxd")?,
     };
     let transport = match dev.connection_type {
         Connection::Usb => TransportKind::Usb,
@@ -425,7 +609,7 @@ pub fn sanitize_filename(s: &str, fallback: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::sanitize_filename;
+    use super::{hardware_platform_to_cpu, product_type_to_model_name, sanitize_filename};
 
     #[test]
     fn sanitize_filename_replaces_windows_illegal_and_reserved() {
@@ -434,5 +618,36 @@ mod tests {
         assert_eq!(sanitize_filename("CON", "Unknown"), "_CON");
         assert_eq!(sanitize_filename("nul.txt", "Unknown"), "_nul.txt");
         assert_eq!(sanitize_filename("   ", "Unknown"), "Unknown");
+    }
+
+    #[test]
+    fn product_type_covers_iphone_ipad_and_ipod() {
+        assert_eq!(product_type_to_model_name("iPhone19,2"), "iPhone 18 Pro");
+        assert_eq!(product_type_to_model_name("iPhone19,7"), "iPhone 18 Pro Max");
+        assert_eq!(product_type_to_model_name(" iPhone18,4 "), "iPhone Air");
+        assert_eq!(
+            product_type_to_model_name("iPad17,4"),
+            "iPad Pro 13-inch (M5) (Wi-Fi + Cellular)"
+        );
+        assert_eq!(
+            product_type_to_model_name("iPad16,9"),
+            "iPad Air 11-inch (M4) (Wi-Fi + Cellular)"
+        );
+        assert_eq!(
+            product_type_to_model_name("iPad19,2"),
+            "iPad mini (A20 Pro) (Wi-Fi + Cellular)"
+        );
+        assert_eq!(product_type_to_model_name("iPod9,1"), "iPod touch (7th gen)");
+        assert_eq!(product_type_to_model_name("unknown"), "Apple iOS Device");
+    }
+
+    #[test]
+    fn hardware_platform_covers_legacy_and_current_socs() {
+        assert_eq!(hardware_platform_to_cpu("s5l8930"), "Apple A4");
+        assert_eq!(hardware_platform_to_cpu("t8010"), "Apple A10 Fusion");
+        assert_eq!(hardware_platform_to_cpu("t8142"), "Apple M5");
+        assert_eq!(hardware_platform_to_cpu("T8160"), "Apple A20 Pro");
+        assert_eq!(hardware_platform_to_cpu(" t8150 "), "Apple A19 / A19 Pro");
+        assert_eq!(hardware_platform_to_cpu("unknown"), "Apple Silicon");
     }
 }

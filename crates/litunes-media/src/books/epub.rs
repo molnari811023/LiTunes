@@ -381,7 +381,7 @@ mod tests {
             ("META-INF/container.xml", container),
             ("OEBPS/content.opf", opf),
         ]);
-        let parsed = parse_epub_bytes(&zip, "fallback").unwrap();
+        let parsed = parse_epub_bytes(&zip, "fallback").expect("parse synthetic EPUB");
         assert_eq!(parsed.title, "Test & Book");
         assert_eq!(parsed.author, "Ada Lovelace");
         assert_eq!(parsed.entries.len(), 3);
@@ -398,8 +398,8 @@ mod tests {
 
         let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
         let plain = b"hello epub deflate";
-        enc.write_all(plain).unwrap();
-        let deflated = enc.finish().unwrap();
+        enc.write_all(plain).expect("write deflate test payload");
+        let deflated = enc.finish().expect("finish deflate stream");
 
         let mut out = Vec::new();
         let mut cd = Vec::new();
@@ -449,7 +449,7 @@ mod tests {
         out.extend_from_slice(&cd_offset.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
 
-        let parsed = parse_epub_bytes(&out, "fallback").unwrap();
+        let parsed = parse_epub_bytes(&out, "fallback").expect("parse deflated EPUB");
         assert_eq!(parsed.entries.len(), 1);
         assert_eq!(parsed.entries[0].data, plain);
     }

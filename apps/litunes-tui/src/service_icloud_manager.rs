@@ -61,15 +61,24 @@ pub enum ServiceAsyncMsg {
     WifiSync(Result<bool, String>),
 }
 
-pub const BACKUP_MENU_ITEMS: [(&str, Option<&str>, Option<&str>); 10] = [
+pub const BACKUP_MENU_ITEMS: [(&str, Option<&str>, Option<&str>); 19] = [
     ("💾 Start Incremental Backup (XDG_DOCUMENTS_DIR/iPhone_Backup)", None, None),
     ("👤 Contacts (Contacts → VCF + CSV) — Extract + Export", Some("contacts"), Some("contacts")),
-    ("💬 Messages (Messages / SMS → CSV/JSON/TXT) — Extract + Export", Some("messages"), Some("messages")),
+    ("💬 Messages (Messages → JSON + TXT) — Extract + Export", Some("messages"), Some("messages")),
     ("📞 Call History (Calls → CSV/JSON) — Extract + Export", Some("calls"), Some("calls")),
     ("📝 Notes (Notes → TXT/JSON) — Extract + Export", Some("notes"), Some("notes")),
-    ("🎙️ Voice Memos (Voice Memos → .m4a) — Extract", Some("voicememos"), None),
-    ("💚 WhatsApp Database — Extract", Some("whatsapp"), None),
-    ("📦 All Categories (All → VCF/CSV/TXT/M4A) — Full Export", Some("all"), Some("all")),
+    ("🎙️ Voice Memos (Voice Memos → M4A + CSV/JSON/HTML) — Extract + Export", Some("voicememos"), Some("voicememos")),
+    ("💚 WhatsApp (ChatStorage → CSV/JSON) — Extract + Export", Some("whatsapp"), Some("whatsapp")),
+    ("🧭 Safari Bookmarks + Reading List — Extract + Export", Some("safari-bookmarks"), Some("safari")),
+    ("🕘 Safari History — Extract + Export", Some("safari-history"), Some("safari-history")),
+    ("🗂️ Safari Open Tabs — Extract + Export", Some("safari-tabs"), Some("safari-tabs")),
+    ("📅 Calendar (Calendar → ICS + CSV) — Extract + Export", Some("calendar"), Some("calendar")),
+    ("❤️ Health (Samples → CSV + Apple Health XML) — Extract + Export", Some("health"), Some("health")),
+    ("📔 Journal (Moments → MD + JSON) — Extract + Export", Some("journal"), Some("journal")),
+    ("📚 Books Highlights & Notes — Extract + Export", Some("books-annotations"), Some("books-annotations")),
+    ("⚡ Shortcuts — Extract + Export", Some("shortcuts"), Some("shortcuts")),
+    ("🗺️ Maps Favorites & History — Extract + Export", Some("maps"), Some("maps")),
+    ("📦 All Categories — Full Extract + Export", Some("all"), Some("all")),
     ("♻️ Restore Backup (Restore → iPhone)", None, None),
     ("⚠️ Factory Reset (Erase All Content & Settings)", None, None),
 ];
@@ -931,7 +940,9 @@ pub fn render_service_pane(
                 .iter()
                 .enumerate()
                 .map(|(idx, (label, _, _))| {
-                    let needs_backup = (1..=8).contains(&idx);
+                    // Items 1..=16 are extract/export actions; the last two
+                    // (restore, factory reset) do not need a fresh backup.
+                    let needs_backup = (1..=BACKUP_MENU_ITEMS.len() - 3).contains(&idx);
                     if needs_backup && !state.backup_ready {
                         ListItem::new(Line::from(Span::styled(
                             format!("🔒 {label}  [Backup required first]"),
@@ -1242,6 +1253,7 @@ pub enum IcloudAsyncMsg {
     DriveLoaded(Result<DriveListing, String>),
     DriveOpened(Result<String, String>),
     DriveDeleted {
+        #[allow(dead_code)]
         reload_dir: String,
         res: Result<String, String>,
     },
@@ -1249,6 +1261,7 @@ pub enum IcloudAsyncMsg {
     PhotoDeleted(Result<String, String>),
     UploadDone(Result<String, String>),
     TextOutput {
+        #[allow(dead_code)]
         kind: usize,
         res: Result<String, String>,
     },

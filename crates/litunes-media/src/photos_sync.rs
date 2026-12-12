@@ -114,7 +114,6 @@ pub async fn add_photos(
     struct PendingPhoto {
         uuid: String,
         filename: String,
-        mthmb_bytes: Vec<u8>,
     }
 
     let mut pending = Vec::with_capacity(files.len());
@@ -140,12 +139,8 @@ pub async fn add_photos(
             .unwrap_or("photo.jpg")
             .to_string();
         let mthmb = wrap_imth_v2(&raw)?;
-        pending_map.insert(uuid.clone(), mthmb.clone());
-        pending.push(PendingPhoto {
-            uuid,
-            filename,
-            mthmb_bytes: mthmb,
-        });
+        pending_map.insert(uuid.clone(), mthmb);
+        pending.push(PendingPhoto { uuid, filename });
     }
 
     let mut afc = AfcClient::connect(provider)

@@ -7,11 +7,11 @@
 use litunes_apps::InstalledApp;
 use litunes_core::Section;
 use litunes_media::{
-    GroupedMediaListing, MediaEditPatch, MediaKind, MusicLibrary, PhoneBrowseItem,
+    GroupedMediaListing, MediaKind, MusicLibrary, PhoneBrowseItem,
     PhoneItemCapabilities, PlaylistEntry, QrImportServer, SmartSendAssignment, SmartSendPlan,
-    browse_app_documents, browse_phone_category, delete_playlist, edit_media_item,
-    execute_smart_send, list_app_documents, list_audiobooks, list_file_sharing_apps, list_music,
-    list_playlists, list_podcasts, plan_smart_send, pull_afc_file, pull_app_document,
+    browse_app_documents, browse_phone_category,
+    execute_smart_send_with_progress, list_app_documents, list_audiobooks, list_file_sharing_apps,
+    list_music, list_playlists, list_podcasts, plan_smart_send, pull_afc_file, pull_app_document,
     remove_app_document, remove_dcim_gphoto2, remove_media_items, start_qr_import_server,
 };
 use ratatui::{
@@ -84,6 +84,11 @@ pub enum MediaModal {
 #[derive(Debug)]
 pub enum MediaAsyncMsg {
     SmartPlanReady(Result<SmartSendPlan, String>),
+    SmartSendProgress {
+        done: usize,
+        total: usize,
+        phase: String,
+    },
     SmartSendDone(Result<String, String>),
     MusicLoaded(Result<MusicLibrary, String>),
     GroupedLoaded {
@@ -677,6 +682,15 @@ impl MediaManagerState {
                 Some(format!("Smart Send: {n} extension groups"))
             }
             MediaAsyncMsg::SmartPlanReady(Err(e)) => Some(format!("SmartPlan hiba: {e}")),
+            MediaAsyncMsg::SmartSendProgress { done, total, phase } => {
+                crate::log::progress(crate::log::ProgressUpdate::new(
+                    "Média sync",
+                    format!("{phase} {done}/{total}"),
+                    done as u64,
+                    Some(total as u64),
+                ));
+                None
+            }
             MediaAsyncMsg::SmartSendDone(Ok(s)) => {
                 self.modal = MediaModal::None;
                 self.local_selected.clear();
@@ -934,10 +948,17 @@ pub fn spawn_smart_send(
     tx: mpsc::UnboundedSender<MediaAsyncMsg>,
 ) {
     tokio::spawn(async move {
-        let res = execute_smart_send(udid.as_deref(), &assignments, "litunes")
-            .await
-            .map(|rep| format!("Smart Send complete: {} groups uploaded", rep.completed))
-            .map_err(|e| format!("{e:#}"));
+        let tx_prog = tx.clone();
+        let res = execute_smart_send_with_progress(udid.as_deref(), &assignments, "litunes", move |p| {
+            let _ = tx_prog.send(MediaAsyncMsg::SmartSendProgress {
+                done: p.done,
+                total: p.total,
+                phase: p.phase,
+            });
+        })
+        .await
+        .map(|rep| format!("Smart Send complete: {} groups uploaded", rep.completed))
+        .map_err(|e| format!("{e:#}"));
         let _ = tx.send(MediaAsyncMsg::SmartSendDone(res));
     });
 }

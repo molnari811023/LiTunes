@@ -204,8 +204,8 @@ mod tests {
 
     #[test]
     fn roundtrip_xml_books_plist_preserves_entries_and_empty_list() {
-        let empty = encode_books_plist_xml(&[]).unwrap();
-        let parsed_empty = parse_books_plist(&empty).unwrap();
+        let empty = encode_books_plist_xml(&[]).expect("encode empty books plist");
+        let parsed_empty = parse_books_plist(&empty).expect("parse empty books plist");
         assert!(parsed_empty.is_empty());
 
         let e1 = BookEntry::new(
@@ -222,12 +222,12 @@ mod tests {
             String::new(),
             "test_book_pdf".into(),
         );
-        let xml = encode_books_plist_xml(&[e1, e2]).unwrap();
-        let text = std::str::from_utf8(&xml).unwrap();
+        let xml = encode_books_plist_xml(&[e1, e2]).expect("encode sample books plist");
+        let text = std::str::from_utf8(&xml).expect("plist XML must be UTF-8");
         assert!(text.contains("<string>application/epub</string>"));
         assert!(text.contains("<string>application/pdf</string>"));
 
-        let parsed = parse_books_plist(&xml).unwrap();
+        let parsed = parse_books_plist(&xml).expect("parse sample books plist");
         assert_eq!(parsed.len(), 2);
         assert_eq!(
             parsed[0].persistent_id,
@@ -240,7 +240,7 @@ mod tests {
 
     #[test]
     fn uuid_v4_format_is_uppercase_and_valid() {
-        let u = new_uppercase_uuid_v4().unwrap();
+        let u = new_uppercase_uuid_v4().expect("generate UUID v4");
         assert_eq!(u.len(), 36);
         assert_eq!(u.as_bytes()[8], b'-');
         assert_eq!(u.as_bytes()[13], b'-');

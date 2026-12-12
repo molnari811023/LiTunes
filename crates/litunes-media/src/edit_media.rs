@@ -204,7 +204,11 @@ async fn edit_book_atc(
         .collect();
     let final_path = tmp_dir.join(format!(
         "{}.{ext}",
-        if safe_stem.trim().is_empty() { "book" } else { safe_stem.trim() }
+        if safe_stem.trim().is_empty() {
+            "book"
+        } else {
+            safe_stem.trim()
+        }
     ));
     tokio::fs::rename(&probe_path, &final_path).await?;
 
@@ -244,26 +248,53 @@ async fn rewrite_media_with_ffmpeg(
     src: &Path,
     dst: &Path,
     patch: &MediaEditPatch,
+    is_video: bool,
 ) -> Result<Vec<String>> {
     let mut updated = Vec::new();
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-y", "-loglevel", "error", "-i"]).arg(src);
 
     if let Some(cover) = &patch.cover_image {
-        ensure!(cover.is_file(), "Cover image not found: {}", cover.display());
-        cmd.arg("-i").arg(cover);
-        cmd.args([
-            "-map",
-            "0:a",
-            "-map",
-            "0:v?",
-            "-map",
-            "1:v",
-            "-c",
-            "copy",
-            "-disposition:v:0",
-            "attached_pic",
-        ]);
+        ensure!(
+            cover.is_file(),
+            "Cover image not found: {}",
+            cover.display()
+        );
+        let raw = std::fs::read(cover)
+            .with_context(|| format!("reading cover image {}", cover.display()))?;
+        let normalized = crate::cover::normalize_for_device(&raw, crate::cover::DEFAULT_MAX_PX)
+            .with_context(|| format!("preparing cover image {}", cover.display()))?;
+        let cover_tmp = src.with_file_name("cover-normalized.jpg");
+        tokio::fs::write(&cover_tmp, &normalized.bytes).await?;
+        cmd.arg("-i").arg(&cover_tmp);
+        if is_video {
+            // Keep the real video track and add the cover as a second,
+            // attached-picture video stream.
+            cmd.args([
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a?",
+                "-map",
+                "1:v",
+                "-c",
+                "copy",
+                "-disposition:v:1",
+                "attached_pic",
+            ]);
+        } else {
+            // Only the new cover: the old one must be dropped, not remuxed.
+            cmd.args([
+                "-map",
+                "0:a",
+                "-map",
+                "1:v",
+                "-c",
+                "copy",
+                "-disposition:v:0",
+                "attached_pic",
+            ]);
+        }
         updated.push("artwork".to_string());
     } else {
         cmd.args(["-map", "0", "-c", "copy"]);
@@ -299,7 +330,12 @@ async fn rewrite_media_with_ffmpeg(
         "Specify at least one field to update (--title, --artist, --album, --genre, --year, --track, or --cover)"
     );
 
-    if dst.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("mp3")) == Some(true) {
+    if dst
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("mp3"))
+        == Some(true)
+    {
         cmd.args(["-id3v2_version", "3"]);
     }
     cmd.arg(dst);
@@ -343,11 +379,8 @@ pub async fn edit_media_item(
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("m4a");
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "litunes_edit_{}_{}",
-        std::process::id(),
-        track.pid
-    ));
+    let tmp_dir =
+        std::env::temp_dir().join(format!("litunes_edit_{}_{}", std::process::id(), track.pid));
     tokio::fs::create_dir_all(&tmp_dir).await?;
     let orig_file = tmp_dir.join(format!("orig.{ext}"));
     let safe_stem: String = patch
@@ -359,11 +392,17 @@ pub async fn edit_media_item(
         .collect();
     let edited_file = tmp_dir.join(format!(
         "{}.{ext}",
-        if safe_stem.trim().is_empty() { "track" } else { safe_stem.trim() }
+        if safe_stem.trim().is_empty() {
+            "track"
+        } else {
+            safe_stem.trim()
+        }
     ));
 
     tokio::fs::write(&orig_file, &raw_bytes).await?;
-    let updated_fields = rewrite_media_with_ffmpeg(&orig_file, &edited_file, &patch).await?;
+    let updated_fields =
+        rewrite_media_with_ffmpeg(&orig_file, &edited_file, &patch, kind == MediaKind::Movie)
+            .await?;
 
     let album_override = patch.album.as_deref().or(track.album.as_deref());
     let artist_override = patch.artist.as_deref().or(track.artist.as_deref());
@@ -396,7 +435,10 @@ pub async fn clear_media_category(
     yes: bool,
     host_name: &str,
 ) -> Result<MediaClearReport> {
-    ensure!(yes, "Refusing to clear entire {kind:?} category without --yes");
+    ensure!(
+        yes,
+        "Refusing to clear entire {kind:?} category without --yes"
+    );
     match kind {
         MediaKind::Book => {
             let listing = list_books(udid).await?;
