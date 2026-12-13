@@ -40,6 +40,7 @@ import io
 import json
 import plistlib
 import re
+import shutil
 import sqlite3
 import sys
 from pathlib import Path
@@ -2230,9 +2231,49 @@ def export_whatsapp(db_path: Path, out_dir: Path) -> tuple[int, list[str], list[
     else:
         warnings.append("ChatStorage.sqlite has no ZWACHATSESSION table")
 
+    media_rows: list[list[Any]] = []
+    media_exported_by_id: dict[int, str] = {}
+    attachment_count = 0
+    if _has_table(con, "ZWAMEDIAITEM"):
+        cols = _table_columns(con, "ZWAMEDIAITEM")
+        path_expr = "ZMEDIALOCALPATH" if "ZMEDIALOCALPATH" in cols else "''"
+        url_expr = "ZMEDIAURL" if "ZMEDIAURL" in cols else "''"
+        mime_expr = "ZMIMETYPE" if "ZMIMETYPE" in cols else "''"
+        title_expr = "ZTITLE" if "ZTITLE" in cols else "''"
+        size_expr = "ZFILESIZE" if "ZFILESIZE" in cols else "0"
+        base_root = db_path.parent.resolve()
+        attach_dir = out_dir / "attachments"
+        for r in con.execute(
+            f"SELECT Z_PK, {path_expr} AS local_path, {url_expr} AS url, {mime_expr} AS mime, "
+            f"{title_expr} AS title, {size_expr} AS size FROM ZWAMEDIAITEM ORDER BY Z_PK"
+        ):
+            local_path = (r["local_path"] or "").strip()
+            url = (r["url"] or "").strip()
+            mime = (r["mime"] or "").strip()
+            title = (r["title"] or "").strip()
+            size = r["size"] or 0
+            # Skip empty placeholder rows WhatsApp creates for plain text messages.
+            if not local_path and not url and not mime and not title and size == 0:
+                continue
+            exported_rel = ""
+            if local_path:
+                cand = (base_root / local_path.lstrip("/")).resolve()
+                try:
+                    cand.relative_to(base_root)
+                except ValueError:
+                    cand = None
+                if cand is not None and cand.is_file():
+                    attach_dir.mkdir(parents=True, exist_ok=True)
+                    safe_name = f"{r['Z_PK']}_{cand.name}"
+                    dst = attach_dir / safe_name
+                    shutil.copy2(cand, dst)
+                    exported_rel = f"attachments/{safe_name}"
+                    media_exported_by_id[r["Z_PK"]] = exported_rel
+                    attachment_count += 1
+            media_rows.append([r["Z_PK"], local_path, exported_rel, url, mime, size, title])
+
     message_rows: list[list[Any]] = []
     messages: list[dict[str, Any]] = []
-    media_rows: list[list[Any]] = []
     if _has_table(con, "ZWAMESSAGE"):
         cols = _table_columns(con, "ZWAMESSAGE")
         media_expr = "ZMEDIAITEM" if "ZMEDIAITEM" in cols else "NULL"
@@ -2246,6 +2287,7 @@ def export_whatsapp(db_path: Path, out_dir: Path) -> tuple[int, list[str], list[
         ):
             chat = chats.get(r["ZCHATSESSION"], {})
             ts = _fmt_apple_ts(r["ZMESSAGEDATE"])
+            exported_file = media_exported_by_id.get(r["media_item"], "") if r["media_item"] is not None else ""
             message_rows.append(
                 [
                     r["Z_PK"],
@@ -2255,38 +2297,28 @@ def export_whatsapp(db_path: Path, out_dir: Path) -> tuple[int, list[str], list[
                     bool(r["ZISFROMME"]),
                     r["text"] or "",
                     r["media_item"],
+                    exported_file,
                 ]
             )
-            messages.append(
-                {
-                    "id": r["Z_PK"],
-                    "chat": chat.get("ZPARTNERNAME") or "",
-                    "timestamp": ts,
-                    "is_from_me": bool(r["ZISFROMME"]),
-                    "from_jid": r["ZFROMJID"],
-                    "to_jid": r["ZTOJID"],
-                    "text": r["text"],
-                    "media_item": r["media_item"],
-                }
-            )
+            msg_obj: dict[str, Any] = {
+                "id": r["Z_PK"],
+                "chat": chat.get("ZPARTNERNAME") or "",
+                "timestamp": ts,
+                "is_from_me": bool(r["ZISFROMME"]),
+                "from_jid": r["ZFROMJID"],
+                "to_jid": r["ZTOJID"],
+                "text": r["text"],
+                "media_item": r["media_item"],
+            }
+            if exported_file:
+                msg_obj["attachment"] = exported_file
+            messages.append(msg_obj)
     else:
         warnings.append("ChatStorage.sqlite has no ZWAMESSAGE table")
-
-    if _has_table(con, "ZWAMEDIAITEM"):
-        cols = _table_columns(con, "ZWAMEDIAITEM")
-        path_expr = "ZMEDIALOCALPATH" if "ZMEDIALOCALPATH" in cols else "''"
-        url_expr = "ZMEDIAURL" if "ZMEDIAURL" in cols else "''"
-        mime_expr = "ZMIMETYPE" if "ZMIMETYPE" in cols else "''"
-        title_expr = "ZTITLE" if "ZTITLE" in cols else "''"
-        size_expr = "ZFILESIZE" if "ZFILESIZE" in cols else "0"
-        for r in con.execute(
-            f"SELECT Z_PK, {path_expr} AS local_path, {url_expr} AS url, {mime_expr} AS mime, "
-            f"{title_expr} AS title, {size_expr} AS size FROM ZWAMEDIAITEM"
-        ):
-            media_rows.append(
-                [r["Z_PK"], r["local_path"] or "", r["url"] or "", r["mime"] or "", r["size"] or 0, r["title"] or ""]
-            )
     con.close()
+
+    if attachment_count:
+        warnings.append(f"copied {attachment_count} attachment(s) to attachments/")
 
     files = [
         _write_csv(
@@ -2296,13 +2328,13 @@ def export_whatsapp(db_path: Path, out_dir: Path) -> tuple[int, list[str], list[
         ),
         _write_csv(
             out_dir / "messages.csv",
-            ["id", "chat", "jid", "timestamp", "is_from_me", "text", "media_item"],
+            ["id", "chat", "jid", "timestamp", "is_from_me", "text", "media_item", "attachment"],
             message_rows,
         ),
         _write_json(out_dir / "messages.json", messages, rows=len(messages)),
         _write_csv(
             out_dir / "media.csv",
-            ["id", "local_path", "url", "mime_type", "size", "title"],
+            ["id", "local_path", "exported_file", "url", "mime_type", "size", "title"],
             media_rows,
         ),
     ]

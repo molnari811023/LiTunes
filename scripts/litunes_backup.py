@@ -597,6 +597,26 @@ def cmd_extract(args: argparse.Namespace) -> int:
                 if copied_media:
                     human(f"    + {copied_media} note media file(s)")
 
+            if cat == "whatsapp":
+                # WhatsApp attachments live under `Message/Media/...` in the
+                # WhatsApp app-group, matching `ZWAMEDIAITEM.ZMEDIALOCALPATH`
+                # (`Media/...`) once the leading `Message/` prefix is stripped.
+                copied_wa_media = 0
+                for fid, child, fblob in reader.list_domain_files(domain, "Message/Media/"):
+                    lower = child.lower()
+                    if lower.endswith(".thumb") or lower.endswith(".mmsthumb"):
+                        continue
+                    rel_after = child[len("Message/"):] if child.startswith("Message/") else child
+                    dest = _safe_dest(out_dir / target_sub, rel_after)
+                    if dest is None:
+                        entry["warnings"].append(f"skipped unsafe path: {child}")
+                        continue
+                    reader.extract_entry(fid, fblob, dest)
+                    entry["files"].append(_manifest_file(out_dir, dest))
+                    copied_wa_media += 1
+                if copied_wa_media:
+                    human(f"    + {copied_wa_media} whatsapp media file(s)")
+
         human("Extraction complete:")
         _summarize_extracted(out_dir, human)
     finally:

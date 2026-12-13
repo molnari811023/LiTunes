@@ -2,6 +2,11 @@
 
 All notable changes to **LiTunes** are documented in this file.
 
+## [0.1.0-7] - 2026-12-13
+
+### Added & Fixed
+- **WhatsApp Media Attachment Extraction & Export:** `litunes_backup.py extract -c whatsapp` now extracts decrypted WhatsApp attachments (`Message/Media/*`, skipping `.thumb`/`.mmsthumb` thumbnails, with path-traversal protection) alongside `ChatStorage.sqlite`. `litunes_backup_export.py` copies real attachments (`.jpg`, `.mp4`, `.opus`, etc.) into `whatsapp/attachments/`, links them in `media.csv` (`exported_file`), `messages.csv`, and `messages.json` (`attachment`), and filters out empty `ZWAMEDIAITEM` placeholder rows.
+
 ## [0.1.0-6] - 2026-12-13
 
 ### Fixed

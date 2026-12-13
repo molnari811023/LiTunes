@@ -648,6 +648,63 @@ class JournalAssetsTests(unittest.TestCase):
         ok = backup_mod._safe_dest(base, "Library/Attachments/photo.heic")
         self.assertEqual(ok, base / "Library" / "Attachments" / "photo.heic")
 
+    def test_whatsapp_exports_media_attachments_and_filters_empty_rows(self) -> None:
+        if str(SCRIPTS) not in sys.path:
+            sys.path.insert(0, str(SCRIPTS))
+        import litunes_backup_export as export_mod
+
+        wa_dir = self.root / "whatsapp"
+        media_dir = wa_dir / "Media" / "123@s.whatsapp.net" / "a" / "b"
+        media_dir.mkdir(parents=True, exist_ok=True)
+        (media_dir / "photo.jpg").write_bytes(b"\xff\xd8\xff\xe0FAKEJPG")
+        (media_dir / "voice.opus").write_bytes(b"OggSFAKEOPUS")
+
+        db_path = wa_dir / "ChatStorage.sqlite"
+        con = sqlite3.connect(db_path)
+        con.executescript(
+            """
+            CREATE TABLE ZWACHATSESSION (
+                Z_PK INTEGER PRIMARY KEY, ZCONTACTJID TEXT, ZPARTNERNAME TEXT,
+                ZLASTMESSAGEDATE REAL, ZARCHIVED INTEGER, ZMESSAGECOUNTER INTEGER
+            );
+            CREATE TABLE ZWAMEDIAITEM (
+                Z_PK INTEGER PRIMARY KEY, ZMEDIALOCALPATH TEXT, ZMEDIAURL TEXT,
+                ZMIMETYPE TEXT, ZTITLE TEXT, ZFILESIZE INTEGER
+            );
+            CREATE TABLE ZWAMESSAGE (
+                Z_PK INTEGER PRIMARY KEY, ZISFROMME INTEGER, ZTEXT TEXT,
+                ZMESSAGEDATE REAL, ZFROMJID TEXT, ZTOJID TEXT,
+                ZCHATSESSION INTEGER, ZMEDIAITEM INTEGER
+            );
+            INSERT INTO ZWACHATSESSION VALUES (1, '123@s.whatsapp.net', 'Test Chat', 787000000.0, 0, 3);
+            INSERT INTO ZWAMEDIAITEM VALUES (1, '', '', '', '', 0);
+            INSERT INTO ZWAMEDIAITEM VALUES (2, 'Media/123@s.whatsapp.net/a/b/photo.jpg', 'https://example/p', 'image/jpeg', '', 11);
+            INSERT INTO ZWAMEDIAITEM VALUES (3, 'Media/123@s.whatsapp.net/a/b/voice.opus', 'https://example/v', 'audio/ogg', '', 12);
+            INSERT INTO ZWAMESSAGE VALUES (10, 1, 'Plain text', 787000001.0, 'me', '123', 1, 1);
+            INSERT INTO ZWAMESSAGE VALUES (11, 1, '', 787000002.0, 'me', '123', 1, 2);
+            INSERT INTO ZWAMESSAGE VALUES (12, 1, '', 787000003.0, 'me', '123', 1, 3);
+            """
+        )
+        con.close()
+
+        out_dir = self.root / "whatsapp_out"
+        count, warnings, _files = export_mod.export_whatsapp(db_path, out_dir)
+        self.assertEqual(count, 3)
+        self.assertTrue(any("copied 2 attachment(s)" in w for w in warnings))
+        self.assertEqual((out_dir / "attachments" / "2_photo.jpg").read_bytes(), b"\xff\xd8\xff\xe0FAKEJPG")
+        self.assertEqual((out_dir / "attachments" / "3_voice.opus").read_bytes(), b"OggSFAKEOPUS")
+
+        media_lines = (out_dir / "media.csv").read_text(encoding="utf-8").strip().splitlines()
+        # Header + 2 real media rows (empty placeholder row 1 filtered out)
+        self.assertEqual(len(media_lines), 3)
+        self.assertIn("attachments/2_photo.jpg", media_lines[1])
+        self.assertIn("attachments/3_voice.opus", media_lines[2])
+
+        msgs = json.loads((out_dir / "messages.json").read_text(encoding="utf-8"))
+        self.assertNotIn("attachment", msgs[0])
+        self.assertEqual(msgs[1]["attachment"], "attachments/2_photo.jpg")
+        self.assertEqual(msgs[2]["attachment"], "attachments/3_voice.opus")
+
 
 if __name__ == "__main__":
     unittest.main()
