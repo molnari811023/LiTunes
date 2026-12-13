@@ -429,8 +429,9 @@ enum ServiceCommand {
         /// Category to extract: all, messages, contacts, contacts-images, calls, voicememos, notes, whatsapp, safari-bookmarks, safari-history, safari-tabs, calendar, health, journal, books-annotations, shortcuts, maps
         #[arg(short, long)]
         category: Option<String>,
-        #[arg(short, long)]
-        password: Option<String>,
+        /// Read backup encryption password from stdin (or set LITUNES_BACKUP_PASSWORD).
+        #[arg(long)]
+        password_stdin: bool,
     },
     /// Export a category from an extracted backup (VCF/CSV/JSON/TXT/ICS/XML).
     BackupExport {
@@ -476,8 +477,9 @@ enum ServiceCommand {
     BackupEncryption {
         /// "on" or "off"
         state: String,
-        /// Encryption password (or existing password when disabling).
-        password: String,
+        /// Read encryption password from stdin (or set LITUNES_BACKUP_PASSWORD, or prompt interactively).
+        #[arg(long)]
+        password_stdin: bool,
         #[arg(long)]
         backup_dir: Option<std::path::PathBuf>,
         #[arg(long)]
@@ -563,8 +565,9 @@ enum AppsCommand {
     StoreAuthLogin {
         #[arg(short, long)]
         email: Option<String>,
-        #[arg(short, long)]
-        password: Option<String>,
+        /// Read Apple ID password from stdin (or set LITUNES_STORE_PASSWORD).
+        #[arg(long)]
+        password_stdin: bool,
         #[arg(long)]
         auth_code: Option<String>,
     },
@@ -826,6 +829,56 @@ fn classify_error_code(err: &anyhow::Error) -> &'static str {
     } else {
         "command_failed"
     }
+}
+
+fn read_password_from_stdin() -> Result<String> {
+    use std::io::BufRead;
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
+fn prompt_password_hidden(prompt: &str) -> Result<String> {
+    use std::io::BufRead;
+    eprint!("{prompt}");
+    let _ = std::io::stderr().flush();
+    #[cfg(unix)]
+    let _ = std::process::Command::new("stty").arg("-echo").status();
+    let mut line = String::new();
+    let res = std::io::stdin().lock().read_line(&mut line);
+    #[cfg(unix)]
+    let _ = std::process::Command::new("stty").arg("echo").status();
+    eprintln!();
+    res?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
+fn resolve_secret(
+    password_stdin: bool,
+    env_var: &str,
+    prompt: &str,
+    required: bool,
+) -> Result<Option<String>> {
+    use std::io::IsTerminal;
+    if password_stdin {
+        let pw = read_password_from_stdin()?;
+        anyhow::ensure!(!pw.is_empty(), "empty password read from stdin");
+        return Ok(Some(pw));
+    }
+    if let Ok(pw) = std::env::var(env_var)
+        && !pw.is_empty()
+    {
+        return Ok(Some(pw));
+    }
+    if required {
+        if std::io::stdin().is_terminal() {
+            let pw = prompt_password_hidden(prompt)?;
+            anyhow::ensure!(!pw.is_empty(), "password cannot be empty");
+            return Ok(Some(pw));
+        }
+        anyhow::bail!("password required: pass --password-stdin or set {env_var}");
+    }
+    Ok(None)
 }
 
 fn print_out<T: Serialize + std::fmt::Debug>(
@@ -1558,8 +1611,14 @@ async fn run(cli: Cli) -> Result<()> {
                 backup_dir,
                 output_dir,
                 category,
-                password,
+                password_stdin,
             } => {
+                let password = resolve_secret(
+                    password_stdin,
+                    "LITUNES_BACKUP_PASSWORD",
+                    "Backup password: ",
+                    false,
+                )?;
                 let rep = litunes_service::extract_backup(
                     &backup_dir,
                     &output_dir,
@@ -1616,7 +1675,7 @@ async fn run(cli: Cli) -> Result<()> {
             }
             ServiceCommand::BackupEncryption {
                 state,
-                password,
+                password_stdin,
                 backup_dir,
                 yes,
             } => {
@@ -1627,6 +1686,13 @@ async fn run(cli: Cli) -> Result<()> {
                         anyhow::bail!("Invalid encryption state '{state}': expected 'on' or 'off'")
                     }
                 };
+                let password = resolve_secret(
+                    password_stdin,
+                    "LITUNES_BACKUP_PASSWORD",
+                    "Backup encryption password: ",
+                    true,
+                )?
+                .unwrap_or_default();
                 let rep = litunes_service::backup_encryption(
                     udid,
                     enable,
@@ -1709,9 +1775,15 @@ async fn run(cli: Cli) -> Result<()> {
             }
             AppsCommand::StoreAuthLogin {
                 email,
-                password,
+                password_stdin,
                 auth_code,
             } => {
+                let password = resolve_secret(
+                    password_stdin,
+                    "LITUNES_STORE_PASSWORD",
+                    "App Store password: ",
+                    false,
+                )?;
                 let rep = litunes_apps::store_auth_login(
                     email.as_deref(),
                     password.as_deref(),
@@ -2052,6 +2124,61 @@ mod tests {
         assert_eq!(
             classify_error_code(&anyhow::anyhow!("refusing destructive action without --yes")),
             "confirmation_required"
+        );
+    }
+
+    #[test]
+    fn password_commands_reject_cli_password_and_accept_password_stdin() {
+        let enc = parse(&[
+            "litunes",
+            "service",
+            "backup-encryption",
+            "on",
+            "--password-stdin",
+            "--yes",
+        ]);
+        assert!(matches!(
+            enc.command,
+            Command::Service {
+                action: ServiceCommand::BackupEncryption {
+                    password_stdin: true,
+                    yes: true,
+                    ..
+                }
+            }
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "litunes",
+                "service",
+                "backup-encryption",
+                "on",
+                "secret",
+                "--yes",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "litunes",
+                "service",
+                "backup-extract",
+                "/tmp/bkp",
+                "/tmp/out",
+                "-p",
+                "secret",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "litunes",
+                "apps",
+                "store-auth-login",
+                "-p",
+                "secret",
+            ])
+            .is_err()
         );
     }
 }

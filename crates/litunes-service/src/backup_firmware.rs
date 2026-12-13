@@ -120,6 +120,15 @@ async fn run_python_script_json(
     args: &[String],
     label: &str,
 ) -> Result<ServiceCommandResult> {
+    run_python_script_json_env(script_name, args, &[], label).await
+}
+
+async fn run_python_script_json_env(
+    script_name: &str,
+    args: &[String],
+    envs: &[(&str, &str)],
+    label: &str,
+) -> Result<ServiceCommandResult> {
     let script = litunes_py(script_name);
     ensure!(script.is_file(), "script not found: {}", script.display());
     let mut full = Vec::with_capacity(args.len() + 2);
@@ -130,9 +139,12 @@ async fn run_python_script_json(
     let py = "python";
     #[cfg(not(windows))]
     let py = "python3";
-    let out = tokio::process::Command::new(py)
-        .args(&full)
-        .stdin(std::process::Stdio::null())
+    let mut cmd = tokio::process::Command::new(py);
+    cmd.args(&full).stdin(std::process::Stdio::null());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let out = cmd
         .output()
         .await
         .with_context(|| format!("running {py} ({label})"))?;
@@ -899,11 +911,11 @@ pub async fn extract_backup(
         args.push("-c".into());
         args.push(c.into());
     }
+    let mut envs = Vec::new();
     if let Some(p) = password {
-        args.push("-p".into());
-        args.push(p.into());
+        envs.push(("BACKUP_PASSWORD", p));
     }
-    run_python_script_json("litunes_backup.py", &args, "backup-extract").await
+    run_python_script_json_env("litunes_backup.py", &args, &envs, "backup-extract").await
 }
 
 pub async fn export_backup_data(

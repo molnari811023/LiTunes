@@ -629,9 +629,9 @@ Extract selected databases from a backup (no device connection needed):
 # Everything
 $ litunes service backup-extract ~/iphone-backup/<UDID> ./extracted
 
-# One category, encrypted backup
-$ litunes service backup-extract ~/iphone-backup/<UDID> ./extracted \
-    -c messages -p "my-password"
+# One category, encrypted backup (read password from stdin or LITUNES_BACKUP_PASSWORD)
+$ printf '%s\n' "my-password" | litunes service backup-extract ~/iphone-backup/<UDID> ./extracted \
+    -c messages --password-stdin
 ```
 
 Available categories: `all`, `messages`, `contacts`, `contacts-images`,
@@ -1078,8 +1078,8 @@ In the repository under `scripts/`, or installed under
 | `litunes service wifi-sync [--enable true/false]` | Wi-Fi Sync toggle |
 | `litunes service backup <dir> [--full]` | Backup |
 | `litunes service backup-info <dir>` | Inspect backup |
-| `litunes service backup-encryption on/off <pw> --yes` | Backup encryption |
-| `litunes service backup-extract <backup> <out> [-c cat] [-p pw]` | Extract databases |
+| `litunes service backup-encryption on/off [--password-stdin] --yes` | Backup encryption |
+| `litunes service backup-extract <backup> <out> [-c cat] [--password-stdin]` | Extract databases |
 | `litunes service backup-export <extracted> <out> [-k kind]` | Readable export (default `all`) |
 | `litunes service firmware-list [--product <id>] [--signed]` | IPSW catalog |
 | `litunes service firmware-status` | Normal/Recovery/DFU |

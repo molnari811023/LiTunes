@@ -371,7 +371,7 @@ fn render_header(f: &mut Frame<'_>, area: Rect, app: &AppState) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(" LiTunes  ·  0-4/Tab: tab  ·  q: kilépés  ·  F12/Ctrl+L: log  ·  `: sáv "),
+                .title(" LiTunes  ·  0-4/Tab: tab  ·  q: quit  ·  F12/Ctrl+L: log  ·  `: bar "),
         )
         .style(Style::default().fg(Color::Gray))
         .highlight_style(

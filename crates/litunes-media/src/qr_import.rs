@@ -93,11 +93,15 @@ fn html_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+pub const QR_IMPORT_PAGES_BASE: &str = "https://molnari811023.github.io/LiTunes/import/";
+
 /// Active local HTTP server + QR metadata for Camera Roll import.
 #[derive(Clone, Debug)]
 pub struct QrImportServer {
     pub url: String,
+    pub local_url: String,
     pub port: u16,
+    pub token: String,
     pub qr_lines: Vec<String>,
     pub file_count: usize,
     cancel: Arc<Notify>,
@@ -116,10 +120,33 @@ impl QrImportServer {
     }
 }
 
+fn query_has_valid_token(path: &str, expected: &str) -> bool {
+    let Some((_, query)) = path.split_once('?') else {
+        return false;
+    };
+    let Some(provided) = query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("t="))
+    else {
+        return false;
+    };
+    let a = provided.as_bytes();
+    let b = expected.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 async fn handle_http_client(
     mut socket: tokio::net::TcpStream,
     files: &[PathBuf],
     base_url: &str,
+    token: &str,
     download_done: &Notify,
 ) {
     let peer = socket.peer_addr().ok();
@@ -138,7 +165,15 @@ async fn handle_http_client(
         .and_then(|line| line.split_whitespace().nth(1))
         .unwrap_or("/");
     let path_no_query = path.split('?').next().unwrap_or(path);
-    eprintln!("[qr-import] {peer:?} -> {path}");
+    eprintln!("[qr-import] {peer:?} -> {path_no_query}");
+
+    if !query_has_valid_token(path, token) {
+        let _ = socket
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nForbidden")
+            .await;
+        let _ = socket.flush().await;
+        return;
+    }
 
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -147,7 +182,7 @@ async fn handle_http_client(
 
     if path_no_query == "/list.json" || path_no_query == "/manifest.json" {
         let urls: Vec<String> = (0..files.len())
-            .map(|i| format!("{base_url}/raw/{i}?v={ts}"))
+            .map(|i| format!("{base_url}/raw/{i}?t={token}&v={ts}"))
             .collect();
         let items: Vec<serde_json::Value> = urls
             .iter()
@@ -192,7 +227,9 @@ async fn handle_http_client(
             let _ = socket.write_all(header.as_bytes()).await;
             let _ = socket.write_all(&bytes).await;
             let _ = socket.flush().await;
-            download_done.notify_waiters();
+            if is_download {
+                download_done.notify_waiters();
+            }
             return;
         }
         let _ = socket
@@ -210,9 +247,9 @@ async fn handle_http_client(
         );
         let mime = mime_for_path(p);
         let preview = if mime.starts_with("video/") {
-            format!("<video controls playsinline preload=\"metadata\" src=\"/raw/{idx}?v={ts}\" style=\"max-width:100%;border-radius:10px\"></video>")
+            format!("<video controls playsinline preload=\"metadata\" src=\"/raw/{idx}?t={token}&v={ts}\" style=\"max-width:100%;border-radius:10px\"></video>")
         } else if mime.starts_with("image/") {
-            format!("<img src=\"/raw/{idx}?v={ts}\" style=\"max-width:100%;border-radius:10px\" />")
+            format!("<img src=\"/raw/{idx}?t={token}&v={ts}\" style=\"max-width:100%;border-radius:10px\" />")
         } else {
             String::new()
         };
@@ -220,13 +257,13 @@ async fn handle_http_client(
             "<div style=\"margin:16px 0;padding:12px;background:#1e1e1e;border-radius:12px\">\
              <div style=\"margin-bottom:8px;font-weight:600\">{name}</div>\
              {preview}\
-             <div style=\"margin-top:8px\"><a href=\"/download/{idx}\" style=\"color:#4da6ff\">Download / Save</a></div>\
+             <div style=\"margin-top:8px\"><a href=\"/download/{idx}?t={token}\" style=\"color:#4da6ff\">Download / Save</a></div>\
              </div>"
         ));
     }
 
     let install_shortcut_url = "https://www.icloud.com/shortcuts/37cb534a653744a88e3bff00dc3eab75";
-    let list_url = format!("{base_url}/list.json?v={ts}");
+    let list_url = format!("{base_url}/list.json?t={token}&v={ts}");
     let html = format!(
         "<!doctype html><html><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
          <title>LiTunes Camera Roll Import</title></head>\
@@ -239,13 +276,17 @@ async fn handle_http_client(
          </p>\
          <script>\
          function copyFallback(t){{\
-           const el=document.createElement('textarea');el.value=t;el.style.position='fixed';el.style.opacity='0';\
-           document.body.appendChild(el);el.focus();el.select();try{{document.execCommand('copy');}}catch(e){{}}el.remove();\
+           const el=document.createElement('textarea');\
+           el.value=t;el.setAttribute('readonly','');\
+           el.style.position='fixed';el.style.top='0';el.style.left='0';el.style.opacity='0';\
+           document.body.appendChild(el);el.focus();el.select();el.setSelectionRange(0,t.length);\
+           try{{document.execCommand('copy');}}catch(e){{}}\
+           el.remove();\
          }}\
-         async function runShortcut(){{\
+         function runShortcut(){{\
            const u='{list_url}';\
-           if(navigator.clipboard&&navigator.clipboard.writeText){{try{{await navigator.clipboard.writeText(u);}}catch(e){{copyFallback(u);}}}}else{{copyFallback(u);}}\
-           window.location.href='shortcuts://run-shortcut?name=LiTunes%20Import';\
+           copyFallback(u);\
+           window.location.href='shortcuts://run-shortcut?name=LiTunes%20Import&input=text&text='+encodeURIComponent(u);\
          }}\
          </script>\
          {cards}</body></html>",
@@ -283,7 +324,9 @@ pub async fn start_qr_import_server(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let url = format!("http://{ip}:{port}/?v={ts}");
+    let token = uuid::Uuid::new_v4().simple().to_string()[..24].to_string();
+    let local_url = format!("http://{ip}:{port}/?t={token}&v={ts}");
+    let url = format!("{QR_IMPORT_PAGES_BASE}?local={ip}&port={port}&t={token}&v={ts}");
     let base_url = format!("http://{ip}:{port}");
     let qr_lines = render_qr_halfblocks(&url)?;
     let cancel = Arc::new(Notify::new());
@@ -292,6 +335,7 @@ pub async fn start_qr_import_server(
     let download_bg = download_done.clone();
     let files_arc = Arc::new(files);
     let file_count = files_arc.len();
+    let token_bg = token.clone();
 
     tokio::spawn(async move {
         loop {
@@ -301,9 +345,10 @@ pub async fn start_qr_import_server(
                     let Ok((socket, _)) = accepted else { break };
                     let files_req = files_arc.clone();
                     let url_req = base_url.clone();
+                    let tok_req = token_bg.clone();
                     let done_req = download_bg.clone();
                     tokio::spawn(async move {
-                        handle_http_client(socket, &files_req, &url_req, &done_req).await;
+                        handle_http_client(socket, &files_req, &url_req, &tok_req, &done_req).await;
                     });
                 }
             }
@@ -312,7 +357,9 @@ pub async fn start_qr_import_server(
 
     Ok(QrImportServer {
         url,
+        local_url,
         port,
+        token,
         qr_lines,
         file_count,
         cancel,
@@ -336,19 +383,48 @@ mod tests {
     #[tokio::test]
     async fn serves_selected_file_over_loopback() {
         let tmp = std::env::temp_dir().join("litunes_qr_test.jpg");
-        std::fs::write(&tmp, b"fake-jpeg-bytes").unwrap();
-        let srv = start_qr_import_server(vec![tmp.clone()], 0).await.unwrap();
+        std::fs::write(&tmp, b"fake-jpeg-bytes").expect("write temp jpeg");
+        let srv = start_qr_import_server(vec![tmp.clone()], 0)
+            .await
+            .expect("start qr server");
         assert_eq!(srv.file_count, 1);
+        assert_eq!(srv.token.len(), 24);
+        assert!(srv.url.contains(&format!("t={}", srv.token)));
 
+        // Unauthenticated requests must be rejected with 403 Forbidden.
+        for bad_req in [
+            "GET /raw/0 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            "GET /list.json?t=wrongtoken HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        ] {
+            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", srv.port))
+                .await
+                .expect("connect loopback");
+            s.write_all(bad_req.as_bytes()).await.expect("send bad req");
+            let mut resp = Vec::new();
+            s.read_to_end(&mut resp).await.expect("read 403");
+            assert!(String::from_utf8_lossy(&resp).contains("403 Forbidden"));
+        }
+
+        // Valid token serves /list.json with tokenized URLs.
+        let mut s_list = tokio::net::TcpStream::connect(("127.0.0.1", srv.port))
+            .await
+            .expect("connect list");
+        let list_req = format!("GET /list.json?t={} HTTP/1.1\r\nHost: localhost\r\n\r\n", srv.token);
+        s_list.write_all(list_req.as_bytes()).await.expect("send list");
+        let mut list_resp = Vec::new();
+        s_list.read_to_end(&mut list_resp).await.expect("read list");
+        let list_text = String::from_utf8_lossy(&list_resp);
+        assert!(list_text.contains("200 OK"));
+        assert!(list_text.contains(&format!("t={}", srv.token)));
+
+        // Valid token serves /raw/0.
         let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", srv.port))
             .await
-            .unwrap();
-        stream
-            .write_all(b"GET /raw/0 HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            .await
-            .unwrap();
+            .expect("connect raw");
+        let raw_req = format!("GET /raw/0?t={} HTTP/1.1\r\nHost: localhost\r\n\r\n", srv.token);
+        stream.write_all(raw_req.as_bytes()).await.expect("send raw");
         let mut resp = Vec::new();
-        stream.read_to_end(&mut resp).await.unwrap();
+        stream.read_to_end(&mut resp).await.expect("read raw");
         let text = String::from_utf8_lossy(&resp);
         assert!(text.contains("200 OK"));
         assert!(text.contains("image/jpeg"));

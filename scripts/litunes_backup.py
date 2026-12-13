@@ -43,6 +43,7 @@ import argparse
 import getpass
 import hashlib
 import json
+import os
 import plistlib
 import shutil
 import sqlite3
@@ -408,7 +409,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
     def human(*parts: Any) -> None:
         print(*parts, file=sys.stderr if json_mode else sys.stdout)
 
-    password = args.password
+    password = args.password or os.environ.get("BACKUP_PASSWORD")
     mp = plistlib.loads((bkp_dir / "Manifest.plist").read_bytes())
     if mp.get("IsEncrypted") and not password:
         if not sys.stdin.isatty():
