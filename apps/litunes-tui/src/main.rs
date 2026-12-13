@@ -1107,7 +1107,7 @@ fn render_full_log(f: &mut Frame<'_>, area: Rect, app: &AppState) {
             Style::default().fg(Color::DarkGray),
         )));
     }
-    f.render_widget(Paragraph::new(lines), rows[0]);
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), rows[0]);
     render_progress_line(f, rows[1], app);
 }
 
@@ -2461,11 +2461,23 @@ fn handle_service_pane_key(
         match code {
             KeyCode::Esc => {
                 app.service_mgr.backup_password_prompt = None;
+                app.service_mgr.pending_backup_export = None;
             }
             KeyCode::Enter => {
                 let val = pw.trim().to_string();
                 app.service_mgr.backup_password_prompt = None;
                 app.service_mgr.backup_password = if val.is_empty() { None } else { Some(val) };
+                app.service_mgr.backup_password_checked = true;
+                if let Some((label, cat, exp_opt)) = app.service_mgr.pending_backup_export.take() {
+                    app.service_mgr.busy_msg = Some(format!("Running: {label}..."));
+                    spawn_backup_category_export(
+                        app.udid.clone(),
+                        cat,
+                        exp_opt,
+                        app.service_mgr.backup_password.clone(),
+                        svc_tx.clone(),
+                    );
+                }
             }
             KeyCode::Backspace => {
                 pw.pop();
@@ -2554,7 +2566,7 @@ fn handle_service_pane_key(
             if let Some(&(label, cat_opt, exp_opt)) =
                 BACKUP_MENU_ITEMS.get(app.service_mgr.backup_idx)
             {
-                if app.service_mgr.backup_idx == 13 {
+                if label.starts_with("♻️") {
                     if !app.service_mgr.backup_ready {
                         app.status = "Create a backup first (row 1)!".into();
                         return true;
@@ -2567,7 +2579,7 @@ fn handle_service_pane_key(
                     });
                     return true;
                 }
-                if app.service_mgr.backup_idx == 14 {
+                if label.starts_with("⚠️") {
                     app.service_mgr.danger_modal = Some(ServiceDangerModal {
                         kind: ServiceDangerKind::EraseDevice,
                         required_word: "ERASE",
@@ -2580,8 +2592,15 @@ fn handle_service_pane_key(
                     app.status = "Create a backup first (row 1: Incremental Backup)!".into();
                     return true;
                 }
-                app.service_mgr.busy_msg = Some(format!("Running: {label}..."));
                 if let Some(cat) = cat_opt {
+                    if app.service_mgr.backup_password.is_none()
+                        && !app.service_mgr.backup_password_checked
+                    {
+                        app.service_mgr.pending_backup_export = Some((label, cat, exp_opt));
+                        app.service_mgr.backup_password_prompt = Some(String::new());
+                        return true;
+                    }
+                    app.service_mgr.busy_msg = Some(format!("Running: {label}..."));
                     spawn_backup_category_export(
                         app.udid.clone(),
                         cat,
@@ -2590,6 +2609,7 @@ fn handle_service_pane_key(
                         svc_tx.clone(),
                     );
                 } else {
+                    app.service_mgr.busy_msg = Some(format!("Running: {label}..."));
                     spawn_backup_action(app.udid.clone(), svc_tx.clone());
                 }
             }
