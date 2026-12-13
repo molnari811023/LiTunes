@@ -1,10 +1,11 @@
 # Maintainer: István Molnár <molnari811023@gmail.com>
+# Note: build from the repository root (makepkg -Cf --clean).
 
 pkgname=litunes
 pkgver=0.1.0
-pkgrel=4
+pkgrel=5
 pkgdesc="Linux iOS device manager (TUI + CLI) over USB/usbmuxd and iCloud"
-arch=('x86_64' 'aarch64')
+arch=('x86_64')
 url="https://github.com/molnari811023/LiTunes"
 license=('GPL-3.0-or-later')
 depends=(
@@ -16,7 +17,7 @@ depends=(
   'imagemagick'
   'xdg-utils'
   'python'
-  'python-pyicloud'
+  'python-pyicloud>=2026.12.0'
 )
 makedepends=(
   'rust'
@@ -44,7 +45,7 @@ build() {
 check() {
   cd "${startdir}"
   export CARGO_TARGET_DIR="${srcdir}/target"
-  cargo test --workspace --locked --offline || cargo test --workspace --locked
+  cargo test --workspace --locked
 }
 
 package() {
@@ -54,7 +55,7 @@ package() {
   install -Dm755 "${srcdir}/target/release/litunes" "${pkgdir}/usr/bin/litunes"
 
   install -d "${pkgdir}/usr/share/litunes/scripts"
-  install -Dm755 scripts/*.py "${pkgdir}/usr/share/litunes/scripts/"
+  install -Dm755 scripts/litunes_*.py "${pkgdir}/usr/share/litunes/scripts/"
 
   install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
   install -Dm644 feature_list.md "${pkgdir}/usr/share/doc/${pkgname}/feature_list.md"

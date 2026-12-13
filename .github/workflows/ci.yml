@@ -62,5 +62,8 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Install Python test dependencies
+        run: python3 -m pip install --upgrade pip cryptography
+
       - name: Run offline backup regression tests
         run: python3 -m unittest -v scripts/test_litunes_backup_export.py

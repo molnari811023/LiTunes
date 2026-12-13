@@ -167,7 +167,7 @@ Both produce the same envelope:
 {
   "schema": "litunes.device.list",
   "ok": true,
-  "data": [ { "udid": "00008130-001679E9340A001C", "device_id": 1, "transport": "usb" } ]
+  "data": [ { "udid": "<UDID>", "device_id": 1, "transport": "usb" } ]
 }
 ```
 
@@ -178,14 +178,14 @@ With multiple devices, copy the UDID from `device list` and pass it explicitly:
 
 ```bash
 $ litunes device list
-$ litunes --device 00008130-001679E9340A001C device info
+$ litunes --device <UDID> device info
 ```
 
 ### Placeholders used in this manual
 
 | Placeholder | Meaning |
 |---|---|
-| `<UDID>` | Device identifier, e.g. `00008130-001679E9340A001C` |
+| `<UDID>` | Device identifier, e.g. `<UDID>` |
 | `<PID>` | Media item ID shown by `media list` (music/audiobook/movie/podcast/ringtone) |
 | `<UUID>` | Book/photo identifier shown by `media list book` or `media list photo` |
 | `<BUNDLE_ID>` | App identifier, e.g. `org.videolan.vlc-ios` |

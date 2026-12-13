@@ -93,8 +93,6 @@ fn html_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-pub const QR_IMPORT_PAGES_BASE: &str = "https://molnari811023.github.io/LiTunes/import/";
-
 /// Active local HTTP server + QR metadata for Camera Roll import.
 #[derive(Clone, Debug)]
 pub struct QrImportServer {
@@ -262,33 +260,13 @@ async fn handle_http_client(
         ));
     }
 
-    let install_shortcut_url = "https://www.icloud.com/shortcuts/37cb534a653744a88e3bff00dc3eab75";
-    let list_url = format!("{base_url}/list.json?t={token}&v={ts}");
+    let _ = base_url;
     let html = format!(
         "<!doctype html><html><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
          <title>LiTunes Camera Roll Import</title></head>\
          <body style=\"font-family:-apple-system,sans-serif;background:#111;color:#eee;padding:16px;max-width:640px;margin:auto\">\
          <h2>LiTunes Camera Roll Import ({})</h2>\
-         <p style=\"color:#aaa\">Save all files to <b>Photos</b> in one tap with Apple Shortcuts, or tap &amp; hold an image below:</p>\
-         <p style=\"display:flex;flex-wrap:wrap;gap:10px\">\
-           <a href=\"{install_shortcut_url}\" style=\"display:inline-block;padding:12px 16px;background:#30d158;color:#000;text-decoration:none;border-radius:10px;font-weight:700\">1. Install Shortcut (1x)</a>\
-           <button onclick=\"runShortcut()\" style=\"padding:12px 16px;background:#0a84ff;color:#fff;border:0;border-radius:10px;font-weight:700;font-size:15px;cursor:pointer\">2. Run \"LiTunes Import\" (Save All)</button>\
-         </p>\
-         <script>\
-         function copyFallback(t){{\
-           const el=document.createElement('textarea');\
-           el.value=t;el.setAttribute('readonly','');\
-           el.style.position='fixed';el.style.top='0';el.style.left='0';el.style.opacity='0';\
-           document.body.appendChild(el);el.focus();el.select();el.setSelectionRange(0,t.length);\
-           try{{document.execCommand('copy');}}catch(e){{}}\
-           el.remove();\
-         }}\
-         function runShortcut(){{\
-           const u='{list_url}';\
-           copyFallback(u);\
-           window.location.href='shortcuts://run-shortcut?name=LiTunes%20Import&input=text&text='+encodeURIComponent(u);\
-         }}\
-         </script>\
+         <p style=\"color:#aaa\">Tap &amp; hold an image to <b>Save to Photos</b>, or tap <b>Download / Save</b> below:</p>\
          {cards}</body></html>",
         files.len()
     );
@@ -326,7 +304,7 @@ pub async fn start_qr_import_server(
         .as_secs();
     let token = uuid::Uuid::new_v4().simple().to_string()[..24].to_string();
     let local_url = format!("http://{ip}:{port}/?t={token}&v={ts}");
-    let url = format!("{QR_IMPORT_PAGES_BASE}?local={ip}&port={port}&t={token}&v={ts}");
+    let url = local_url.clone();
     let base_url = format!("http://{ip}:{port}");
     let qr_lines = render_qr_halfblocks(&url)?;
     let cancel = Arc::new(Notify::new());

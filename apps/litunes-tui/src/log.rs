@@ -58,9 +58,9 @@ impl Level {
 
     pub fn badge(self) -> &'static str {
         match self {
-            Level::Debug => "1 ALL",
-            Level::Info => "2 INFO+",
-            Level::Warn => "3 WARN+",
+            Level::Debug => "ALL",
+            Level::Info => "INFO+",
+            Level::Warn => "WARN+",
             Level::Error => "ERROR",
         }
     }

@@ -36,7 +36,7 @@ A Rust workspace for managing iOS devices on **Linux** over USB/Wi-Fi (`usbmuxd`
   - Browse, upload, download, edit tags (`ffmpeg`), and delete tracks, audiobooks, books (EPUB/PDF catalog sync), movies, podcasts, ringtones, synced photos, `/DCIM`, and App `/Documents` (HouseArrest).
   - **App Documents `.Trash` Cleaner:** Scan `.Trash` / `.Trashes` sizes across file-sharing apps and empty them per-app or globally (`litunes media app-docs trash-scan` / `clean-trash`, or `t` / `T` in TUI App Documents).
   - **Music Playlists (`com.apple.atc`):** List, create (`insert_playlist`), update (`update_playlist`), and delete (`delete_playlist`) Music playlists (`litunes media playlist` CLI, `Shift+P` from Music or `n`/`e`/`x` in `Media -> Playlists` in TUI) without re-transferring audio files.
-  - **Camera Roll QR Import (`qr_import`):** Local Wi-Fi HTTP server (`:8080`) + terminal half-block QR code (`litunes media qr-import <files...>` CLI or `i` in TUI Local pane) for saving photos/videos directly to the editable iOS Camera Roll (supports 1-tap batch import via the [`LiTunes Import` Apple Shortcut](https://www.icloud.com/shortcuts/37cb534a653744a88e3bff00dc3eab75); if your iOS browser reopens an existing tab on consecutive transfers, reload the page or scan the new session URL).
+  - **Camera Roll QR Import (`qr_import`):** Local Wi-Fi HTTP server (`:8080`) + direct offline terminal half-block QR code (`litunes media qr-import <files...>` CLI or `i` in TUI Local pane) with per-session token authentication for saving photos/videos directly to the editable iOS Camera Roll (no internet required).
   - **Smart Send**: automatic category routing for mixed local media folders.
   - **Mount / Unmount**: `ifuse` filesystem mounting support (Linux/macOS).
 
@@ -241,7 +241,7 @@ cd LiTunes
 sudo pacman -U python-pyicloud/python-pyicloud-2026.12.0-2-any.pkg.tar.zst
 
 # 3a. Install the included prebuilt Arch package directly:
-sudo pacman -U litunes-0.1.0-4-x86_64.pkg.tar.zst
+sudo pacman -U litunes-0.1.0-5-x86_64.pkg.tar.zst
 
 # OR 3b. Build & install from PKGBUILD (clean build):
 makepkg -Csi

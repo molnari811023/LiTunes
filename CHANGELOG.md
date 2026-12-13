@@ -2,6 +2,13 @@
 
 All notable changes to **LiTunes** are documented in this file.
 
+## [0.1.0-5] - 2026-12-13
+
+### Fixed & Improved
+- **TUI Full-Screen Log (`F12` / `Ctrl+L`):** Fixed full-screen log rendering so it cleanly replaces the body pane below the header instead of bleeding over underlying panes, clamped scroll bounds accurately, added line count / scroll offset indicator, `l` level filter cycle (`ALL`/`INFO+`/`WARN+`/`ERROR`), and `c` clear.
+- **Offline Camera Roll QR Import:** `qr_import.rs` now encodes the direct local LAN URL (`http://<LAN-IP>:<port>/?t=<token>&v=<ts>`) without external GitHub Pages redirects, working 100% offline on local Wi-Fi / hotspots without leaking LAN IP or session tokens externally.
+- **CI & Packaging:** Installed `cryptography` in the Python backup regression CI job, pinned `python-pyicloud>=2026.12.0` and `arch=('x86_64')` in `PKGBUILD`, excluded unit test scripts from `/usr/share/litunes/scripts`, replaced `SKIP` with the verified SHA-256 in `python-pyicloud/PKGBUILD`, and added `.github/ISSUE_TEMPLATE/bug.yml` + `SECURITY.md`.
+
 ## [0.1.0-4] - 2026-12-13
 
 ### Security & Hardening

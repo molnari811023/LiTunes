@@ -102,6 +102,7 @@ struct AppState {
     log_full: bool,
     log_follow: bool,
     log_scroll: usize,
+    log_visible_rows: std::cell::Cell<usize>,
     log_filter: log::Level,
     device: Option<DeviceSummary>,
     device_err: Option<String>,
@@ -146,6 +147,7 @@ impl AppState {
             log_full: false,
             log_follow: true,
             log_scroll: 0,
+            log_visible_rows: std::cell::Cell::new(20),
             log_filter: log::Level::Debug,
             device: None,
             device_err: None,
@@ -249,9 +251,23 @@ impl AppState {
 
     fn scroll_log_up(&mut self, lines: usize) {
         self.log_follow = false;
-        // The renderer clamps this to the real maximum; keeping a sane upper
-        // bound here avoids unbounded growth while a key is held down.
-        self.log_scroll = (self.log_scroll + lines).min(self.log.len());
+        let max = self
+            .log
+            .max_scroll(self.log_filter, self.log_visible_rows.get().max(1));
+        self.log_scroll = (self.log_scroll + lines).min(max);
+    }
+
+    fn cycle_log_filter(&mut self) {
+        self.log_filter = match self.log_filter {
+            log::Level::Debug => log::Level::Info,
+            log::Level::Info => log::Level::Warn,
+            log::Level::Warn => log::Level::Error,
+            log::Level::Error => log::Level::Debug,
+        };
+        let max = self
+            .log
+            .max_scroll(self.log_filter, self.log_visible_rows.get().max(1));
+        self.log_scroll = self.log_scroll.min(max);
     }
 
     fn scroll_log_down(&mut self, lines: usize) {
@@ -935,7 +951,9 @@ fn ui(f: &mut Frame<'_>, app: &AppState) {
 
     render_header(f, root[0], app);
 
-    if app.section == Section::Media {
+    if app.log_full {
+        render_full_log(f, root[1], app);
+    } else if app.section == Section::Media {
         render_media_pane(f, root[1], &app.media_mgr);
     } else {
         let body = Layout::default()
@@ -962,10 +980,6 @@ fn ui(f: &mut Frame<'_>, app: &AppState) {
 
     if bar_rows > 0 {
         render_log_bar(f, root[2], app);
-    }
-
-    if app.log_full {
-        render_full_log(f, f.area(), app);
     }
 
     if app.show_exit_menu {
@@ -1051,9 +1065,20 @@ fn render_log_bar(f: &mut Frame<'_>, area: Rect, app: &AppState) {
 }
 
 fn render_full_log(f: &mut Frame<'_>, area: Rect, app: &AppState) {
+    let total_filtered = app
+        .log
+        .iter()
+        .filter(|line| line.level.allows(app.log_filter))
+        .count();
+    let scroll = if app.log_follow { 0 } else { app.log_scroll };
+    let pos_label = if scroll == 0 {
+        format!("{total_filtered} lines · live")
+    } else {
+        format!("{total_filtered} lines · +{scroll} up")
+    };
     let title = format!(
-        " Teljes log — F12 / Esc: vissza · f: follow ({}) · 1/2/3: {} · PgUp/PgDn: görgetés ",
-        if app.log_follow { "be" } else { "ki" },
+        " Log ({pos_label}) · ↑/↓/PgUp/PgDn/Home/End: scroll · f: follow ({}) · l: {} · c: clear · Esc/F12: back ",
+        if app.log_follow { "on" } else { "off" },
         app.log_filter.badge()
     );
     let block = Block::default()
@@ -1069,13 +1094,19 @@ fn render_full_log(f: &mut Frame<'_>, area: Rect, app: &AppState) {
         .split(inner);
 
     let visible = rows[0].height as usize;
-    let scroll = if app.log_follow { 0 } else { app.log_scroll };
-    let lines: Vec<Line<'_>> = app
+    app.log_visible_rows.set(visible);
+    let mut lines: Vec<Line<'_>> = app
         .log
         .window_filtered(app.log_filter, visible, scroll)
         .into_iter()
         .map(log::LogLine::render)
         .collect();
+    if lines.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "(no log entries yet)",
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
     f.render_widget(Paragraph::new(lines), rows[0]);
     render_progress_line(f, rows[1], app);
 }
@@ -1392,19 +1423,31 @@ async fn run_loop(
                 continue;
             }
             if app.log_full {
+                if key.code == KeyCode::Char('l')
+                    && key.modifiers.contains(KeyModifiers::CONTROL)
+                {
+                    app.log_full = false;
+                    continue;
+                }
                 match key.code {
                     KeyCode::F(12) | KeyCode::Char('`') | KeyCode::Esc => {
                         app.log_full = false;
+                    }
+                    KeyCode::Char('q') | KeyCode::F(10) => {
+                        app.show_exit_menu = true;
+                        app.exit_menu_idx = 0;
                     }
                     KeyCode::PageUp => app.scroll_log_up(10),
                     KeyCode::PageDown => app.scroll_log_down(10),
                     KeyCode::Up | KeyCode::Char('k') => app.scroll_log_up(1),
                     KeyCode::Down | KeyCode::Char('j') => app.scroll_log_down(1),
-                    KeyCode::Home => {
+                    KeyCode::Home | KeyCode::Char('g') => {
                         app.log_follow = false;
-                        app.log_scroll = app.log.len();
+                        app.log_scroll = app
+                            .log
+                            .max_scroll(app.log_filter, app.log_visible_rows.get().max(1));
                     }
-                    KeyCode::End => {
+                    KeyCode::End | KeyCode::Char('G') => {
                         app.log_follow = true;
                         app.log_scroll = 0;
                     }
@@ -1414,9 +1457,12 @@ async fn run_loop(
                             app.log_scroll = 0;
                         }
                     }
-                    KeyCode::Char('1') => app.log_filter = log::Level::Debug,
-                    KeyCode::Char('2') => app.log_filter = log::Level::Info,
-                    KeyCode::Char('3') => app.log_filter = log::Level::Warn,
+                    KeyCode::Char('l') => app.cycle_log_filter(),
+                    KeyCode::Char('c') => {
+                        app.log.clear();
+                        app.log_scroll = 0;
+                        app.log_follow = true;
+                    }
                     _ => {}
                 }
                 continue;

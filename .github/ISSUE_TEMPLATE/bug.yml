@@ -1,0 +1,45 @@
+name: Bug report / Device test report
+description: Report a bug or share test results from your Linux distro / iPhone / iOS version.
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing **LiTunes**! Because this is a solo-maintained project tested on a single iPhone, real-world reports from other models, iOS versions, and Linux distros are hugely helpful.
+  - type: input
+    id: distro
+    attributes:
+      label: Linux distribution & kernel
+      placeholder: "e.g. Arch Linux / Ubuntu 24.04 / Fedora 41"
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: iPhone / iPad model & iOS version
+      placeholder: "e.g. iPhone 15, iOS 18.2"
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: LiTunes version
+      placeholder: "Output of `litunes --version` or package version (e.g. 0.1.0-5)"
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Anonymized environment diagnostics (`litunes doctor --json`)
+      description: Run `litunes doctor --json` and paste the output below (no UDID, hostname, or Apple ID is included).
+      render: json
+    validations:
+      required: false
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened & steps to reproduce
+      description: Describe the command/TUI action you ran, what you expected, and what actually happened.
+    validations:
+      required: true
