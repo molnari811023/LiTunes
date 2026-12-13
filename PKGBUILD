@@ -1,4 +1,4 @@
-# Maintainer: István Molnár <molnari811023@gmail.com>
+# Maintainer: István Molnár <molnaristvan81@proton.me>
 # Note: build from the repository root (makepkg -Cf --clean).
 
 pkgname=litunes

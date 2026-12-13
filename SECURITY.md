@@ -11,7 +11,7 @@ If you discover a security issue (for example, credential/session handling, back
 Instead, report it privately via GitHub Security Advisories:
 - https://github.com/molnari811023/LiTunes/security/advisories/new
 
-Or contact the maintainer directly via email (`molnari811023@gmail.com`).
+Or contact the maintainer directly via email (`molnaristvan81@proton.me`).
 
 ## Security Design Notes
 
