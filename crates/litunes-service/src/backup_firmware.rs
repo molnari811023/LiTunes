@@ -73,11 +73,42 @@ fn litunes_py(name: &str) -> PathBuf {
         .join(name)
 }
 
+const DEFAULT_CMD_TIMEOUT_SECS: u64 = 300;
+const DEFAULT_EXPORT_TIMEOUT_SECS: u64 = 1800;
+const DEFAULT_STREAM_IDLE_TIMEOUT_SECS: u64 = 600;
+
+fn configured_timeout(default_secs: u64) -> std::time::Duration {
+    std::env::var("LITUNES_CMD_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .map(std::time::Duration::from_secs)
+        .unwrap_or_else(|| std::time::Duration::from_secs(default_secs))
+}
+
+async fn output_with_timeout(
+    mut cmd: tokio::process::Command,
+    timeout: std::time::Duration,
+    label: &str,
+) -> Result<std::process::Output> {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let child = cmd.spawn().with_context(|| format!("spawning ({label})"))?;
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(res) => res.with_context(|| format!("waiting for ({label})")),
+        Err(_) => anyhow::bail!(
+            "{label} timed out after {}s (process killed)",
+            timeout.as_secs()
+        ),
+    }
+}
+
 async fn run_cmd(program: &str, args: &[String], label: &str) -> Result<ServiceCommandResult> {
-    let out = tokio::process::Command::new(program)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .output()
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args);
+    let out = output_with_timeout(cmd, configured_timeout(DEFAULT_CMD_TIMEOUT_SECS), label)
         .await
         .with_context(|| format!("running {program} ({label})"))?;
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -140,14 +171,17 @@ async fn run_python_script_json_env(
     #[cfg(not(windows))]
     let py = "python3";
     let mut cmd = tokio::process::Command::new(py);
-    cmd.args(&full).stdin(std::process::Stdio::null());
+    cmd.args(&full);
     for (k, v) in envs {
         cmd.env(k, v);
     }
-    let out = cmd
-        .output()
-        .await
-        .with_context(|| format!("running {py} ({label})"))?;
+    let out = output_with_timeout(
+        cmd,
+        configured_timeout(DEFAULT_EXPORT_TIMEOUT_SECS),
+        label,
+    )
+    .await
+    .with_context(|| format!("running {py} ({label})"))?;
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
     let report = serde_json::from_str::<serde_json::Value>(&stdout).ok();
@@ -365,6 +399,26 @@ async fn run_streaming_cmd<F>(
     program: &str,
     args: &[String],
     label: &str,
+    on_progress: F,
+) -> Result<ServiceCommandResult>
+where
+    F: FnMut(String) + Send,
+{
+    run_streaming_cmd_with_idle_timeout(
+        program,
+        args,
+        label,
+        configured_timeout(DEFAULT_STREAM_IDLE_TIMEOUT_SECS),
+        on_progress,
+    )
+    .await
+}
+
+async fn run_streaming_cmd_with_idle_timeout<F>(
+    program: &str,
+    args: &[String],
+    label: &str,
+    idle_timeout: std::time::Duration,
     mut on_progress: F,
 ) -> Result<ServiceCommandResult>
 where
@@ -377,6 +431,7 @@ where
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .with_context(|| format!("spawning {program}"))?;
 
@@ -448,14 +503,30 @@ where
     });
     drop(tx);
 
-    while let Some(line) = rx.recv().await {
-        on_progress(line);
+    loop {
+        match tokio::time::timeout(idle_timeout, rx.recv()).await {
+            Ok(Some(line)) => on_progress(line),
+            Ok(None) => break,
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                anyhow::bail!(
+                    "{label} timed out after {}s of inactivity (process killed)",
+                    idle_timeout.as_secs()
+                );
+            }
+        }
     }
 
-    let status = child
-        .wait()
-        .await
-        .with_context(|| format!("waiting for {program}"))?;
+    let status = match tokio::time::timeout(std::time::Duration::from_secs(30), child.wait()).await
+    {
+        Ok(res) => res.with_context(|| format!("waiting for {program}"))?,
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            anyhow::bail!("{label} hung while exiting after closing output (process killed)");
+        }
+    };
     let out_txt = h_out.await.unwrap_or_default();
     let err_txt = h_err.await.unwrap_or_default();
     ensure!(
@@ -1100,13 +1171,16 @@ pub async fn backup_encryption(
     // `encryption on|off [PWD] DIRECTORY`, omitting PWD would make
     // idevicebackup2 treat the directory as the password.
     let state = if enable { "on" } else { "off" };
-    let output = tokio::process::Command::new("idevicebackup2")
-        .args(["-u", &dev.udid, "encryption", state, password])
-        .arg(&root)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
-        .context("running idevicebackup2 (is libimobiledevice installed?)")?;
+    let mut cmd = tokio::process::Command::new("idevicebackup2");
+    cmd.args(["-u", &dev.udid, "encryption", state, password])
+        .arg(&root);
+    let output = output_with_timeout(
+        cmd,
+        configured_timeout(DEFAULT_CMD_TIMEOUT_SECS),
+        "backup-encryption",
+    )
+    .await
+    .context("running idevicebackup2 (is libimobiledevice installed?)")?;
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     anyhow::ensure!(
@@ -1285,5 +1359,38 @@ mod tests {
             backup_tool_args(None, dir, true),
             ["backup", "--full", "/backups/phone"]
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn output_with_timeout_kills_stalled_subprocess() {
+        let mut cmd = tokio::process::Command::new("sleep");
+        cmd.arg("30");
+        let start = std::time::Instant::now();
+        let err = output_with_timeout(cmd, std::time::Duration::from_millis(150), "sleep-test")
+            .await
+            .expect_err("stalled process must time out");
+        assert!(err.to_string().contains("timed out"), "unexpected err: {err}");
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn streaming_cmd_watchdog_kills_idle_subprocess() {
+        let start = std::time::Instant::now();
+        let err = run_streaming_cmd_with_idle_timeout(
+            "sleep",
+            &["30".to_string()],
+            "stream-idle-test",
+            std::time::Duration::from_millis(150),
+            |_| {},
+        )
+        .await
+        .expect_err("idle streaming process must time out");
+        assert!(
+            err.to_string().contains("inactivity"),
+            "unexpected err: {err}"
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 }

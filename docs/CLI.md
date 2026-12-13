@@ -636,8 +636,7 @@ $ printf '%s\n' "my-password" | litunes service backup-extract ~/iphone-backup/<
 
 Available categories: `all`, `messages`, `contacts`, `contacts-images`,
 `calls`, `voicememos`, `notes`, `whatsapp`, `safari-bookmarks`, `safari-history`,
-`safari-tabs`, `calendar`, `health`, `journal`, `books-annotations`, `shortcuts`,
-`maps`.
+`safari-tabs`, `calendar`, `health`, `journal`, `books-annotations`.
 
 Then export readable files (VCF/CSV/JSON/TXT/ICS/HTML/MD):
 
@@ -907,6 +906,10 @@ When `--json` is set and a command fails, `litunes` exits with status `1` and wr
 |---|---|
 | `LITUNES_SCRIPTS_DIR` | Directory containing the bundled Python helper scripts |
 | `LITUNES_ICLOUD_PY` | Explicit path to `litunes_icloud.py` |
+| `PYICLOUD_SESSION_DIR` | Shared iCloud session/cookie directory (default `~/.local/share/pyicloud`) |
+| `LITUNES_BACKUP_PASSWORD` | Backup encryption/decryption password (alternative to `--password-stdin`) |
+| `LITUNES_STORE_PASSWORD` | App Store login password (alternative to `--password-stdin`) |
+| `LITUNES_CMD_TIMEOUT_SECS` | Override subprocess / streaming inactivity timeout in seconds |
 
 The scripts are searched next to the executable (`share/litunes/scripts`),
 in the repository `scripts/` folder, and in the current directory. Setting the
@@ -1029,6 +1032,7 @@ In the repository under `scripts/`, or installed under
 | `litunes ui nav` | Print the 5-tab navigation tree |
 | `litunes device list` | List USB/Wi-Fi devices |
 | `litunes device info` | Device overview |
+| `litunes doctor` | Anonymized environment & dependency diagnostics (no device needed) |
 | `litunes --help` | List all modules |
 
 ### Media
@@ -1037,6 +1041,7 @@ In the repository under `scripts/`, or installed under
 |---|---|
 | `litunes media init [--dry-run] [--yes]` | Initialize a never-synced iPhone media library |
 | `litunes media verify [kind]` | Audit media rows against `MediaLibrary.sqlitedb` + AFC |
+| `litunes media stats [kind]` | Aggregate counts (tracks/albums/artists/duration_ms/bytes) |
 | `litunes media categories` | Supported categories and capabilities |
 | `litunes media list <kind>` | List items of a category |
 | `litunes media add <kind> [--no-verify] <files...>` | Upload files (with automatic read-back verification) |

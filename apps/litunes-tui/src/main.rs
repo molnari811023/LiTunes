@@ -1123,11 +1123,32 @@ fn render_exit_menu(f: &mut Frame<'_>, area: Rect, app: &AppState) {
     f.render_stateful_widget(list, popup, &mut ls);
 }
 
+fn restore_terminal() {
+    let _ = disable_raw_mode();
+    let mut stdout = io::stdout();
+    let _ = execute!(stdout, LeaveAlternateScreen, crossterm::cursor::Show);
+}
+
+struct TerminalGuard;
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        restore_terminal();
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
 
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal();
+        prev_hook(info);
+    }));
+
     enable_raw_mode()?;
+    let _guard = TerminalGuard;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
     let backend = CrosstermBackend::new(stdout);
@@ -1139,10 +1160,7 @@ async fn main() -> Result<()> {
     spawn_refresh(args.device.clone(), tx.clone());
 
     let res = run_loop(&mut terminal, &mut app, &mut rx, &tx, &mut log_rx).await;
-
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
+    drop(_guard);
     res
 }
 
@@ -1235,7 +1253,9 @@ async fn run_loop(
                         app.udid = Some(first.udid.clone());
                     }
                 }
-                BackendMsg::DevicesList(Err(_)) => {}
+                BackendMsg::DevicesList(Err(e)) => {
+                    log::warn("device", format!("device discovery failed: {e}"));
+                }
                 BackendMsg::DeviceSummary(Ok(d)) => {
                     app.device = Some(d);
                     app.device_err = None;
@@ -1248,12 +1268,16 @@ async fn run_loop(
                     app.status = "No device".into();
                 }
                 BackendMsg::Battery(Ok(b)) => app.battery = Some(b),
-                BackendMsg::Battery(Err(_)) => {}
+                BackendMsg::Battery(Err(e)) => {
+                    log::warn("battery", format!("battery read failed: {e}"));
+                }
                 BackendMsg::Storage(Ok(ds)) => {
                     app.storage = Some(ds.summary.clone());
                     app.detailed_storage = Some(ds);
                 }
-                BackendMsg::Storage(Err(_)) => {}
+                BackendMsg::Storage(Err(e)) => {
+                    log::warn("storage", format!("storage read failed: {e}"));
+                }
                 BackendMsg::Apps(Ok(a)) => {
                     app.apps = a;
                     app.apps_err = None;
@@ -1333,10 +1357,13 @@ async fn run_loop(
                     KeyCode::Char('y') | KeyCode::Char('2') => break,
                     KeyCode::Char('3') => {
                         let tmp = std::env::temp_dir();
-                        let _ = litunes_media::unmount_media(
+                        if let Err(e) = litunes_media::unmount_media(
                             &tmp.join("iphone-afc"),
                             &tmp.join("iphone_media"),
-                        );
+                        ) {
+                            log::warn("mount", format!("unmount on exit failed: {e:#}"));
+                            eprintln!("Warning: unmount_media failed on exit: {e:#}");
+                        }
                         break;
                     }
                     KeyCode::Up | KeyCode::Char('k') => {
@@ -1350,10 +1377,13 @@ async fn run_loop(
                         1 => break,
                         _ => {
                             let tmp = std::env::temp_dir();
-                            let _ = litunes_media::unmount_media(
+                            if let Err(e) = litunes_media::unmount_media(
                                 &tmp.join("iphone-afc"),
                                 &tmp.join("iphone_media"),
-                            );
+                            ) {
+                                log::warn("mount", format!("unmount on exit failed: {e:#}"));
+                                eprintln!("Warning: unmount_media failed on exit: {e:#}");
+                            }
                             break;
                         }
                     },

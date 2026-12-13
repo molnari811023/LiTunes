@@ -17,8 +17,6 @@ into portable, human-readable formats completely offline:
   - health          : `healthdb_secure.sqlite`  -> `health.csv`, `workouts.csv`, `export.xml`
   - journal         : `moments.sqlite`          -> `journal.md` + `journal.json`
   - books-annotations: `AEAnnotation_*.sqlite`  -> `highlights.csv/md`, `annotations.json`, `library.csv`
-  - shortcuts       : `Shortcuts.sqlite`        -> `shortcuts.json/csv`, `shortcut_actions.json`
-  - maps            : `MapsSync_0.0.1`          -> `favorites.csv`, `guides.json`, `history.csv`
 
 Requirements:
   - Standard Python 3 (`sqlite3`, `csv`, `json`, `plistlib`) - no device connection needed.
@@ -77,8 +75,6 @@ EXPORT_CATEGORIES = (
     "health",
     "journal",
     "books-annotations",
-    "shortcuts",
-    "maps",
 )
 
 
@@ -365,7 +361,7 @@ def export_contacts(db_path: Path, out_dir: Path) -> tuple[int, list[str], list[
     if not db_path.exists():
         return 0, [f"missing: {db_path}"], []
     out_dir.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(str(db_path))
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
 
     multis: dict[int, dict[str, list[str]]] = {}
@@ -497,7 +493,7 @@ def export_messages(db_path: Path, out_dir: Path) -> tuple[int, list[str], list[
     if not db_path.exists():
         return 0, [f"missing: {db_path}"], []
     out_dir.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(str(db_path))
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
     msg_cols = _table_columns(con, "message")
     chat_cols = _table_columns(con, "chat")
@@ -713,7 +709,7 @@ def export_calls(db_path: Path, out_dir: Path) -> tuple[int, list[str], list[dic
     if not db_path.exists():
         return 0, [f"missing: {db_path}"], []
     out_dir.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(str(db_path))
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
     cols = _table_columns(con, "ZCALLRECORD")
     addr_expr = "ZADDRESS" if "ZADDRESS" in cols else "''"
@@ -884,7 +880,7 @@ def export_notes(db_path: Path, out_dir: Path) -> tuple[int, list[str], list[dic
     if not db_path.exists():
         return 0, [f"missing: {db_path}"], []
     out_dir.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(str(db_path))
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
     cols = _table_columns(con, "ZICCLOUDSYNCINGOBJECT")
     snip_expr = "o.ZSNIPPET" if "ZSNIPPET" in cols else "''"
@@ -1961,6 +1957,69 @@ def _rtf_to_text(blob: Any) -> str:
     return result.strip()
 
 
+def _parse_journal_metadata(raw: Any) -> dict[str, Any]:
+    """Parse Apple Journal ZASSETMETADATA (often prefixed with a 0x01 version byte)."""
+    if raw is None:
+        return {}
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        text = bytes(raw).decode("utf-8", errors="replace")
+    else:
+        text = str(raw)
+    idx = text.find("{")
+    if idx < 0:
+        return {}
+    try:
+        parsed = json.loads(text[idx:])
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def _extract_journal_locations(meta: dict[str, Any]) -> list[dict[str, Any]]:
+    """Collect lat/lon/placeName/typeOfPlace entries from flat or nested Journal metadata."""
+    found: list[dict[str, Any]] = []
+
+    def _visit(obj: Any) -> None:
+        if isinstance(obj, dict):
+            lat = obj.get("lat") if obj.get("lat") is not None else obj.get("latitude")
+            lon = obj.get("lon") if obj.get("lon") is not None else obj.get("longitude")
+            place = obj.get("placeName") or obj.get("place_name")
+            place_type = obj.get("typeOfPlace") or obj.get("type_of_place")
+            if lat is not None or lon is not None or place or place_type:
+                loc: dict[str, Any] = {}
+                if lat is not None:
+                    loc["lat"] = lat
+                if lon is not None:
+                    loc["lon"] = lon
+                if place:
+                    loc["place_name"] = str(place)
+                if place_type:
+                    loc["type_of_place"] = str(place_type)
+                if loc and loc not in found:
+                    found.append(loc)
+            for v in obj.values():
+                if isinstance(v, (dict, list)):
+                    _visit(v)
+        elif isinstance(obj, list):
+            for item in obj:
+                if isinstance(item, (dict, list)):
+                    _visit(item)
+
+    _visit(meta)
+    return found
+
+
+def _extract_journal_reflection(meta: dict[str, Any]) -> str:
+    """Decode reflection prompt text (plain or RTF) from Journal asset metadata."""
+    for key in ("prompt", "reflectionPrompt", "promptText", "reflection", "text"):
+        val = meta.get(key)
+        if isinstance(val, str) and val.strip():
+            decoded = _rtf_to_text(val) if val.lstrip().startswith("{\\rtf") else val.strip()
+            if decoded:
+                return decoded
+    return ""
+
+
 def export_journal(db_path: Path, out_dir: Path) -> tuple[int, list[str], list[dict[str, Any]]]:
     if not db_path.exists():
         return 0, [f"missing: {db_path}"], []
@@ -1983,6 +2042,104 @@ def export_journal(db_path: Path, out_dir: Path) -> tuple[int, list[str], list[d
         ORDER BY ZENTRYDATE
         """
     ).fetchall()
+
+    # Load file attachments indexed by ZASSET (when table exists).
+    file_att_by_asset: dict[int, list[dict[str, Any]]] = {}
+    if _has_table(con, "ZJOURNALENTRYASSETFILEATTACHMENTMO"):
+        fcols = _table_columns(con, "ZJOURNALENTRYASSETFILEATTACHMENTMO")
+        asset_col = "ZASSET" if "ZASSET" in fcols else "NULL"
+        fpath_col = "ZFILEPATH" if "ZFILEPATH" in fcols else "NULL"
+        fname_col = "ZNAME" if "ZNAME" in fcols else "NULL"
+        for fr in con.execute(
+            f"SELECT Z_PK, {asset_col} AS asset_pk, {fpath_col} AS fpath, {fname_col} AS fname "
+            "FROM ZJOURNALENTRYASSETFILEATTACHMENTMO"
+        ):
+            apk = fr["asset_pk"]
+            if apk is None:
+                continue
+            file_att_by_asset.setdefault(int(apk), []).append(
+                {"path": fr["fpath"], "name": fr["fname"]}
+            )
+
+    # Copy any extracted attachment files from Library/Attachments into out_dir/attachments/.
+    attachments_src = db_path.parent / "Attachments"
+    copied_by_rel: dict[str, str] = {}
+    copied_by_name: dict[str, str] = {}
+    attachment_count = 0
+    if attachments_src.is_dir():
+        for src in sorted(attachments_src.rglob("*")):
+            if not src.is_file():
+                continue
+            rel = src.relative_to(attachments_src)
+            dest = out_dir / "attachments" / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(src.read_bytes())
+            rel_out = f"attachments/{rel.as_posix()}"
+            copied_by_rel[rel.as_posix()] = rel_out
+            copied_by_rel[f"Attachments/{rel.as_posix()}"] = rel_out
+            copied_by_rel[f"Library/Attachments/{rel.as_posix()}"] = rel_out
+            copied_by_name[src.name] = rel_out
+            attachment_count += 1
+
+    # Load assets indexed by ZENTRY (when table exists).
+    assets_by_entry: dict[int, list[dict[str, Any]]] = {}
+    if _has_table(con, "ZJOURNALENTRYASSETMO"):
+        acols = _table_columns(con, "ZJOURNALENTRYASSETMO")
+        entry_col = "ZENTRY" if "ZENTRY" in acols else "NULL"
+        type_col = "ZASSETTYPE" if "ZASSETTYPE" in acols else "NULL"
+        ctype_col = "ZCONTENTTYPE" if "ZCONTENTTYPE" in acols else "NULL"
+        meta_col = "ZASSETMETADATA" if "ZASSETMETADATA" in acols else "NULL"
+        atitle_col = "ZTITLE" if "ZTITLE" in acols else "NULL"
+        fatt_col = "ZFILEATTACHMENT" if "ZFILEATTACHMENT" in acols else "NULL"
+        for ar in con.execute(
+            f"SELECT Z_PK, {entry_col} AS entry_pk, {type_col} AS asset_type, "
+            f"{ctype_col} AS content_type, {meta_col} AS metadata, "
+            f"{atitle_col} AS asset_title, {fatt_col} AS file_att "
+            "FROM ZJOURNALENTRYASSETMO ORDER BY Z_PK"
+        ):
+            epk = ar["entry_pk"]
+            if epk is None:
+                continue
+            meta = _parse_journal_metadata(ar["metadata"])
+            locations = _extract_journal_locations(meta)
+            reflection = _extract_journal_reflection(meta)
+            asset_files: list[dict[str, str]] = []
+            raw_files = list(file_att_by_asset.get(int(ar["Z_PK"]), []))
+            if ar["file_att"]:
+                raw_files.append({"path": str(ar["file_att"]), "name": Path(str(ar["file_att"])).name})
+            for rf in raw_files:
+                raw_p = str(rf.get("path") or "").lstrip("/")
+                fname = str(rf.get("name") or (Path(raw_p).name if raw_p else ""))
+                resolved = copied_by_rel.get(raw_p) or (copied_by_name.get(fname) if fname else None)
+                entry_file: dict[str, str] = {}
+                if fname:
+                    entry_file["name"] = fname
+                if raw_p:
+                    entry_file["source_path"] = raw_p
+                if resolved:
+                    entry_file["exported_path"] = resolved
+                if entry_file:
+                    asset_files.append(entry_file)
+
+            asset_obj: dict[str, Any] = {
+                "id": ar["Z_PK"],
+                "type": ar["asset_type"] or "unknown",
+            }
+            if ar["content_type"]:
+                asset_obj["content_type"] = ar["content_type"]
+            atitle = _rtf_to_text(ar["asset_title"]) if ar["asset_title"] else ""
+            if atitle:
+                asset_obj["title"] = atitle
+            if locations:
+                asset_obj["locations"] = locations
+            if reflection:
+                asset_obj["reflection"] = reflection
+            if asset_files:
+                asset_obj["files"] = asset_files
+            if meta:
+                asset_obj["metadata"] = meta
+            assets_by_entry.setdefault(int(epk), []).append(asset_obj)
+
     con.close()
 
     items: list[dict[str, Any]] = []
@@ -1991,30 +2148,48 @@ def export_journal(db_path: Path, out_dir: Path) -> tuple[int, list[str], list[d
         title = _rtf_to_text(r["title"]) or "(untitled)"
         body = _rtf_to_text(r["text"])
         when = _fmt_apple_ts(r["entry_date"])
-        items.append(
-            {
-                "id": r["Z_PK"],
-                "date": when,
-                "title": title,
-                "text": body,
-                "flagged": bool(r["flagged"]),
-                "draft": bool(r["draft"]),
-                "deleted": bool(r["deleted"]),
-            }
-        )
-        md_lines += [f"## {title}", "", f"*{when}*", "", body, "", "---", ""]
+        entry_assets = assets_by_entry.get(int(r["Z_PK"]), [])
+        item: dict[str, Any] = {
+            "id": r["Z_PK"],
+            "date": when,
+            "title": title,
+            "text": body,
+            "flagged": bool(r["flagged"]),
+            "draft": bool(r["draft"]),
+            "deleted": bool(r["deleted"]),
+        }
+        if entry_assets:
+            item["assets"] = entry_assets
+        items.append(item)
 
-    # Attachments live next to the database in the same app-group container.
-    attachments_src = db_path.parent / "Attachments"
-    attachment_count = 0
-    if attachments_src.is_dir():
-        for src in sorted(attachments_src.rglob("*")):
-            if not src.is_file():
-                continue
-            dest = out_dir / "attachments" / src.relative_to(attachments_src)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(src.read_bytes())
-            attachment_count += 1
+        md_lines += [f"## {title}", "", f"*{when}*", ""]
+        if body:
+            md_lines += [body, ""]
+        for asset in entry_assets:
+            if asset.get("reflection"):
+                md_lines += [f"> **Reflection:** {asset['reflection']}", ""]
+            for loc in asset.get("locations", []):
+                parts = []
+                if loc.get("place_name"):
+                    parts.append(loc["place_name"])
+                if loc.get("type_of_place"):
+                    parts.append(f"({loc['type_of_place']})")
+                if loc.get("lat") is not None and loc.get("lon") is not None:
+                    parts.append(f"[{loc['lat']}, {loc['lon']}]")
+                if parts:
+                    md_lines.append(f"- Location: {' '.join(parts)}")
+            for f in asset.get("files", []):
+                rel_p = f.get("exported_path") or f.get("source_path") or ""
+                fname = f.get("name") or Path(rel_p).name or "attachment"
+                if rel_p:
+                    ext = Path(rel_p).suffix.lower()
+                    if ext in {".jpg", ".jpeg", ".png", ".heic", ".webp", ".gif"}:
+                        md_lines.append(f"![{fname}]({rel_p})")
+                    else:
+                        md_lines.append(f"- Attachment: [{fname}]({rel_p})")
+        if entry_assets:
+            md_lines.append("")
+        md_lines += ["---", ""]
 
     files = [
         _write_json(out_dir / "journal.json", items, rows=len(items)),
@@ -2461,198 +2636,6 @@ def export_books_annotations(
     return len(items), warnings, files
 
 
-def export_shortcuts(db_path: Path, out_dir: Path) -> tuple[int, list[str], list[dict[str, Any]]]:
-    if not db_path.exists():
-        return 0, [f"missing: {db_path}"], []
-    out_dir.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    con.row_factory = sqlite3.Row
-    if not _has_table(con, "ZSHORTCUT"):
-        con.close()
-        return 0, ["Shortcuts.sqlite has no ZSHORTCUT table"], []
-
-    shortcut_records = _table_records(con, "ZSHORTCUT")
-    action_records = _table_records(con, "ZSHORTCUTACTIONS")
-    con.close()
-
-    # Group ZSHORTCUTACTIONS rows by any integer column that references a
-    # shortcut (Core Data relationship columns are named after the entity).
-    actions_by_shortcut: dict[Any, list[dict[str, Any]]] = {}
-    for action in action_records:
-        fk = None
-        for key, value in action.items():
-            upper = key.upper()
-            if "SHORTCUT" in upper and isinstance(value, int):
-                fk = value
-                break
-        if fk is not None:
-            actions_by_shortcut.setdefault(fk, []).append(action)
-
-    items: list[dict[str, Any]] = []
-    for record in shortcut_records:
-        pk = record.get("Z_PK")
-        actions = actions_by_shortcut.get(pk, [])
-        if not actions:
-            actions = _find_workflow_actions(record) or []
-        action_names: list[str] = []
-        for action in actions:
-            if isinstance(action, dict):
-                direct = _pick(
-                    action, "WFWorkflowActionIdentifier", "identifier", "ZIDENTIFIER", default=""
-                )
-                if direct:
-                    action_names.append(str(direct))
-                else:
-                    # ZSHORTCUTACTIONS.ZDATA is a binary plist whose first
-                    # element holds `WFWorkflowActionIdentifier`.
-                    action_names.extend(_workflow_action_ids(action))
-            else:
-                action_names.append(str(action))
-        items.append(
-            {
-                "name": _pick(record, "ZNAME", "ZNAME1", default="(untitled)"),
-                "workflow_id": _pick(record, "ZWORKFLOWID", "ZUUID"),
-                "action_count": _pick(
-                    record,
-                    "ZACTIONCOUNT",
-                    default=len(actions) if actions else None,
-                ),
-                "actions": actions,
-                "action_identifiers": [name for name in action_names if name],
-                "associated_app": _pick(
-                    record,
-                    "ZASSOCIATEDAPP",
-                    "ZASSOCIATEDAPPBUNDLEID",
-                    "ZASSOCIATEDAPPBUNDLEIDENTIFIER",
-                    "ZBUNDLEID",
-                ),
-                "created_at": _fmt_apple_iso(_pick(record, "ZCREATIONDATE")),
-                "modified_at": _fmt_apple_iso(
-                    _pick(record, "ZLASTMODIFIEDDATE", "ZMODIFICATIONDATE")
-                ),
-                "last_run_at": _fmt_apple_iso(
-                    _pick(record, "ZLASTRUNDATE", "ZLASTRUNEVENTDATE")
-                ),
-            }
-        )
-
-    files = [
-        _write_json(
-            out_dir / "shortcuts.json",
-            {"schema": "litunes.shortcuts.export", "shortcuts": items},
-            rows=len(items),
-        ),
-        _records_csv(
-            out_dir / "shortcuts.csv",
-            [
-                {
-                    **item,
-                    "actions": ", ".join(item["action_identifiers"]),
-                }
-                for item in items
-            ],
-            [
-                "name",
-                "action_count",
-                "associated_app",
-                "created_at",
-                "last_run_at",
-                "actions",
-            ],
-        ),
-    ]
-    if action_records:
-        files.append(
-            _write_json(
-                out_dir / "shortcut_actions.json",
-                action_records,
-                rows=len(action_records),
-            )
-        )
-    warnings = []
-    if not action_records and not any(item["actions"] for item in items):
-        warnings.append("no ZSHORTCUTACTIONS rows and no embedded WFWorkflowActions blob")
-    return len(items), warnings, files
-
-
-def export_maps(db_path: Path, out_dir: Path) -> tuple[int, list[str], list[dict[str, Any]]]:
-    if not db_path.exists():
-        return 0, [f"missing: {db_path}"], []
-    out_dir.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    con.row_factory = sqlite3.Row
-    tables = {
-        "favorites": _table_records(con, "ZFAVORITEITEM"),
-        "history": _table_records(con, "ZHISTORYITEM"),
-        "collections": _table_records(con, "ZCOLLECTION"),
-        "collection_items": _table_records(con, "ZCOLLECTIONITEM"),
-    }
-    known_tables = [
-        table
-        for table in ("ZFAVORITEITEM", "ZHISTORYITEM", "ZCOLLECTION", "ZCOLLECTIONITEM")
-        if _has_table(con, table)
-    ]
-    con.close()
-
-    def scalar_columns(records: list[dict[str, Any]], preferred: list[str]) -> list[str]:
-        if not records:
-            return preferred
-        available = set(records[0].keys())
-        selected = [name for name in preferred if name in available]
-        # Keep the export useful even if a future iOS renames the attributes.
-        for name in records[0].keys():
-            if name.startswith("Z") and name not in selected:
-                value = records[0][name]
-                if not isinstance(value, (dict, list)):
-                    selected.append(name)
-        return selected
-
-    favorite_cols = scalar_columns(
-        tables["favorites"],
-        ["name", "address", "latitude", "longitude", "created_at", "ZNAME", "ZADDRESS",
-         "ZLATITUDE", "ZLONGITUDE", "ZCREATIONDATE"],
-    )
-    history_cols = scalar_columns(
-        tables["history"],
-        ["name", "query", "latitude", "longitude", "timestamp", "ZNAME", "ZQUERY",
-         "ZLATITUDE", "ZLONGITUDE", "ZTIMESTAMP", "ZCREATIONDATE"],
-    )
-    files: list[dict[str, Any]] = []
-    if tables["favorites"]:
-        files.append(_records_csv(out_dir / "favorites.csv", tables["favorites"], favorite_cols))
-    if tables["history"]:
-        files.append(_records_csv(out_dir / "history.csv", tables["history"], history_cols))
-    guides = {
-        "schema": "litunes.maps.export",
-        "collections": tables["collections"],
-        "collection_items": tables["collection_items"],
-    }
-    if tables["collections"] or tables["collection_items"]:
-        files.append(
-            _write_json(
-                out_dir / "guides.json",
-                guides,
-                rows=len(tables["collections"]) + len(tables["collection_items"]),
-            )
-        )
-    files.append(
-        _write_json(
-            out_dir / "maps.json",
-            {"schema": "litunes.maps.tables", **tables},
-            rows=sum(len(rows) for rows in tables.values()),
-        )
-    )
-    count = sum(len(rows) for rows in tables.values())
-    present = [name for name, rows in tables.items() if rows]
-    if present or count:
-        warnings: list[str] = []
-    elif known_tables:
-        warnings = ["MapsSync tables are present but contain no favorites/history/guides yet"]
-    else:
-        warnings = ["no known MapsSync tables (ZFAVORITEITEM/ZHISTORYITEM/ZCOLLECTION)"]
-    return count, warnings, files
-
-
 def _first_existing(ext_dir: Path, candidates: list[str]) -> Path:
     for rel in candidates:
         path = ext_dir / rel
@@ -2866,24 +2849,6 @@ def main() -> int:
                 "books-annotations",
                 export_books_annotations,
                 ext_dir / "books-annotations",
-                out_dir,
-                manifest,
-                human,
-            )
-        if "shortcuts" in selected:
-            _report_category(
-                "shortcuts",
-                export_shortcuts,
-                _first_existing(ext_dir, ["shortcuts/Shortcuts.sqlite"]),
-                out_dir,
-                manifest,
-                human,
-            )
-        if "maps" in selected:
-            _report_category(
-                "maps",
-                export_maps,
-                _first_existing(ext_dir, ["maps/MapsSync_0.0.1"]),
                 out_dir,
                 manifest,
                 human,

@@ -53,6 +53,38 @@ pub struct MusicLibrary {
     pub tracks: Vec<MediaItemEntry>,
 }
 
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct MusicLibraryStats {
+    pub tracks: usize,
+    pub albums: usize,
+    pub artists: usize,
+    pub duration_ms: u64,
+    pub total_bytes: u64,
+}
+
+impl MusicLibrary {
+    pub fn stats(&self) -> MusicLibraryStats {
+        let duration_ms = self
+            .artists
+            .iter()
+            .flat_map(|a| &a.albums)
+            .map(|al| al.total_time_ms)
+            .sum();
+        MusicLibraryStats {
+            tracks: self.matched_tracks,
+            albums: self.album_count,
+            artists: self.artist_count,
+            duration_ms,
+            total_bytes: self.total_bytes,
+        }
+    }
+}
+
+pub async fn music_stats(udid: Option<&str>) -> Result<MusicLibraryStats> {
+    let lib = list_music(udid).await?;
+    Ok(lib.stats())
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct CollectionGroup {
     pub album: String,

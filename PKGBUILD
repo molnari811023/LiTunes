@@ -2,7 +2,7 @@
 
 pkgname=litunes
 pkgver=0.1.0
-pkgrel=3
+pkgrel=4
 pkgdesc="Linux iOS device manager (TUI + CLI) over USB/usbmuxd and iCloud"
 arch=('x86_64' 'aarch64')
 url="https://github.com/molnari811023/LiTunes"

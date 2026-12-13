@@ -80,58 +80,6 @@ def _build_extracted(root: Path) -> Path:
         """,
     )
     _sqlite(
-        ext / "shortcuts" / "Shortcuts.sqlite",
-        """
-        CREATE TABLE ZSHORTCUT (Z_PK INTEGER, ZNAME TEXT, ZWORKFLOWID TEXT,
-                                ZACTIONCOUNT INTEGER,
-                                ZASSOCIATEDAPPBUNDLEIDENTIFIER TEXT,
-                                ZCREATIONDATE REAL, ZMODIFICATIONDATE REAL,
-                                ZLASTRUNEVENTDATE REAL);
-        CREATE TABLE ZSHORTCUTACTIONS (Z_PK INTEGER, ZSHORTCUT INTEGER, ZDATA BLOB);
-        INSERT INTO ZSHORTCUT VALUES (1,'Uzenet kuldese','WFID-1',2,
-                                      'com.apple.MobileSMS',
-                                      818621000.0,818621001.0,818621002.0);
-        """,
-    )
-    con = sqlite3.connect(ext / "shortcuts" / "Shortcuts.sqlite")
-    con.executemany(
-        "INSERT INTO ZSHORTCUTACTIONS VALUES (?,?,?)",
-        [
-            (
-                1,
-                1,
-                plistlib.dumps(
-                    [{"WFWorkflowActionIdentifier": "is.workflow.actions.sendmessage"}],
-                    fmt=plistlib.FMT_BINARY,
-                ),
-            ),
-            (
-                2,
-                1,
-                plistlib.dumps(
-                    [{"WFWorkflowActionIdentifier": "is.workflow.actions.showresult"}],
-                    fmt=plistlib.FMT_BINARY,
-                ),
-            ),
-        ],
-    )
-    con.commit()
-    con.close()
-    _sqlite(
-        ext / "maps" / "MapsSync_0.0.1",
-        """
-        CREATE TABLE ZFAVORITEITEM (Z_PK INTEGER, ZNAME TEXT, ZADDRESS TEXT, ZLATITUDE REAL, ZLONGITUDE REAL, ZCREATIONDATE REAL);
-        CREATE TABLE ZHISTORYITEM (Z_PK INTEGER, ZQUERY TEXT, ZLATITUDE REAL, ZLONGITUDE REAL, ZTIMESTAMP REAL);
-        CREATE TABLE ZCOLLECTION (Z_PK INTEGER, ZTITLE TEXT);
-        CREATE TABLE ZCOLLECTIONITEM (Z_PK INTEGER, ZCOLLECTION INTEGER, ZNAME TEXT, ZLATITUDE REAL, ZLONGITUDE REAL);
-        INSERT INTO ZFAVORITEITEM VALUES (1,'Otthon','Budapest',47.5,19.05,818621000.0);
-        INSERT INTO ZHISTORYITEM VALUES (1,'Budapest',47.5,19.05,818621000.0);
-        INSERT INTO ZCOLLECTION VALUES (1,'LiTunes utvonal');
-        INSERT INTO ZCOLLECTIONITEM VALUES (1,1,'Elso',47.1,19.1);
-        INSERT INTO ZCOLLECTIONITEM VALUES (2,1,'Masodik',47.2,19.2);
-        """,
-    )
-    _sqlite(
         ext / "contacts" / "AddressBook.sqlitedb",
         """
         CREATE TABLE ABPerson (ROWID INTEGER PRIMARY KEY, First TEXT, Middle TEXT,
@@ -341,7 +289,7 @@ class ExporterTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
         manifest = json.loads(result.stdout)
         by_name = {c["name"]: c for c in manifest["categories"]}
-        for name in ("safari-tabs", "books-annotations", "shortcuts", "maps"):
+        for name in ("safari-tabs", "books-annotations"):
             self.assertTrue(by_name[name]["files"], name)
 
         tabs = json.loads((self.out / "safari-tabs" / "tabs.json").read_text())
@@ -362,22 +310,6 @@ class ExporterTests(unittest.TestCase):
         self.assertEqual(annotations["annotations"][2]["kind"], "note")
         self.assertTrue((self.out / "books-annotations" / "library.csv").exists())
         self.assertTrue((self.out / "books-annotations" / "highlights.md").exists())
-
-        shortcuts = json.loads((self.out / "shortcuts" / "shortcuts.json").read_text())
-        self.assertEqual(len(shortcuts["shortcuts"]), 1)
-        self.assertEqual(shortcuts["shortcuts"][0]["action_count"], 2)
-        self.assertEqual(shortcuts["shortcuts"][0]["associated_app"], "com.apple.MobileSMS")
-        self.assertTrue(shortcuts["shortcuts"][0]["last_run_at"].startswith("2026-"))
-        self.assertEqual(
-            shortcuts["shortcuts"][0]["action_identifiers"],
-            ["is.workflow.actions.sendmessage", "is.workflow.actions.showresult"],
-        )
-
-        maps = json.loads((self.out / "maps" / "maps.json").read_text())
-        self.assertEqual(len(maps["favorites"]), 1)
-        self.assertEqual(len(maps["collection_items"]), 2)
-        self.assertTrue((self.out / "maps" / "favorites.csv").exists())
-        self.assertTrue((self.out / "maps" / "guides.json").exists())
 
         contacts = json.loads(result.stdout)
         contact_cat = next(c for c in contacts["categories"] if c["name"] == "contacts")
@@ -538,9 +470,6 @@ class ExtractorTests(unittest.TestCase):
                 "HomeDomain",
                 "Library/AddressBook/AddressBookImages.sqlitedb",
             ): b"abimg",
-            ("HomeDomain", "Library/Shortcuts/Shortcuts.sqlite"): b"s",
-            ("HomeDomain", "Library/Shortcuts/ExternalTriggers.sqlite"): b"e",
-            ("AppDomainGroup-group.com.apple.Maps", "Maps/MapsSync_0.0.1"): b"m",
         }
         for (domain, rel), payload in files.items():
             fid = hashlib.sha1(f"{domain}:{rel}".encode()).hexdigest()
@@ -562,7 +491,7 @@ class ExtractorTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
         manifest = json.loads(result.stdout)
         by_name = {c["name"]: c for c in manifest["categories"]}
-        for name in ("books-annotations", "safari-tabs", "shortcuts", "maps"):
+        for name in ("books-annotations", "safari-tabs"):
             self.assertTrue(by_name[name]["present"], by_name[name])
 
         # SMS attachments keep their `Library/SMS/`-relative layout under
@@ -588,20 +517,136 @@ class ExtractorTests(unittest.TestCase):
             "books-annotations/AEAnnotation_v1_local.sqlite-wal",
             "books-annotations/BKLibrary-1-091020131601.sqlite",
             "safari-tabs/SafariTabs.db",
-            "shortcuts/Shortcuts.sqlite",
-            "shortcuts/ExternalTriggers.sqlite",
-            "maps/MapsSync_0.0.1",
         }
         self.assertEqual(expected - extracted, set())
         for rel in (
             "books-annotations/AEAnnotation_v1_local.sqlite",
             "books-annotations/BKLibrary-1-091020131601.sqlite",
             "safari-tabs/SafariTabs.db",
-            "shortcuts/Shortcuts.sqlite",
-            "shortcuts/ExternalTriggers.sqlite",
-            "maps/MapsSync_0.0.1",
         ):
             self.assertTrue((self.out / rel).exists(), rel)
+
+
+class JournalAssetsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_journal_exports_photo_location_and_reflection_assets(self) -> None:
+        db = self.root / "moments.sqlite"
+        att_file = self.root / "Attachments" / "EFFB9113" / "85245F43_resized.heic"
+        att_file.parent.mkdir(parents=True, exist_ok=True)
+        att_file.write_bytes(b"fake-heic-bytes")
+
+        con = sqlite3.connect(db)
+        con.executescript(
+            """
+            CREATE TABLE ZJOURNALENTRYMO (
+                Z_PK INTEGER PRIMARY KEY,
+                ZTITLE TEXT,
+                ZTEXT TEXT,
+                ZENTRYDATE REAL,
+                ZFLAGGED INTEGER,
+                ZISDRAFT INTEGER,
+                ZRECENTLYDELETED INTEGER
+            );
+            CREATE TABLE ZJOURNALENTRYASSETMO (
+                Z_PK INTEGER PRIMARY KEY,
+                ZENTRY INTEGER,
+                ZASSETTYPE TEXT,
+                ZCONTENTTYPE TEXT,
+                ZFILEATTACHMENT TEXT,
+                ZASSETMETADATA BLOB,
+                ZTITLE TEXT
+            );
+            CREATE TABLE ZJOURNALENTRYASSETFILEATTACHMENTMO (
+                Z_PK INTEGER PRIMARY KEY,
+                ZASSET INTEGER,
+                ZFILEPATH TEXT,
+                ZNAME TEXT
+            );
+            """
+        )
+        con.execute(
+            "INSERT INTO ZJOURNALENTRYMO VALUES (1, 'Trip', 'Great day!', 790000000.0, 1, 0, 0)"
+        )
+        photo_meta = b"\x01" + json.dumps(
+            {
+                "lat": 49.4374355,
+                "lon": 7.7660707,
+                "placeName": "Kaiserslautern",
+            }
+        ).encode("utf-8")
+        map_meta = b"\x01" + json.dumps(
+            {
+                "places": [
+                    {
+                        "lat": 49.437489,
+                        "lon": 7.76546,
+                        "placeName": "Bella",
+                        "typeOfPlace": "Vacation",
+                    }
+                ]
+            }
+        ).encode("utf-8")
+        refl_meta = b"\x01" + json.dumps(
+            {"prompt": r"{\rtf1\ansi What made you smile today?}"}
+        ).encode("utf-8")
+        con.execute(
+            "INSERT INTO ZJOURNALENTRYASSETMO VALUES (10, 1, 'photo', 'public.heic', NULL, ?, NULL)",
+            (photo_meta,),
+        )
+        con.execute(
+            "INSERT INTO ZJOURNALENTRYASSETFILEATTACHMENTMO VALUES (100, 10, 'Library/Attachments/EFFB9113/85245F43_resized.heic', '85245F43_resized.heic')"
+        )
+        con.execute(
+            "INSERT INTO ZJOURNALENTRYASSETMO VALUES (11, 1, 'multiPinMap', NULL, NULL, ?, NULL)",
+            (map_meta,),
+        )
+        con.execute(
+            "INSERT INTO ZJOURNALENTRYASSETMO VALUES (12, 1, 'reflection', NULL, NULL, ?, NULL)",
+            (refl_meta,),
+        )
+        con.commit()
+        con.close()
+
+        if str(SCRIPTS) not in sys.path:
+            sys.path.insert(0, str(SCRIPTS))
+        import litunes_backup_export as export_mod
+
+        out_dir = self.root / "out"
+        count, warnings, _files = export_mod.export_journal(db, out_dir)
+        self.assertEqual(count, 1)
+        self.assertTrue((out_dir / "attachments" / "EFFB9113" / "85245F43_resized.heic").is_file())
+        data = json.loads((out_dir / "journal.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(data), 1)
+        assets = data[0]["assets"]
+        self.assertEqual(len(assets), 3)
+        self.assertEqual(assets[0]["files"][0]["exported_path"], "attachments/EFFB9113/85245F43_resized.heic")
+        self.assertEqual(assets[0]["locations"][0]["place_name"], "Kaiserslautern")
+        self.assertEqual(assets[1]["locations"][0]["type_of_place"], "Vacation")
+        self.assertIn("What made you smile today?", assets[2]["reflection"])
+        md = (out_dir / "journal.md").read_text(encoding="utf-8")
+        self.assertIn("![85245F43_resized.heic](attachments/EFFB9113/85245F43_resized.heic)", md)
+        self.assertIn("Kaiserslautern", md)
+        self.assertIn("What made you smile today?", md)
+
+    def test_safe_dest_rejects_path_traversal(self) -> None:
+        if str(SCRIPTS) not in sys.path:
+            sys.path.insert(0, str(SCRIPTS))
+        import litunes_backup as backup_mod
+
+        base = self.root / "extract_out"
+        base.mkdir(parents=True, exist_ok=True)
+        self.assertIsNone(backup_mod._safe_dest(base, "../escape.txt"))
+        self.assertIsNone(backup_mod._safe_dest(base, "/etc/passwd"))
+        self.assertIsNone(backup_mod._safe_dest(base, "a/../../escape.txt"))
+        self.assertIsNone(backup_mod._safe_dest(base, r"..\escape.txt"))
+        ok = backup_mod._safe_dest(base, "Library/Attachments/photo.heic")
+        self.assertEqual(ok, base / "Library" / "Attachments" / "photo.heic")
 
 
 if __name__ == "__main__":

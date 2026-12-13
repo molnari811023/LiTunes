@@ -25,7 +25,7 @@ pub struct IcloudStatus {
     pub apple_id: Option<String>,
     pub requires_2fa: bool,
     pub config_path: String,
-    pub conky_cookie_dir: String,
+    pub session_dir: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -90,14 +90,14 @@ fn data_base_dir() -> PathBuf {
     home_dir().join(".local/share")
 }
 
-fn conky_cookie_store_dir() -> PathBuf {
-    let base = data_base_dir();
-    let litunes_dir = base.join("litunes/pyicloud");
-    let legacy_conky = base.join("conky-nextgen/pyicloud");
-    if !litunes_dir.exists() && legacy_conky.is_dir() {
-        return legacy_conky;
+fn shared_cookie_store_dir() -> PathBuf {
+    if let Some(p) = std::env::var_os("PYICLOUD_SESSION_DIR") {
+        let pb = PathBuf::from(p);
+        if !pb.as_os_str().is_empty() {
+            return pb;
+        }
     }
-    litunes_dir
+    data_base_dir().join("pyicloud")
 }
 
 fn tmp_pyicloud_dir() -> PathBuf {
@@ -136,6 +136,14 @@ fn icloud_script_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/litunes_icloud.py")
 }
 
+#[cfg(unix)]
+fn tighten_file_perms_0600(path: &Path) {
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn tighten_file_perms_0600(_path: &Path) {}
+
 fn copy_newer_files(src: &Path, dst: &Path) {
     let Ok(entries) = std::fs::read_dir(src) else {
         return;
@@ -154,15 +162,18 @@ fn copy_newer_files(src: &Path, dst: &Path) {
             (Ok(_), Err(_)) => true,
             _ => false,
         };
-        if should_copy {
-            let _ = std::fs::copy(&path, &target);
+        if should_copy && std::fs::copy(&path, &target).is_ok() {
+            tighten_file_perms_0600(&target);
+        } else if target.is_file() {
+            tighten_file_perms_0600(&target);
         }
+        tighten_file_perms_0600(&path);
     }
 }
 
-/// Bidirectionally syncs persistent pyicloud cookies with `/tmp/pyicloud/$USER` (mode `0700`).
+/// Bidirectionally syncs persistent pyicloud cookies (`~/.local/share/pyicloud`) with `/tmp/pyicloud/$USER` (mode `0700`).
 pub fn sync_pyicloud_cookies() {
-    let store = conky_cookie_store_dir();
+    let store = shared_cookie_store_dir();
     let tmp = tmp_pyicloud_dir();
     for dir in [&store, &tmp] {
         let _ = std::fs::create_dir_all(dir);
@@ -215,7 +226,7 @@ pub fn status() -> IcloudStatus {
     }
     if !signed_in {
         if let Some(id) = read_apple_id_from_accounts_json(&tmp_pyicloud_dir())
-            .or_else(|| read_apple_id_from_accounts_json(&conky_cookie_store_dir()))
+            .or_else(|| read_apple_id_from_accounts_json(&shared_cookie_store_dir()))
         {
             apple_id = Some(id);
             signed_in = true;
@@ -226,7 +237,24 @@ pub fn status() -> IcloudStatus {
         apple_id,
         requires_2fa: false,
         config_path: cfg.display().to_string(),
-        conky_cookie_dir: conky_cookie_store_dir().display().to_string(),
+        session_dir: shared_cookie_store_dir().display().to_string(),
+    }
+}
+
+fn format_icloud_failure(subcommand: &str, stdout: &str, stderr: &str) -> String {
+    let detail = if stderr.is_empty() { stdout } else { stderr };
+    let lower = detail.to_lowercase();
+    if lower.contains("eoferror")
+        || lower.contains("eof when reading a line")
+        || lower.contains("two-factor")
+        || lower.contains("2fa")
+        || lower.contains("interactive login")
+    {
+        format!(
+            "iCloud '{subcommand}' requires interactive sign-in / 2FA — run `litunes icloud login` in a terminal ({detail})"
+        )
+    } else {
+        format!("iCloud '{subcommand}' failed: {detail}")
     }
 }
 
@@ -236,6 +264,13 @@ pub async fn run_subcommand(
     subcommand: &str,
     args: &[String],
 ) -> Result<IcloudCommandOutput> {
+    if subcommand == "login" {
+        let st = login_interactive(apple_id, None).await?;
+        return Ok(IcloudCommandOutput {
+            subcommand: "login".to_string(),
+            output: serde_json::to_string(&st).unwrap_or_default(),
+        });
+    }
     sync_pyicloud_cookies();
     let script = icloud_script_path();
     ensure!(
@@ -263,8 +298,8 @@ pub async fn run_subcommand(
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
     ensure!(
         out.status.success(),
-        "iCloud '{subcommand}' failed: {}",
-        if stderr.is_empty() { &stdout } else { &stderr }
+        "{}",
+        format_icloud_failure(subcommand, &stdout, &stderr)
     );
     Ok(IcloudCommandOutput {
         subcommand: subcommand.to_string(),
@@ -656,4 +691,48 @@ pub async fn photos_push_paths(apple_id: Option<&str>, paths: &[PathBuf]) -> Res
     let args: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
     let out = run_subcommand(apple_id, "photos-push", &args).await?;
     Ok(out.output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_icloud_failure_hints_interactive_login_on_eof_or_2fa() {
+        let msg = format_icloud_failure("devices", "", "EOFError: EOF when reading a line");
+        assert!(msg.contains("litunes icloud login"), "unexpected: {msg}");
+        let msg2 = format_icloud_failure("storage", "", "network timeout");
+        assert!(msg2.contains("iCloud 'storage' failed: network timeout"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_newer_files_sets_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("litunes_icloud_perm_{}", std::process::id()));
+        let src = base.join("src");
+        let dst = base.join("dst");
+        std::fs::create_dir_all(&src).expect("create src");
+        std::fs::create_dir_all(&dst).expect("create dst");
+        let f = src.join("demo.cookiejar");
+        std::fs::write(&f, b"secret-cookie").expect("write cookie");
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).expect("chmod 644");
+
+        copy_newer_files(&src, &dst);
+
+        let copied = dst.join("demo.cookiejar");
+        let mode_dst = std::fs::metadata(&copied)
+            .expect("stat dst")
+            .permissions()
+            .mode()
+            & 0o777;
+        let mode_src = std::fs::metadata(&f)
+            .expect("stat src")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode_dst, 0o600);
+        assert_eq!(mode_src, 0o600);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

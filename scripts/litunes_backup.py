@@ -22,8 +22,6 @@ LiTunes - Incremental iOS Backup Runner and Encrypted/Plain Category Extractor.
      - journal          (AppDomainGroup-group.com.apple.moments: Library/moments.sqlite)
      - books-annotations (AppDomain-com.apple.iBooks: Documents/storeFiles/AEAnnotation_*.sqlite
                           + Documents/BKLibrary/BKLibrary-*.sqlite for title/author lookup)
-     - shortcuts        (HomeDomain: Library/Shortcuts/Shortcuts.sqlite + ExternalTriggers.sqlite)
-     - maps             (AppDomainGroup-group.com.apple.Maps: Maps/MapsSync_0.0.1)
 
    Pass `--json` to print one machine-readable manifest instead of human lines.
 
@@ -73,8 +71,6 @@ CATEGORY_TARGETS: dict[str, tuple[str, str]] = {
     "health": ("HealthDomain", "Health/healthdb_secure.sqlite"),
     "journal": ("AppDomainGroup-group.com.apple.moments", "Library/moments.sqlite"),
     "books-annotations": ("AppDomain-com.apple.iBooks", "Documents/"),
-    "shortcuts": ("HomeDomain", "Library/Shortcuts/Shortcuts.sqlite"),
-    "maps": ("AppDomainGroup-group.com.apple.Maps", "Maps/MapsSync_0.0.1"),
 }
 
 # Legacy iOS (< 26) locations, tried only when the primary target is absent.
@@ -89,7 +85,6 @@ SQLITE_SIBLINGS = ("", "-wal", "-shm")
 # Extra files a category needs besides its main database.
 AUXILIARY_TARGETS: dict[str, list[tuple[str, str]]] = {
     "health": [("HealthDomain", "Health/healthdb.sqlite")],
-    "shortcuts": [("HomeDomain", "Library/Shortcuts/ExternalTriggers.sqlite")],
 }
 
 # `books-annotations` has no fixed file name: iOS ships versioned
@@ -358,8 +353,6 @@ def _summarize_extracted(out_dir: Path, human=print) -> None:
         ("calendar/Calendar.sqlitedb", "calendar", "SELECT COUNT(*) FROM CalendarItem"),
         ("health/healthdb_secure.sqlite", "health", "SELECT COUNT(*) FROM samples"),
         ("journal/Library/moments.sqlite", "journal", "SELECT COUNT(*) FROM ZJOURNALENTRYMO"),
-        ("shortcuts/Shortcuts.sqlite", "shortcuts", "SELECT COUNT(*) FROM ZSHORTCUT"),
-        ("maps/MapsSync_0.0.1", "maps", "SELECT COUNT(*) FROM ZFAVORITEITEM"),
     ]:
         db = out_dir / rel
         value = count(db, sql)
@@ -397,6 +390,23 @@ def _extract_with_siblings(
         human(f"    + {dest.relative_to(out_dir)} ({dest.stat().st_size} B)")
         copied = True
     return copied
+
+
+def _safe_dest(base_dir: Path, rel_path: str | Path) -> Path | None:
+    """Resolve `base_dir / rel_path` while rejecting path traversal (`..`, absolute paths)."""
+    raw = str(rel_path).replace("\\", "/")
+    if not raw or raw.startswith("/"):
+        return None
+    parts = [p for p in Path(raw).parts if p not in ("", ".")]
+    if not parts or any(p == ".." or ":" in p for p in parts):
+        return None
+    base_resolved = base_dir.resolve()
+    candidate = (base_resolved / Path(*parts)).resolve()
+    try:
+        candidate.relative_to(base_resolved)
+    except ValueError:
+        return None
+    return base_dir / Path(*parts)
 
 
 def cmd_extract(args: argparse.Namespace) -> int:
@@ -464,22 +474,6 @@ def cmd_extract(args: argparse.Namespace) -> int:
                 found = reader.find_file(fdomain, frel)
                 if found:
                     domain, rel = fdomain, frel
-            if not found and cat == "maps":
-                # `MapsSync_0.0.1` is normally a single Core Data file, but on
-                # some iOS builds it is a directory. Take its SQLite store (or
-                # the first member) and publish it under the canonical name so
-                # the exporter can always open `maps/MapsSync_0.0.1`.
-                children = reader.list_domain_files(domain, rel.rstrip("/") + "/")
-                stores = [row for row in children if row[1].endswith(".sqlite")]
-                matches = stores or children
-                if matches:
-                    _fid, _child, _fblob = matches[0]
-                    dest = out_dir / target_sub / "MapsSync_0.0.1"
-                    reader.extract_entry(_fid, _fblob, dest)
-                    entry["files"].append(_manifest_file(out_dir, dest))
-                    human(f"    + {dest.relative_to(out_dir)} ({dest.stat().st_size} B)")
-                    entry["present"] = True
-                    continue
             if not found:
                 entry["warnings"].append(f"not found: {domain}: {rel}")
                 human(f"  [{cat}] not present in backup ({domain}: {rel})")
@@ -491,7 +485,10 @@ def cmd_extract(args: argparse.Namespace) -> int:
                 # data in one app-group container; copy all of it, preserving
                 # relative paths.
                 for fid, child, fblob in reader.list_domain_files(domain, ""):
-                    dest = out_dir / target_sub / child
+                    dest = _safe_dest(out_dir / target_sub, child)
+                    if dest is None:
+                        entry["warnings"].append(f"skipped unsafe path: {child}")
+                        continue
                     reader.extract_entry(fid, fblob, dest)
                     entry["files"].append(_manifest_file(out_dir, dest))
                     human(f"    + {dest.relative_to(out_dir)} ({dest.stat().st_size} B)")
@@ -517,7 +514,10 @@ def cmd_extract(args: argparse.Namespace) -> int:
                         relative = Path(child).relative_to(calendar_dir)
                     except ValueError:
                         relative = Path(child).name
-                    dest = out_dir / target_sub / relative
+                    dest = _safe_dest(out_dir / target_sub, relative)
+                    if dest is None:
+                        entry["warnings"].append(f"skipped unsafe path: {child}")
+                        continue
                     reader.extract_entry(fid, fblob, dest)
                     entry["files"].append(_manifest_file(out_dir, dest))
                     human(f"    + {dest.relative_to(out_dir)} ({dest.stat().st_size} B)")
@@ -568,7 +568,10 @@ def cmd_extract(args: argparse.Namespace) -> int:
                             rel_after = child[len("Library/SMS/") :]
                             if not rel_after:
                                 continue
-                            dest = out_dir / target_sub / rel_after
+                            dest = _safe_dest(out_dir / target_sub, rel_after)
+                            if dest is None:
+                                entry["warnings"].append(f"skipped unsafe path: {child}")
+                                continue
                             reader.extract_entry(fid, fblob, dest)
                             entry["files"].append(_manifest_file(out_dir, dest))
                             copied_attachments += 1
@@ -584,7 +587,10 @@ def cmd_extract(args: argparse.Namespace) -> int:
                 for fid, child, fblob in reader.list_domain_files(domain, "Accounts/"):
                     if "Media" not in Path(child).parts:
                         continue
-                    dest = out_dir / target_sub / child
+                    dest = _safe_dest(out_dir / target_sub, child)
+                    if dest is None:
+                        entry["warnings"].append(f"skipped unsafe path: {child}")
+                        continue
                     reader.extract_entry(fid, fblob, dest)
                     entry["files"].append(_manifest_file(out_dir, dest))
                     copied_media += 1
@@ -633,8 +639,8 @@ def main() -> int:
         "extract",
         help=(
             "Extract Messages, Contacts, Calls, Voice Memos, Notes, WhatsApp, "
-            "Safari (bookmarks/history/tabs), Calendar, Health, Journal, "
-            "Books annotations, Shortcuts and Maps"
+            "Safari (bookmarks/history/tabs), Calendar, Health, Journal and "
+            "Books annotations"
         ),
     )
     p_ext.add_argument("backup_dir", help="Backup root or <root>/<UDID> directory")

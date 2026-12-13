@@ -61,7 +61,7 @@ pub enum ServiceAsyncMsg {
     WifiSync(Result<bool, String>),
 }
 
-pub const BACKUP_MENU_ITEMS: [(&str, Option<&str>, Option<&str>); 19] = [
+pub const BACKUP_MENU_ITEMS: [(&str, Option<&str>, Option<&str>); 17] = [
     ("💾 Start Incremental Backup (XDG_DOCUMENTS_DIR/iPhone_Backup)", None, None),
     ("👤 Contacts (Contacts → VCF + CSV) — Extract + Export", Some("contacts"), Some("contacts")),
     ("💬 Messages (Messages → JSON + TXT) — Extract + Export", Some("messages"), Some("messages")),
@@ -76,8 +76,6 @@ pub const BACKUP_MENU_ITEMS: [(&str, Option<&str>, Option<&str>); 19] = [
     ("❤️ Health (Samples → CSV + Apple Health XML) — Extract + Export", Some("health"), Some("health")),
     ("📔 Journal (Moments → MD + JSON) — Extract + Export", Some("journal"), Some("journal")),
     ("📚 Books Highlights & Notes — Extract + Export", Some("books-annotations"), Some("books-annotations")),
-    ("⚡ Shortcuts — Extract + Export", Some("shortcuts"), Some("shortcuts")),
-    ("🗺️ Maps Favorites & History — Extract + Export", Some("maps"), Some("maps")),
     ("📦 All Categories — Full Extract + Export", Some("all"), Some("all")),
     ("♻️ Restore Backup (Restore → iPhone)", None, None),
     ("⚠️ Factory Reset (Erase All Content & Settings)", None, None),
@@ -1924,7 +1922,7 @@ pub fn render_icloud_pane(f: &mut Frame, area: Rect, sidebar_idx: usize, state: 
                     "Account status: {}\nApple ID: {}\nCookie directory: {}",
                     if st.signed_in { "Signed in" } else { "Not signed in" },
                     st.apple_id.as_deref().unwrap_or("-"),
-                    st.conky_cookie_dir
+                    st.session_dir
                 );
                 if !st.signed_in {
                     s.push_str("\n\nTo sign in from terminal:\n  litunes icloud login\n  (or: icloud auth login)");

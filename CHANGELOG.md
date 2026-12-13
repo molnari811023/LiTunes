@@ -2,14 +2,29 @@
 
 All notable changes to **LiTunes** are documented in this file.
 
-## [Unreleased]
+## [0.1.0-4] - 2026-12-13
+
+### Security & Hardening
+- **No plaintext CLI passwords:** Removed password CLI arguments from `service backup-encryption`, `service backup-extract`, and `apps store-auth-login`; replaced with `--password-stdin`, `LITUNES_BACKUP_PASSWORD` / `LITUNES_STORE_PASSWORD`, and hidden interactive prompts. `extract_backup` now passes `BACKUP_PASSWORD` via environment variable to `litunes_backup.py`.
+- **QR Import token authentication & HTTPS launcher:** `qr_import.rs` generates a 96-bit random session token (`?t=<token>`) verified in constant time on all HTTP endpoints (`403 Forbidden` when missing/invalid), and ships a GitHub Pages HTTPS launcher (`docs/import/index.html`).
+- **Subprocess timeouts & watchdog:** Added `kill_on_drop(true)` + `tokio::time::timeout` (`300s` default / `1800s` export, overridable via `LITUNES_CMD_TIMEOUT_SECS`) and a `600s` inactivity watchdog for streaming backup/restore/firmware commands.
+- **iCloud session hardening & shared store:** Enforced `0600` permissions on synced cookie/session files, moved persistent storage to the app-independent `~/.local/share/pyicloud` (`PYICLOUD_SESSION_DIR` override), and improved 2FA/EOF error hints.
+- **Backup extractor path-traversal guard & RO SQLite:** `_safe_dest()` rejects `..` and absolute paths in `litunes_backup.py`; all `litunes_backup_export.py` SQLite connections open read-only (`mode=ro`).
+- **TUI panic-guard & visible errors:** Installed `TerminalGuard` (`Drop`) + `std::panic::set_hook` to always restore terminal state, and wired `unmount_media` and `DevicesList`/`Battery`/`Storage` errors to the TUI log bar.
+
+### Added
+- **Environment Diagnostics (`litunes doctor`, `--json`):** Anonymized check of OS/arch, `usbmuxd`, connected device count, `pyicloud` version, and external tool versions (no device required).
+- **Per-Category Media Stats (`litunes media stats <kind>`, `--json`):** Aggregate counts (`tracks`, `albums`, `artists`, `duration_ms`, `total_bytes`, `epub_count`/`pdf_count`, `photos`/`videos`) without full item listings.
+- **Apple Journal Asset Export:** `export_journal()` now exports `ZJOURNALENTRYASSETMO` / `ZJOURNALENTRYASSETFILEATTACHMENTMO` photos (`attachments/`), GPS/place locations, and RTF reflection prompts.
+
+## [0.1.0-3] - 2026-12-12
 
 ### Added
 - **First-Sync Library Init (`litunes media init`):** Native `prefs.rs` (`1232`-byte `iTunesPrefs` + `iTunesPrefs.plist`) and `init.rs` (`plan_init`, `run_init`, `--dry-run`, `--yes`, `--host-name`) to initialize never-synced iPhones without external `rustunes` runtime dependencies.
 - **Media Read-Back Verification (`litunes media verify`):** `verify.rs` verifies SQLite catalogue rows, AFC files, byte sizes, and artwork after `media add` (opt-out with `--no-verify`).
 - **Cover Art Normalization (`cover.rs`):** Magic-byte sniffing (JPEG, PNG, GIF, BMP, TIFF, WebP), multi-picture selection, and baseline JPEG normalization (`<= 1500 px`, white-flattened alpha) via `ffmpeg` with pure-Rust `image` fallback.
 - **TUI Log Bar & Progress (`apps/litunes-tui/src/log.rs`):** Bounded ring buffer (`LogBuffer`), level filtering, scrolling, and live progress/spinner updates.
-- **Expanded Backup Categories & Exporters:** Voice Memos (`AppDomainGroup-group.com.apple.VoiceMemos.shared` with legacy `MediaDomain` fallback), Apple Journal (`moments.sqlite`), Safari Bookmarks/Reading List/History/Open Tabs, Calendar (`RRULE`/`VALARM`/`EXDATE`/attendees/attachments), Health, Books Highlights & Annotations, Shortcuts, Maps, Contact photos, SMS/iMessage attachments & `attributedBody` decoding, Notes media attachments, and `--json` manifests.
+- **Expanded Backup Categories & Exporters:** Voice Memos (`AppDomainGroup-group.com.apple.VoiceMemos.shared` with legacy `MediaDomain` fallback), Apple Journal (`moments.sqlite`), Safari Bookmarks/Reading List/History/Open Tabs, Calendar (`RRULE`/`VALARM`/`EXDATE`/attendees/attachments), Health, Books Highlights & Annotations, Contact photos, SMS/iMessage attachments & `attributedBody` decoding, Notes media attachments, and `--json` manifests.
 - **Offline Backup Regression Suite:** `scripts/test_litunes_backup_export.py` covering synthetic SQLite extraction and export.
 - **CLI JSON & Human Output Improvements:**
   - Unified `litunes.error` JSON error envelope when `--json` is active.

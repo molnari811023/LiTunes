@@ -21,9 +21,7 @@
 - `crates/litunes-icloud/src/lib.rs:126` → `PathBuf::from("<USER_HOME>/Projektek/LiTunes/litunes_icloud.py")`
 - `crates/litunes-service/src/backup_firmware.rs:74` → `PathBuf::from("<USER_HOME>/Projektek/LiTunes").join(name)`
 - `apps/litunes-cli/src/main.rs` (2 occurrences) and `apps/litunes-tui/src/main.rs` (5 occurrences) → hardcoded `"/tmp/..."` instead of `std::env::temp_dir()`.
-- **iCloud cookie directory (`crates/litunes-icloud/src/lib.rs:82-87`):** currently points directly to `~/.local/share/conky-nextgen/pyicloud`.
-  - **Design note:** Standalone `LiTunes` users—especially on Windows—will not have a `conky-nextgen` directory.
-  - **Recommended fix:** Use a dedicated `LiTunes` default path (`~/.local/share/litunes/pyicloud` on Linux, `%LOCALAPPDATA%\LiTunes\pyicloud` on Windows), treating `conky-nextgen/pyicloud` only as an optional fallback/import source if present.
+- **iCloud cookie directory (`crates/litunes-icloud/src/lib.rs`):** ✅ *Resolved (2026-12-13)* — switched to the app-independent shared path `~/.local/share/pyicloud` on Linux (`%LOCALAPPDATA%\pyicloud` on Windows, overridable via `PYICLOUD_SESSION_DIR`) with explicit `0600` file permissions and zero `conky-nextgen` reference.
 
 ### 1.3. Windows `symlink_file` Privilege Pitfall (`crates/litunes-media/src/mount.rs:10-17`)
 - **Issue:** `mount.rs` invokes `std::os::windows::fs::symlink_file` on Windows to construct the virtual media tree.

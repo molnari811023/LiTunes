@@ -4,7 +4,7 @@
 
 # LiTunes
 
-A Rust workspace for managing iOS devices on Linux (recommended) and Windows (experimental, not fully tested) over USB/Wi-Fi (`usbmuxd` / `idevice`) and iCloud, featuring a Terminal UI (`litunes-tui`), a scriptable CLI (`litunes-cli`), and modular library crates ready for a future desktop GUI.
+A Rust workspace for managing iOS devices on **Linux** over USB/Wi-Fi (`usbmuxd` / `idevice`) and iCloud, featuring a Terminal UI (`litunes-tui`), a scriptable CLI (`litunes-cli`), and modular library crates ready for a future desktop GUI. *(Windows is unsupported / community-only.)*
 
 ---
 
@@ -12,7 +12,7 @@ A Rust workspace for managing iOS devices on Linux (recommended) and Windows (ex
 
 - **No Affiliation with Apple:** LiTunes is a completely independent open-source project. It is **not** affiliated with, endorsed by, sponsored by, or connected to Apple Inc. in any way. *iPhone*, *iOS*, *Apple Books*, *Apple TV*, and *iTunes* are trademarks of Apple Inc.
 - **Work in Progress — Use at Your Own Risk:** This software is under active development and interacts with low-level USB/Wi-Fi device protocols. It is provided **"AS IS"**, without warranty or liability of any kind. The authors accept **no responsibility** for data loss, device issues, or unexpected behavior. Always keep a verified backup of important data before testing.
-- **Platform Support — Linux Recommended:** The project is developed by a single maintainer. Windows support is **planned and partially implemented, but not fully tested**; real-device testing has so far been done on Linux. Please use LiTunes on **Linux** for now. Windows builds are experimental — if you try them, verify every result yourself and keep a backup. **Windows testers are welcome:** issues, bug reports and pull requests are appreciated.
+- **Platform Support — Linux Only (Windows: Unsupported / Community):** LiTunes is officially developed and tested on **Linux** by a single maintainer on a single test device. Windows `#[cfg(windows)]` code remains in the tree for community contributors, but Windows is **unsupported and untested** (no guarantees). Community issues and pull requests are welcome.
 
 ---
 
@@ -49,13 +49,13 @@ A Rust workspace for managing iOS devices on Linux (recommended) and Windows (ex
   - Device info (`ideviceinfo` equivalent), battery health & cycle count, **USB cable/charger power negotiation** (signed `InstantAmperage` charge/discharge decoding, wattage/voltage, USB 2.0 vs 3.2 & MFi FastCharge indicator), live syslog stream, crash reports, provisioning profiles (pure-Rust `misagent`), screenshots (pure-Rust `screenshotr`), virtual GPS location, pairing/unpairing, Linux `udev-rule` generator, `Photos.sqlite` gallery summary, and AFC speed test.
   - **Security & Developer Tools:** 2-step **Jailbreak check** (`com.apple.afc2` + root `/bin` probe) and **Reveal Developer Mode Menu** (`com.apple.amfi.lockdown`) from both TUI and CLI (`jailbreak-check`, `reveal-devmode`).
   - **SpringBoard & Lockwatch:** Lockscreen/homescreen wallpaper preview PNG (`getWallpaperPreviewImage` without Developer Mode), live lock/unlock event watcher (`lockwatch`), SpringBoard icon layout, and app icon PNG export.
-  - Incremental backups & restore (`com.apple.mobilebackup2`; backups run libimobiledevice's `idevicebackup2` in a child process when available so a locked phone can be unlocked at its passcode prompt, and fall back to the pure-Rust client otherwise) with a verified encryption toggle (`backup-encryption` CLI or `e`/`E` in TUI; the device reply and `Manifest.plist.IsEncrypted` are checked), plus selective backup extraction (SMS/iMessage with attachments plus read/unread state and `attributedBody` decoding, Contacts + contact photos, Call History, Notes including `ZICNOTEDATA.ZDATA` gzip+protobuf decoding and image/audio attachments, Voice Memos, WhatsApp, Safari bookmarks/history/open tabs, Calendar with recurrence/alarms/attendees/attachments, Health, Journal, Books annotations, Shortcuts, Maps) and readable export (VCF with embedded photo previews/CSV/JSON/TXT/ICS/HTML/XML/Markdown). The Core Data exporters for Books, Shortcuts and Maps are best-effort and fall back to dumping the available attributes.
+  - Incremental backups & restore (`com.apple.mobilebackup2`; backups run libimobiledevice's `idevicebackup2` in a child process when available so a locked phone can be unlocked at its passcode prompt, and fall back to the pure-Rust client otherwise) with a verified encryption toggle (`backup-encryption` CLI or `e`/`E` in TUI; the device reply and `Manifest.plist.IsEncrypted` are checked), plus selective backup extraction (SMS/iMessage with attachments plus read/unread state and `attributedBody` decoding, Contacts + contact photos, Call History, Notes including `ZICNOTEDATA.ZDATA` gzip+protobuf decoding and image/audio attachments, Voice Memos, WhatsApp, Safari bookmarks/history/open tabs, Calendar with recurrence/alarms/attendees/attachments, Health, Journal with photos/locations/reflections, Books annotations) and readable export (VCF with embedded photo previews/CSV/JSON/TXT/ICS/HTML/XML/Markdown).
   - Full backup restore (`RESTORE` confirmation modal) and factory reset (`EraseDevice` with `ERASE` confirmation modal).
   - `ipsw.me` firmware lookup, cancellable IPSW download with SHA-1 verification, and `idevicerestore` Update / Clean Restore (`UPDATE` / `ERASE` confirmation modals).
   - **AirPlay Screen Mirroring (`rsplay`):** Pure-Rust AirPlay receiver (`Service -> AirPlay Mirror` in TUI or `litunes service airplay` in CLI) piping live H.264 video (including dynamic portrait/landscape rotation) and live audio (PCM / AAC-ELD / ALAC, Matroska-piped to `mpv` / `ffplay`) directly to `mpv` or `ffplay`. mDNS advertisement (`_airplay._tcp` & `_raop._tcp`) automatically selects `avahi-publish` (Linux), `dns-sd` (macOS or Windows with Bonjour), or the built-in pure-Rust `mdns-sd` fallback (zero external mDNS daemon required on Windows).
 
 - **iCloud (`litunes-icloud`)**
-  - Sign-in & 2FA session management (stored under `~/.local/share/litunes/pyicloud` on Linux or `%LOCALAPPDATA%\LiTunes\pyicloud` on Windows, with automatic fallback to legacy `conky-nextgen/pyicloud`).
+  - Sign-in & 2FA session management (stored in a shared app-independent directory: `~/.local/share/pyicloud` on Linux or `%LOCALAPPDATA%\pyicloud` on Windows, overridable via `PYICLOUD_SESSION_DIR`).
   - Find My devices list, play sound, **OpenStreetMap Nominatim reverse geocoding** (street & house number), and 3×3 OSM street-level PNG map tile rendering (`imagemagick`).
   - iCloud Drive browsing, downloading & opening (`xdg-open`), multi-select recursive upload (including custom target folder modal), and Trash deletion.
   - iCloud Photos browsing, downloading & opening, upload, and Trash deletion.
@@ -173,22 +173,13 @@ Runtime Python dependencies declared by `python-pyicloud/PKGBUILD`:
 
 ---
 
-## Windows Support (Experimental)
+## Windows Support (Unsupported / Community)
 
-> **Platform note — please use Linux for now.** Windows support is **planned**
-> and a lot of Windows-specific work is already in the tree (Apple driver /
-> `usbmuxd` setup, WinFsp guards, Windows session paths), but it is **not fully
-> tested**. LiTunes is developed by a **single maintainer**, and the real-device
-> test coverage so far comes from **Linux** (iOS 27). Windows builds are
-> therefore **experimental**: they may compile and partially work, but expect
-> untested paths, rough edges and missing platform-specific fixes. If you decide
-> to try them, keep a verified backup and treat the results as unverified.
-> For everyday use, **Linux is the recommended platform**.
->
-> **Windows testers are very welcome!** If you try LiTunes on Windows anyway,
-> please report back — **issues, bug reports and pull requests are all
-> appreciated**, including the Windows version, iOS version, device model and
-> the exact step that failed. Every test helps make the Windows port better.
+> **Status — Unsupported / Community:** LiTunes is officially **Linux-only**.
+> Windows `#[cfg(windows)]` compatibility paths remain in the repository so
+> community contributors can build and test on Windows, but I develop and test
+> solo on Linux with a single test device — Windows is **not supported or tested**.
+> Community pull requests and test reports are always welcome.
 
 Because `LiTunes` uses the pure-Rust `idevice` crate, it **does not** depend on Apple's proprietary `MobileDevice.dll` or `AirTrafficHost.dll` on Windows. It only needs the signed Apple USB driver (`usbaapl64.sys`) and an active `usbmuxd` service on `127.0.0.1:27015` (choose **either** Option A **or** Option B — installing both causes a port `27015` conflict until reboot):
 
@@ -212,7 +203,7 @@ Because `LiTunes` uses the pure-Rust `idevice` crate, it **does not** depend on 
 
 The repository bundles Python helper scripts directly inside [`scripts/`](scripts/):
 - `scripts/litunes_icloud.py` — `pyicloud` bridge for iCloud Drive, Photos, Find My, Contacts, Calendar, and Reminders
-- `scripts/litunes_backup_export.py` — selective SQLite/protobuf export from local backups (Contacts with photos, Messages with attachments + read/unread state + `attributedBody` decoding, Call History, Notes with image/audio attachments, Voice Memos, WhatsApp, Safari bookmarks/history/tabs, Calendar with `RRULE`/`VALARM`/attendees/attachments, Health, Journal, Books highlights, Shortcuts, Maps)
+- `scripts/litunes_backup_export.py` — selective SQLite/protobuf export from local backups (Contacts with photos, Messages with attachments + read/unread state + `attributedBody` decoding, Call History, Notes with image/audio attachments, Voice Memos, WhatsApp, Safari bookmarks/history/tabs, Calendar with `RRULE`/`VALARM`/attendees/attachments, Health, Journal with photos/locations/reflections, Books highlights)
 - `scripts/litunes_backup.py` & `scripts/litunes_firmware.py` — legacy fallback helpers (device info, `mobilebackup2`, `misagent`, `screenshotr`, and IPSW catalog/download now run in pure Rust)
 
 `litunes-icloud` and `litunes-service` automatically resolve scripts in the following order:
@@ -250,7 +241,7 @@ cd LiTunes
 sudo pacman -U python-pyicloud/python-pyicloud-2026.12.0-2-any.pkg.tar.zst
 
 # 3a. Install the included prebuilt Arch package directly:
-sudo pacman -U litunes-0.1.0-3-x86_64.pkg.tar.zst
+sudo pacman -U litunes-0.1.0-4-x86_64.pkg.tar.zst
 
 # OR 3b. Build & install from PKGBUILD (clean build):
 makepkg -Csi
@@ -292,7 +283,7 @@ cargo test --workspace
 
 ## Call for Testers & Contributors
 
-So far, hardware testing has only been possible on **iOS 27.2.1** (`iPhone16,2`). Earlier iOS / iPadOS versions are very likely to work as well thanks to the shared `usbmuxd`, `libimobiledevice`, ATC, and `mobilebackup2` protocols, though minor version-specific quirks may exist.
+So far, I develop and test LiTunes solo with only **one test device**. Earlier iOS / iPadOS versions are likely to work thanks to the shared `usbmuxd`, `libimobiledevice`, ATC, and `mobilebackup2` protocols, though untested models and iOS versions may have quirks.
 
 We are actively looking for **Linux + iOS users, testers, UI/UX designers, and contributors** to help test and grow LiTunes across:
 - **Graphical UI (`apps/litunes-gui`):** A UI/UX designer or frontend developer to design and build the desktop GUI on top of the existing JSON / Rust backend engine

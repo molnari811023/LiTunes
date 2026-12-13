@@ -49,7 +49,8 @@ pub use init::{
 };
 pub use library_db::{
     AlbumGroup, ArtistGroup, CollectionGroup, GroupedMediaListing, MediaItemEntry, MusicLibrary,
-    list_audiobooks, list_movies, list_music, list_podcasts, list_ringtones,
+    MusicLibraryStats, list_audiobooks, list_movies, list_music, list_podcasts, list_ringtones,
+    music_stats,
 };
 pub use media_sync::{
     AddedMediaItem, MediaAddProgress, MediaAddReport, MediaRemoveReport, add_media_items,

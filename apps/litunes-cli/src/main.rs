@@ -52,6 +52,8 @@ enum Command {
         #[command(subcommand)]
         action: IcloudCommand,
     },
+    /// Run anonymized environment & dependency diagnostics (works without a device).
+    Doctor,
 }
 
 #[derive(Subcommand)]
@@ -260,6 +262,11 @@ enum MediaCommand {
         #[arg(required = true)]
         files: Vec<std::path::PathBuf>,
     },
+    /// Aggregate summary counts (tracks, albums, artists, duration_ms, bytes) without full item listing.
+    Stats {
+        #[arg(value_enum, default_value_t = CliMediaKind::Music)]
+        kind: CliMediaKind,
+    },
 }
 
 #[derive(Subcommand)]
@@ -426,7 +433,7 @@ enum ServiceCommand {
     BackupExtract {
         backup_dir: std::path::PathBuf,
         output_dir: std::path::PathBuf,
-        /// Category to extract: all, messages, contacts, contacts-images, calls, voicememos, notes, whatsapp, safari-bookmarks, safari-history, safari-tabs, calendar, health, journal, books-annotations, shortcuts, maps
+        /// Category to extract: all, messages, contacts, contacts-images, calls, voicememos, notes, whatsapp, safari-bookmarks, safari-history, safari-tabs, calendar, health, journal, books-annotations
         #[arg(short, long)]
         category: Option<String>,
         /// Read backup encryption password from stdin (or set LITUNES_BACKUP_PASSWORD).
@@ -940,6 +947,113 @@ async fn main() {
             eprintln!("Error: {err:#}");
         }
         std::process::exit(1);
+    }
+}
+
+#[derive(Serialize, Debug)]
+struct DoctorTool {
+    name: &'static str,
+    found: bool,
+    version: Option<String>,
+}
+
+#[derive(Serialize, Debug)]
+struct DoctorReport {
+    version: &'static str,
+    os: &'static str,
+    arch: &'static str,
+    usbmuxd_socket: bool,
+    connected_devices_count: Option<usize>,
+    pyicloud_version: Option<String>,
+    tools: Vec<DoctorTool>,
+}
+
+async fn probe_tool(name: &'static str, version_arg: &str) -> DoctorTool {
+    let res = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::process::Command::new(name)
+            .arg(version_arg)
+            .stdin(std::process::Stdio::null())
+            .output(),
+    )
+    .await;
+    match res {
+        Ok(Ok(out)) => {
+            let raw = if out.stdout.is_empty() {
+                String::from_utf8_lossy(&out.stderr).to_string()
+            } else {
+                String::from_utf8_lossy(&out.stdout).to_string()
+            };
+            let first = raw
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .map(str::to_string);
+            DoctorTool {
+                name,
+                found: true,
+                version: first,
+            }
+        }
+        _ => DoctorTool {
+            name,
+            found: false,
+            version: None,
+        },
+    }
+}
+
+async fn run_doctor() -> DoctorReport {
+    #[cfg(unix)]
+    let usbmuxd_socket = std::path::Path::new("/var/run/usbmuxd").exists();
+    #[cfg(not(unix))]
+    let usbmuxd_socket = false;
+
+    let connected_devices_count = list_devices().await.ok().map(|v| v.len());
+
+    let py_bin = if cfg!(windows) { "python" } else { "python3" };
+    let pyicloud_version = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::process::Command::new(py_bin)
+            .args([
+                "-c",
+                "import importlib.metadata; print(importlib.metadata.version('pyicloud'))",
+            ])
+            .stdin(std::process::Stdio::null())
+            .output(),
+    )
+    .await
+    .ok()
+    .and_then(|r| r.ok())
+    .filter(|o| o.status.success())
+    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    .filter(|s| !s.is_empty());
+
+    let tool_specs = [
+        ("ideviceinfo", "--version"),
+        ("idevicebackup2", "--version"),
+        ("idevicerestore", "--version"),
+        ("ifuse", "--version"),
+        ("ffmpeg", "-version"),
+        ("magick", "-version"),
+        ("mpv", "--version"),
+        ("gphoto2", "--version"),
+        ("ipatool", "--version"),
+        ("python3", "--version"),
+    ];
+    let mut tools = Vec::with_capacity(tool_specs.len());
+    for (name, flag) in tool_specs {
+        tools.push(probe_tool(name, flag).await);
+    }
+
+    DoctorReport {
+        version: env!("CARGO_PKG_VERSION"),
+        os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+        usbmuxd_socket,
+        connected_devices_count,
+        pyicloud_version,
+        tools,
     }
 }
 
@@ -1514,6 +1628,103 @@ async fn run(cli: Cli) -> Result<()> {
                 }
                 srv.stop();
             }
+            MediaCommand::Stats { kind } => match kind {
+                CliMediaKind::Music => {
+                    let st = litunes_media::music_stats(udid).await?;
+                    print_out("litunes.media.stats.music", &st, cli.json)?;
+                }
+                CliMediaKind::Audiobook
+                | CliMediaKind::Movie
+                | CliMediaKind::Podcast
+                | CliMediaKind::Ringtone => {
+                    let (schema, listing) = match kind {
+                        CliMediaKind::Audiobook => (
+                            "litunes.media.stats.audiobook",
+                            litunes_media::list_audiobooks(udid).await?,
+                        ),
+                        CliMediaKind::Movie => (
+                            "litunes.media.stats.movie",
+                            litunes_media::list_movies(udid).await?,
+                        ),
+                        CliMediaKind::Podcast => (
+                            "litunes.media.stats.podcast",
+                            litunes_media::list_podcasts(udid).await?,
+                        ),
+                        CliMediaKind::Ringtone => (
+                            "litunes.media.stats.ringtone",
+                            litunes_media::list_ringtones(udid).await?,
+                        ),
+                        _ => unreachable!(),
+                    };
+                    let duration_ms: u64 =
+                        listing.groups.iter().map(|c| c.total_time_ms).sum();
+                    let summary = serde_json::json!({
+                        "category": listing.kind,
+                        "items": listing.count,
+                        "collections": listing.group_count,
+                        "duration_ms": duration_ms,
+                        "total_bytes": listing.total_bytes,
+                    });
+                    print_out(schema, &summary, cli.json)?;
+                }
+                CliMediaKind::Book => {
+                    let books = litunes_media::list_books(udid).await?;
+                    let epub_count = books
+                        .books
+                        .iter()
+                        .filter(|b| b.extension.eq_ignore_ascii_case("epub"))
+                        .count();
+                    let pdf_count = books
+                        .books
+                        .iter()
+                        .filter(|b| b.extension.eq_ignore_ascii_case("pdf"))
+                        .count();
+                    let summary = serde_json::json!({
+                        "category": "book",
+                        "books": books.count,
+                        "authors": books.author_count,
+                        "epub_count": epub_count,
+                        "pdf_count": pdf_count,
+                    });
+                    print_out("litunes.media.stats.book", &summary, cli.json)?;
+                }
+                CliMediaKind::Photo => {
+                    let photos = litunes_media::list_photos(udid).await?;
+                    let total_bytes: u64 = photos.files.iter().map(|f| f.size).sum();
+                    let summary = serde_json::json!({
+                        "category": "synced_photo",
+                        "assets": photos.asset_count,
+                        "albums": photos.album_count,
+                        "files": photos.file_count,
+                        "total_bytes": total_bytes,
+                    });
+                    print_out("litunes.media.stats.photo", &summary, cli.json)?;
+                }
+                CliMediaKind::Camera => {
+                    let dcim = litunes_media::list_dcim(udid).await?;
+                    let mut photos = 0usize;
+                    let mut videos = 0usize;
+                    let mut other = 0usize;
+                    for f in &dcim.files {
+                        match f.extension.to_ascii_lowercase().as_str() {
+                            "jpg" | "jpeg" | "heic" | "heif" | "png" | "gif" | "dng" | "webp" => {
+                                photos += 1;
+                            }
+                            "mov" | "mp4" | "m4v" | "avi" => videos += 1,
+                            _ => other += 1,
+                        }
+                    }
+                    let summary = serde_json::json!({
+                        "category": "camera_dcim",
+                        "files": dcim.count,
+                        "photos": photos,
+                        "videos": videos,
+                        "other": other,
+                        "total_bytes": dcim.total_bytes,
+                    });
+                    print_out("litunes.media.stats.camera", &summary, cli.json)?;
+                }
+            },
         },
         Command::Service { action } => match action {
             ServiceCommand::Battery => {
@@ -1983,6 +2194,10 @@ async fn run(cli: Cli) -> Result<()> {
                 print_icloud_out("litunes.icloud.run", &rep, cli.json)?;
             }
         },
+        Command::Doctor => {
+            let rep = run_doctor().await;
+            print_out("litunes.doctor", &rep, cli.json)?;
+        }
     }
     Ok(())
 }
@@ -2180,5 +2395,23 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn doctor_and_media_stats_parse_cleanly() {
+        let doc = parse(&["litunes", "doctor", "--json"]);
+        assert!(doc.json);
+        assert!(matches!(doc.command, Command::Doctor));
+
+        let st = parse(&["litunes", "media", "stats", "music", "--json"]);
+        assert!(st.json);
+        assert!(matches!(
+            st.command,
+            Command::Media {
+                action: MediaCommand::Stats {
+                    kind: CliMediaKind::Music
+                }
+            }
+        ));
     }
 }

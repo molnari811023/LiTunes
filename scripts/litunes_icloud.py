@@ -50,12 +50,10 @@ _DATA_BASE = (
     if os.name == "nt" and os.environ.get("LOCALAPPDATA")
     else Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share"))
 )
-_LITUNES_COOKIES = _DATA_BASE / "litunes" / "pyicloud"
-_LEGACY_CONKY_COOKIES = _DATA_BASE / "conky-nextgen" / "pyicloud"
 PERSISTENT_COOKIES = (
-    _LEGACY_CONKY_COOKIES
-    if not _LITUNES_COOKIES.exists() and _LEGACY_CONKY_COOKIES.is_dir()
-    else _LITUNES_COOKIES
+    Path(os.environ["PYICLOUD_SESSION_DIR"])
+    if os.environ.get("PYICLOUD_SESSION_DIR")
+    else _DATA_BASE / "pyicloud"
 )
 _USER_NAME = os.environ.get("USER") or os.environ.get("USERNAME") or getpass.getuser()
 TEMP_COOKIES = Path(tempfile.gettempdir()) / "pyicloud" / _USER_NAME
