@@ -5,7 +5,7 @@ LiTunes - iCloud Services CLI (`pyicloud` 2026.11.2+).
 Integrates Apple iCloud over the network alongside LiTunes' USB tools:
   - Interactive login with 2FA/2SA support and explicit prompt asking whether
     to persist the login session (Apple ID + trusted session cookies)
-    in `~/.local/share/litunes/pyicloud` (`chmod 700`) or keep it temporary
+    in `~/.local/share/pyicloud` (`chmod 700`) or keep it temporary
     in `/tmp` only. Passwords are NEVER written to disk.
   - Account & iCloud Storage quota (`storage`)
   - Find My devices list + play sound (`devices`, `sound`)
@@ -719,8 +719,21 @@ def main() -> int:
     sub.add_parser("reminders", help="List iCloud Reminders").set_defaults(func=cmd_reminders)
 
     args = p.parse_args()
-    return args.func(args)
+    try:
+        return args.func(args)
+    except KeyboardInterrupt:
+        print("\nCancelled.", file=sys.stderr)
+        return 130
+    except EOFError:
+        print("\nInput closed (EOF).", file=sys.stderr)
+        return 1
+    except Exception as exc:  # noqa: BLE001 - CLI boundary
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

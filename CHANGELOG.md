@@ -2,6 +2,12 @@
 
 All notable changes to **LiTunes** are documented in this file.
 
+## [0.1.0-6] - 2026-12-13
+
+### Fixed
+- **Clean CLI Signal & Error Handling in Python Helpers:** Handled `KeyboardInterrupt` (Ctrl+C, exit `130`), `EOFError`, and runtime/API exceptions cleanly across `litunes_icloud.py`, `litunes_backup.py`, `litunes_backup_export.py`, and `litunes_firmware.py` so interactive interruptions and login errors print concise messages instead of raw Python tracebacks.
+- **iCloud Login Cancellation:** `litunes-icloud` now reports `iCloud login cancelled` on exit code `130`.
+
 ## [0.1.0-5] - 2026-12-13
 
 ### Fixed & Improved

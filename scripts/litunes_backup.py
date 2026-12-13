@@ -659,6 +659,9 @@ def main() -> int:
     args = p.parse_args()
     try:
         return args.func(args)
+    except KeyboardInterrupt:
+        print("\nCancelled.", file=sys.stderr)
+        return 130
     except Exception as exc:  # noqa: BLE001 - CLI boundary
         if getattr(args, "json", False):
             print(
@@ -672,8 +675,12 @@ def main() -> int:
                 )
             )
             return 1
-        raise
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

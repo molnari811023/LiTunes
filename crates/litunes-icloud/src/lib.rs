@@ -514,6 +514,9 @@ pub async fn login_interactive(apple_id: Option<&str>, save_session: Option<bool
         .await
         .with_context(|| format!("running interactive login via {}", script.display()))?;
     sync_pyicloud_cookies();
+    if st.code() == Some(130) {
+        anyhow::bail!("iCloud login cancelled");
+    }
     ensure!(st.success(), "iCloud login failed");
     Ok(status())
 }
