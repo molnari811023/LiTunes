@@ -2,6 +2,13 @@
 
 All notable changes to **LiTunes** are documented in this file.
 
+## [0.1.0-8] - 2026-12-13
+
+### Added & Fixed
+- **TUI Full-Screen Log Wrapping & Copy (`Ctrl+Y` / `y`):** Pre-wrapped visual log rendering (`LogLine::render_wrapped`) so scrolling always reaches the newest line at the bottom with no right-edge truncation, split multiline log messages onto separate rows, and added global `Ctrl+Y` (and `y` inside `F12`) to copy the entire log to the clipboard (`wl-copy` / `xclip` / `xsel`, with `/tmp/litunes-tui.log` fallback).
+- **TUI Auto Backup Password Prompt & Menu Index Fix:** Pressing `Enter` on any backup category export automatically prompts for the backup password on first use in a session and runs the export immediately on `Enter`; matched `Restore Backup` and `Factory Reset` by label instead of hardcoded indices.
+- **Arch / Manjaro `[molnar-repo]` Quick Start:** Added direct `pacman` installation instructions via `molnar-repo` in `README.md`.
+
 ## [0.1.0-7] - 2026-12-13
 
 ### Added & Fixed

@@ -88,9 +88,10 @@ impl LogLine {
         format_hms(self.at)
     }
 
-    /// Pre-formatted, owned line for ratatui.
+    /// Pre-formatted, owned line for ratatui (single-line, for the compact bottom bar).
     pub fn render(&self) -> Line<'static> {
         let source: String = self.source.chars().take(8).collect();
+        let flat: String = self.text.replace('\r', "").replace('\n', " · ");
         Line::from(vec![
             Span::styled(
                 format!("{} ", self.stamp()),
@@ -101,8 +102,60 @@ impl LogLine {
                 Style::default().fg(self.level.color()),
             ),
             Span::styled(format!("{source:<8} "), Style::default().fg(Color::Cyan)),
-            Span::raw(self.text.clone()),
+            Span::raw(flat),
         ])
+    }
+
+    /// Pre-wrapped visual lines for the full-screen log viewer so scrolling by
+    /// visual row always reaches the newest line at the bottom.
+    pub fn render_wrapped(&self, max_width: usize) -> Vec<Line<'static>> {
+        // Prefix is "HH:MM:SS LEVEL SOURCE   " = 9 + 6 + 9 = 24 cells.
+        const PREFIX_W: usize = 24;
+        let source: String = self.source.chars().take(8).collect();
+        let content_w = max_width.saturating_sub(PREFIX_W).max(16);
+        let mut out = Vec::new();
+        let raw_lines: Vec<&str> = self
+            .text
+            .split('\n')
+            .map(|s| s.trim_end_matches('\r'))
+            .filter(|s| !s.is_empty())
+            .collect();
+        let raw_lines = if raw_lines.is_empty() { vec![""] } else { raw_lines };
+
+        let mut first = true;
+        for segment in raw_lines {
+            let chars: Vec<char> = segment.chars().collect();
+            let mut idx = 0usize;
+            loop {
+                let end = (idx + content_w).min(chars.len());
+                let chunk: String = chars[idx..end].iter().collect();
+                if first {
+                    out.push(Line::from(vec![
+                        Span::styled(
+                            format!("{} ", self.stamp()),
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                        Span::styled(
+                            format!("{:<5} ", self.level.short()),
+                            Style::default().fg(self.level.color()),
+                        ),
+                        Span::styled(format!("{source:<8} "), Style::default().fg(Color::Cyan)),
+                        Span::raw(chunk),
+                    ]));
+                    first = false;
+                } else {
+                    out.push(Line::from(vec![
+                        Span::raw(" ".repeat(PREFIX_W)),
+                        Span::raw(chunk),
+                    ]));
+                }
+                idx = end;
+                if idx >= chars.len() {
+                    break;
+                }
+            }
+        }
+        out
     }
 }
 
@@ -194,6 +247,24 @@ impl LogBuffer {
     pub fn max_scroll(&self, min: Level, visible: usize) -> usize {
         let len = self.iter().filter(|line| line.level.allows(min)).count();
         len.saturating_sub(visible)
+    }
+
+    /// Format all lines passing `min` as plain text (for clipboard copy / bug reports).
+    pub fn format_plain(&self, min: Level) -> (usize, String) {
+        let mut count = 0usize;
+        let mut out = String::new();
+        for line in self.iter().filter(|l| l.level.allows(min)) {
+            let source: String = line.source.chars().take(8).collect();
+            out.push_str(&format!(
+                "{} {:<5} {:<8} {}\n",
+                line.stamp(),
+                line.level.short(),
+                source,
+                line.text
+            ));
+            count += 1;
+        }
+        (count, out)
     }
 }
 
@@ -304,7 +375,19 @@ pub fn init() -> UnboundedReceiver<LogEvent> {
 
 fn write(level: Level, source: &str, text: impl Into<String>) {
     let Some(tx) = SINK.get() else { return };
-    let _ = tx.send(LogEvent::Line(LogLine::new(level, source, text)));
+    let full = text.into();
+    let mut emitted = false;
+    for part in full.split('\n') {
+        let line = part.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let _ = tx.send(LogEvent::Line(LogLine::new(level, source, line)));
+        emitted = true;
+    }
+    if !emitted {
+        let _ = tx.send(LogEvent::Line(LogLine::new(level, source, full)));
+    }
 }
 
 pub fn debug(source: &str, text: impl Into<String>) {

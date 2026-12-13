@@ -228,9 +228,28 @@ Building on that foundation, the [`iphone_frida_test/`](iphone_frida_test/) dire
 
 ---
 
-## Quick Start (Clone, Build & Run)
+## Quick Start (Install, Build & Run)
 
-### Option A — Arch Linux Package (Prebuilt or `PKGBUILD`)
+### Option A — Arch Linux / Manjaro via `[molnar-repo]` (Easiest, no compilation)
+
+Add [`molnar-repo`](https://github.com/molnari811023/arch-repo) to `/etc/pacman.conf`:
+
+```ini
+[molnar-repo]
+SigLevel = Optional TrustAll
+Server = https://molnari811023.github.io/arch-repo/$arch
+```
+
+Then install `litunes` and the patched `python-pyicloud` package directly with `pacman`:
+
+```bash
+sudo pacman -Sy
+sudo pacman -S litunes python-pyicloud
+sudo systemctl enable --now usbmuxd
+litunes-tui
+```
+
+### Option B — Arch Linux Package (Prebuilt or `PKGBUILD`)
 
 ```bash
 # 1. Clone the repository
@@ -241,7 +260,7 @@ cd LiTunes
 sudo pacman -U python-pyicloud/python-pyicloud-2026.12.0-2-any.pkg.tar.zst
 
 # 3a. Install the included prebuilt Arch package directly:
-sudo pacman -U litunes-0.1.0-7-x86_64.pkg.tar.zst
+sudo pacman -U litunes-0.1.0-8-x86_64.pkg.tar.zst
 
 # OR 3b. Build & install from PKGBUILD (clean build):
 makepkg -Csi
@@ -251,7 +270,7 @@ sudo systemctl enable --now usbmuxd
 litunes-tui
 ```
 
-### Option B — Run Directly from Source (`git clone` + `cargo`)
+### Option C — Run Directly from Source (`git clone` + `cargo`)
 
 ```bash
 # 1. Clone the repository

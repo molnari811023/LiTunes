@@ -102,7 +102,7 @@ struct AppState {
     log_full: bool,
     log_follow: bool,
     log_scroll: usize,
-    log_visible_rows: std::cell::Cell<usize>,
+    log_max_scroll: std::cell::Cell<usize>,
     log_filter: log::Level,
     device: Option<DeviceSummary>,
     device_err: Option<String>,
@@ -147,7 +147,7 @@ impl AppState {
             log_full: false,
             log_follow: true,
             log_scroll: 0,
-            log_visible_rows: std::cell::Cell::new(20),
+            log_max_scroll: std::cell::Cell::new(0),
             log_filter: log::Level::Debug,
             device: None,
             device_err: None,
@@ -251,9 +251,7 @@ impl AppState {
 
     fn scroll_log_up(&mut self, lines: usize) {
         self.log_follow = false;
-        let max = self
-            .log
-            .max_scroll(self.log_filter, self.log_visible_rows.get().max(1));
+        let max = self.log_max_scroll.get();
         self.log_scroll = (self.log_scroll + lines).min(max);
     }
 
@@ -264,10 +262,8 @@ impl AppState {
             log::Level::Warn => log::Level::Error,
             log::Level::Error => log::Level::Debug,
         };
-        let max = self
-            .log
-            .max_scroll(self.log_filter, self.log_visible_rows.get().max(1));
-        self.log_scroll = self.log_scroll.min(max);
+        self.log_scroll = 0;
+        self.log_follow = true;
     }
 
     fn scroll_log_down(&mut self, lines: usize) {
@@ -387,7 +383,7 @@ fn render_header(f: &mut Frame<'_>, area: Rect, app: &AppState) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(" LiTunes  ·  0-4/Tab: tab  ·  q: quit  ·  F12/Ctrl+L: log  ·  `: bar "),
+                .title(" LiTunes  ·  0-4/Tab: tab  ·  q: quit  ·  F12/Ctrl+L: log  ·  Ctrl+Y: copy log  ·  `: bar "),
         )
         .style(Style::default().fg(Color::Gray))
         .highlight_style(
@@ -1064,20 +1060,66 @@ fn render_log_bar(f: &mut Frame<'_>, area: Rect, app: &AppState) {
     f.render_widget(Paragraph::new(lines), rows[1]);
 }
 
+fn copy_log_to_clipboard(text: &str, count: usize) -> String {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let candidates: &[(&str, &[&str])] = &[
+        ("wl-copy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--input"]),
+    ];
+    for &(bin, args) in candidates {
+        if let Ok(mut child) = Command::new(bin)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            if let Ok(st) = child.wait()
+                && st.success()
+            {
+                return format!("Copied {count} log line(s) to clipboard ({bin})");
+            }
+        }
+    }
+    let fallback = std::env::temp_dir().join("litunes-tui.log");
+    match std::fs::write(&fallback, text) {
+        Ok(()) => format!(
+            "No clipboard tool (wl-copy/xclip/xsel); saved {count} line(s) to {}",
+            fallback.display()
+        ),
+        Err(e) => format!("Failed to copy or save log: {e}"),
+    }
+}
+
 fn render_full_log(f: &mut Frame<'_>, area: Rect, app: &AppState) {
-    let total_filtered = app
-        .log
-        .iter()
-        .filter(|line| line.level.allows(app.log_filter))
-        .count();
-    let scroll = if app.log_follow { 0 } else { app.log_scroll };
-    let pos_label = if scroll == 0 {
-        format!("{total_filtered} lines · live")
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let inner_height = area.height.saturating_sub(3) as usize; // borders (2) + progress row (1)
+    let mut visual_lines: Vec<Line<'static>> = Vec::new();
+    for line in app.log.iter().filter(|l| l.level.allows(app.log_filter)) {
+        visual_lines.extend(line.render_wrapped(inner_width));
+    }
+    let total_rows = visual_lines.len();
+    let max_scroll = total_rows.saturating_sub(inner_height.max(1));
+    app.log_max_scroll.set(max_scroll);
+
+    let scroll = if app.log_follow {
+        0
     } else {
-        format!("{total_filtered} lines · +{scroll} up")
+        app.log_scroll.min(max_scroll)
+    };
+    let pos_label = if scroll == 0 {
+        format!("{total_rows} rows · live")
+    } else {
+        format!("{total_rows} rows · +{scroll} up")
     };
     let title = format!(
-        " Log ({pos_label}) · ↑/↓/PgUp/PgDn/Home/End: scroll · f: follow ({}) · l: {} · c: clear · Esc/F12: back ",
+        " Log ({pos_label}) · ↑/↓/PgUp/PgDn: scroll · f: follow ({}) · l: {} · y: copy · c: clear · Esc: back ",
         if app.log_follow { "on" } else { "off" },
         app.log_filter.badge()
     );
@@ -1094,20 +1136,17 @@ fn render_full_log(f: &mut Frame<'_>, area: Rect, app: &AppState) {
         .split(inner);
 
     let visible = rows[0].height as usize;
-    app.log_visible_rows.set(visible);
-    let mut lines: Vec<Line<'_>> = app
-        .log
-        .window_filtered(app.log_filter, visible, scroll)
-        .into_iter()
-        .map(log::LogLine::render)
-        .collect();
-    if lines.is_empty() {
-        lines.push(Line::from(Span::styled(
+    let slice: Vec<Line<'static>> = if visual_lines.is_empty() {
+        vec![Line::from(Span::styled(
             "(no log entries yet)",
             Style::default().fg(Color::DarkGray),
-        )));
-    }
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), rows[0]);
+        ))]
+    } else {
+        let end = visual_lines.len().saturating_sub(scroll);
+        let start = end.saturating_sub(visible);
+        visual_lines[start..end].to_vec()
+    };
+    f.render_widget(Paragraph::new(slice), rows[0]);
     render_progress_line(f, rows[1], app);
 }
 
@@ -1443,9 +1482,7 @@ async fn run_loop(
                     KeyCode::Down | KeyCode::Char('j') => app.scroll_log_down(1),
                     KeyCode::Home | KeyCode::Char('g') => {
                         app.log_follow = false;
-                        app.log_scroll = app
-                            .log
-                            .max_scroll(app.log_filter, app.log_visible_rows.get().max(1));
+                        app.log_scroll = app.log_max_scroll.get();
                     }
                     KeyCode::End | KeyCode::Char('G') => {
                         app.log_follow = true;
@@ -1458,6 +1495,15 @@ async fn run_loop(
                         }
                     }
                     KeyCode::Char('l') => app.cycle_log_filter(),
+                    KeyCode::Char('y') => {
+                        let (count, text) = app.log.format_plain(log::Level::Debug);
+                        if count == 0 {
+                            log::info("log", "Nothing to copy (log is empty)");
+                        } else {
+                            let msg = copy_log_to_clipboard(&text, count);
+                            log::info("log", msg);
+                        }
+                    }
                     KeyCode::Char('c') => {
                         app.log.clear();
                         app.log_scroll = 0;
@@ -1472,6 +1518,18 @@ async fn run_loop(
                     && key.modifiers.contains(KeyModifiers::CONTROL));
             if log_toggle {
                 app.open_full_log();
+                continue;
+            }
+            if key.code == KeyCode::Char('y')
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+            {
+                let (count, text) = app.log.format_plain(log::Level::Debug);
+                if count == 0 {
+                    log::info("log", "Nothing to copy (log is empty)");
+                } else {
+                    let msg = copy_log_to_clipboard(&text, count);
+                    log::info("log", msg);
+                }
                 continue;
             }
             if key.code == KeyCode::Char('`') && !app.text_input_active() {
