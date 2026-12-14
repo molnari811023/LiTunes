@@ -76,6 +76,7 @@ EXPORT_CATEGORIES = (
     "health",
     "journal",
     "books-annotations",
+    "preview-documents",
 )
 
 
@@ -2676,6 +2677,58 @@ def _first_existing(ext_dir: Path, candidates: list[str]) -> Path:
     return ext_dir / candidates[0]
 
 
+def export_preview_documents(
+    extract_dir: Path, out_dir: Path
+) -> tuple[int, list[str], list[dict[str, Any]]]:
+    """Export extracted Apple Preview / Files documents with a CSV + JSON index."""
+    warnings: list[str] = []
+    if not extract_dir.is_dir():
+        return 0, warnings, []
+
+    src_files = sorted(p for p in extract_dir.rglob("*") if p.is_file())
+    if not src_files:
+        return 0, warnings, []
+
+    cat_out = out_dir
+    cat_out.mkdir(parents=True, exist_ok=True)
+    records: list[dict[str, Any]] = []
+    written: list[dict[str, Any]] = []
+
+    for src in src_files:
+        rel = src.relative_to(extract_dir)
+        parts = rel.parts
+        source_bucket = parts[0] if len(parts) > 1 else "Preview"
+        dst = cat_out / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+        size = dst.stat().st_size
+        records.append(
+            {
+                "source": source_bucket,
+                "relative_path": rel.as_posix(),
+                "filename": src.name,
+                "extension": src.suffix.lstrip(".").lower(),
+                "size_bytes": size,
+            }
+        )
+        written.append({"path": str(dst), "bytes": size})
+
+    csv_path = cat_out / "index.csv"
+    with csv_path.open("w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(
+            fh, fieldnames=["source", "relative_path", "filename", "extension", "size_bytes"]
+        )
+        w.writeheader()
+        w.writerows(records)
+    written.append({"path": str(csv_path), "bytes": csv_path.stat().st_size})
+
+    json_path = cat_out / "index.json"
+    json_path.write_text(json.dumps(records, indent=2, ensure_ascii=False), encoding="utf-8")
+    written.append({"path": str(json_path), "bytes": json_path.stat().st_size})
+
+    return len(records), warnings, written
+
+
 def _report_category(
     name: str,
     extractor,
@@ -2881,6 +2934,15 @@ def main() -> int:
                 "books-annotations",
                 export_books_annotations,
                 ext_dir / "books-annotations",
+                out_dir,
+                manifest,
+                human,
+            )
+        if "preview-documents" in selected:
+            _report_dir_category(
+                "preview-documents",
+                export_preview_documents,
+                ext_dir / "preview-documents",
                 out_dir,
                 manifest,
                 human,

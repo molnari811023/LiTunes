@@ -12,10 +12,11 @@ use service_icloud_manager::{
     IcloudViewPane, ServiceAsyncMsg, ServiceDangerKind, ServiceDangerModal, ServiceUiState,
     local_ipsw_path_for_url, render_icloud_pane, render_service_pane, spawn_backup_action,
     spawn_backup_category_export, spawn_backup_encryption, spawn_backup_restore_action,
-    spawn_drive_delete, spawn_drive_ls,
+    spawn_drive_delete, spawn_drive_download, spawn_drive_ls,
     spawn_drive_open, spawn_drive_upload, spawn_erase_device_action, spawn_icloud_load,
     spawn_icloud_sound, spawn_ipsw_download, spawn_ipsw_flash_action, spawn_ipsw_search,
-    spawn_photo_delete, spawn_photo_open, spawn_photos_upload, spawn_airplay_start,
+    spawn_photo_delete, spawn_photo_download, spawn_photo_open, spawn_photos_upload,
+    spawn_airplay_start,
     spawn_reveal_devmode, spawn_service_load, spawn_speedtest_action, spawn_wifi_sync_toggle,
 };
 use apps_manager::{
@@ -3368,6 +3369,38 @@ fn handle_icloud_pane_key(
                 app.icloud_mgr.busy_msg =
                     Some(format!("Downloading & opening: {}...", p.filename));
                 spawn_photo_open(p.id, p.filename, ic_tx.clone());
+            }
+            true
+        }
+        KeyCode::Char('d') if app.sidebar_idx == 2 => {
+            let has_parent = app.icloud_mgr.drive_path != "/";
+            if !(has_parent && app.icloud_mgr.drive_idx == 0) {
+                let entry_idx = app
+                    .icloud_mgr
+                    .drive_idx
+                    .saturating_sub(usize::from(has_parent));
+                if let Some(entry) = app.icloud_mgr.drive_entries.get(entry_idx).cloned() {
+                    if entry.kind == "folder" || entry.kind == "app_library" {
+                        app.status = "Select a file to download from iCloud Drive".into();
+                    } else {
+                        let remote_path = if app.icloud_mgr.drive_path == "/" {
+                            format!("/{}", entry.name)
+                        } else {
+                            format!("{}/{}", app.icloud_mgr.drive_path, entry.name)
+                        };
+                        app.icloud_mgr.busy_msg =
+                            Some(format!("Downloading from iCloud Drive: {}...", entry.name));
+                        spawn_drive_download(remote_path, entry.name, ic_tx.clone());
+                    }
+                }
+            }
+            true
+        }
+        KeyCode::Char('d') if app.sidebar_idx == 3 => {
+            if let Some(p) = app.icloud_mgr.photos.get(app.icloud_mgr.photo_idx).cloned() {
+                app.icloud_mgr.busy_msg =
+                    Some(format!("Downloading from iCloud Photos: {}...", p.filename));
+                spawn_photo_download(p.id, p.filename, ic_tx.clone());
             }
             true
         }

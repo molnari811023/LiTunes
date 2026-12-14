@@ -263,6 +263,13 @@ def _build_extracted(root: Path) -> Path:
     attachment = ext / "calendar" / "Attachments" / "ATT-UUID-1" / "README.txt"
     attachment.parent.mkdir(parents=True, exist_ok=True)
     attachment.write_bytes(b"hello world")
+
+    p_pdf = ext / "preview-documents" / "iCloudDrive" / "Scanned.pdf"
+    p_pdf.parent.mkdir(parents=True, exist_ok=True)
+    p_pdf.write_bytes(b"%PDF-1.4 sample")
+    p_png = ext / "preview-documents" / "Preview" / "Untitled.png"
+    p_png.parent.mkdir(parents=True, exist_ok=True)
+    p_png.write_bytes(b"\x89PNG\r\n\x1a\nfake")
     return ext
 
 
@@ -289,8 +296,13 @@ class ExporterTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
         manifest = json.loads(result.stdout)
         by_name = {c["name"]: c for c in manifest["categories"]}
-        for name in ("safari-tabs", "books-annotations"):
+        for name in ("safari-tabs", "books-annotations", "preview-documents"):
             self.assertTrue(by_name[name]["files"], name)
+        p_idx = json.loads((self.out / "preview-documents" / "index.json").read_text())
+        self.assertEqual(len(p_idx), 2)
+        self.assertTrue((self.out / "preview-documents" / "iCloudDrive" / "Scanned.pdf").exists())
+        self.assertTrue((self.out / "preview-documents" / "Preview" / "Untitled.png").exists())
+        self.assertTrue((self.out / "preview-documents" / "index.csv").exists())
 
         tabs = json.loads((self.out / "safari-tabs" / "tabs.json").read_text())
         self.assertEqual(len(tabs), 2)

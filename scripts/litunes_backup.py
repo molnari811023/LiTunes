@@ -71,6 +71,7 @@ CATEGORY_TARGETS: dict[str, tuple[str, str]] = {
     "health": ("HealthDomain", "Health/healthdb_secure.sqlite"),
     "journal": ("AppDomainGroup-group.com.apple.moments", "Library/moments.sqlite"),
     "books-annotations": ("AppDomain-com.apple.iBooks", "Documents/"),
+    "preview-documents": ("HomeDomain", "Library/Mobile Documents/com~apple~Preview/Documents/"),
 }
 
 # Legacy iOS (< 26) locations, tried only when the primary target is absent.
@@ -96,6 +97,16 @@ BOOKS_DOMAINS = (
     "AppDomainGroup-group.com.apple.iBooks",
 )
 BOOKS_PREFIXES = ("AEAnnotation_", "BKLibrary-")
+
+# `preview-documents` collects Apple Preview (com.apple.Preview) documents,
+# scanned PDFs saved to iCloud Drive, and "On My iPhone" FileProvider files.
+# Each tuple is (backup_domain, relative_prefix, output_subdir).
+PREVIEW_DOC_SOURCES: tuple[tuple[str, str, str], ...] = (
+    ("HomeDomain", "Library/Mobile Documents/com~apple~Preview/Documents/", "Preview"),
+    ("HomeDomain", "Library/Mobile Documents/com~apple~CloudDocs/", "iCloudDrive"),
+    ("AppDomainGroup-group.com.apple.FileProvider.LocalStorage", "File Provider Storage/", "OnMyiPhone"),
+    ("AppDomain-com.apple.Preview", "Documents/", "LocalPreview"),
+)
 
 
 class EncryptedBackupDecryptor:
@@ -364,6 +375,12 @@ def _summarize_extracted(out_dir: Path, human=print) -> None:
         if value is not None:
             human(f"  [books-annotations] {value} record(s) -> {db}")
 
+    pdir = out_dir / "preview-documents"
+    if pdir.is_dir():
+        pfiles = [p for p in pdir.rglob("*") if p.is_file()]
+        if pfiles:
+            human(f"  [preview-documents] {len(pfiles)} file(s) -> {pdir}")
+
 
 def _extract_with_siblings(
     reader: BackupReader,
@@ -466,6 +483,50 @@ def cmd_extract(args: argparse.Namespace) -> int:
                         "no AEAnnotation*/BKLibrary* database found"
                     )
                     human(f"  [{cat}] not present in backup ({domain}: {rel})")
+                continue
+
+            if cat == "preview-documents":
+                copied_docs = 0
+                skipped_stubs = 0
+                for pdomain, prefix, subdir in PREVIEW_DOC_SOURCES:
+                    for fid, child, fblob in reader.list_domain_files(pdomain, prefix):
+                        rel_after = child[len(prefix):] if child.startswith(prefix) else child
+                        parts = Path(rel_after).parts
+                        if not parts or any(part.startswith(".") for part in parts):
+                            continue
+                        # Skip 0-byte iCloud-only placeholder stubs.
+                        try:
+                            meta_plist = plistlib.loads(fblob)
+                            fsize = next(
+                                (
+                                    o.get("Size", 0)
+                                    for o in meta_plist.get("$objects", [])
+                                    if isinstance(o, dict) and "Size" in o
+                                ),
+                                None,
+                            )
+                            if fsize == 0:
+                                skipped_stubs += 1
+                                continue
+                        except Exception:
+                            pass
+                        dest = _safe_dest(out_dir / target_sub / subdir, rel_after)
+                        if dest is None:
+                            entry["warnings"].append(f"skipped unsafe path: {child}")
+                            continue
+                        reader.extract_entry(fid, fblob, dest)
+                        entry["files"].append(_manifest_file(out_dir, dest))
+                        copied_docs += 1
+                if copied_docs:
+                    entry["present"] = True
+                    human(f"    + {copied_docs} preview/document file(s)")
+                    if skipped_stubs:
+                        entry["warnings"].append(
+                            f"skipped {skipped_stubs} 0-byte iCloud-only stub file(s)"
+                        )
+                else:
+                    entry["warnings"].append("no Preview or local document files found in backup")
+                    human(f"  [{cat}] not present in backup")
                 continue
 
             found = reader.find_file(domain, rel)

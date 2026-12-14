@@ -61,7 +61,7 @@ pub enum ServiceAsyncMsg {
     WifiSync(Result<bool, String>),
 }
 
-pub const BACKUP_MENU_ITEMS: [(&str, Option<&str>, Option<&str>); 17] = [
+pub const BACKUP_MENU_ITEMS: [(&str, Option<&str>, Option<&str>); 18] = [
     ("💾 Start Incremental Backup (XDG_DOCUMENTS_DIR/iPhone_Backup)", None, None),
     ("👤 Contacts (Contacts → VCF + CSV) — Extract + Export", Some("contacts"), Some("contacts")),
     ("💬 Messages (Messages → JSON + TXT) — Extract + Export", Some("messages"), Some("messages")),
@@ -76,6 +76,7 @@ pub const BACKUP_MENU_ITEMS: [(&str, Option<&str>, Option<&str>); 17] = [
     ("❤️ Health (Samples → CSV + Apple Health XML) — Extract + Export", Some("health"), Some("health")),
     ("📔 Journal (Moments → MD + JSON) — Extract + Export", Some("journal"), Some("journal")),
     ("📚 Books Highlights & Notes — Extract + Export", Some("books-annotations"), Some("books-annotations")),
+    ("📄 Preview Documents (PDF/PNG/Files) — Extract + Export", Some("preview-documents"), Some("preview-documents")),
     ("📦 All Categories — Full Extract + Export", Some("all"), Some("all")),
     ("♻️ Restore Backup (Restore → iPhone)", None, None),
     ("⚠️ Factory Reset (Erase All Content & Settings)", None, None),
@@ -1562,12 +1563,30 @@ pub fn spawn_drive_open(
 ) {
     tokio::spawn(async move {
         let safe_name = file_name.replace(['/', '\\'], "_");
-        let dest = std::env::temp_dir()
-            .join("litunes_icloud_drive")
+        let dest = litunes_core::openroot::session_open_dir()
+            .join("icloud_drive")
             .join(safe_name);
         let res = drive_download(None, &remote_path, &dest)
             .await
             .map(|p| open_with_xdg(&p))
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(IcloudAsyncMsg::DriveOpened(res));
+    });
+}
+
+pub fn spawn_drive_download(
+    remote_path: String,
+    file_name: String,
+    tx: mpsc::UnboundedSender<IcloudAsyncMsg>,
+) {
+    tokio::spawn(async move {
+        let safe_name = file_name.replace(['/', '\\'], "_");
+        let dest_dir = documents_dir().join("iCloud_Drive");
+        let _ = std::fs::create_dir_all(&dest_dir);
+        let dest = dest_dir.join(safe_name);
+        let res = drive_download(None, &remote_path, &dest)
+            .await
+            .map(|p| format!("Downloaded -> {}", p.display()))
             .map_err(|e| format!("{e:#}"));
         let _ = tx.send(IcloudAsyncMsg::DriveOpened(res));
     });
@@ -1603,12 +1622,30 @@ pub fn spawn_photo_open(
 ) {
     tokio::spawn(async move {
         let safe_name = filename.replace(['/', '\\'], "_");
-        let dest = std::env::temp_dir()
-            .join("litunes_icloud_photos")
+        let dest = litunes_core::openroot::session_open_dir()
+            .join("icloud_photos")
             .join(safe_name);
         let res = photo_download(None, &photo_id, &dest)
             .await
             .map(|p| open_with_xdg(&p))
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(IcloudAsyncMsg::DriveOpened(res));
+    });
+}
+
+pub fn spawn_photo_download(
+    photo_id: String,
+    filename: String,
+    tx: mpsc::UnboundedSender<IcloudAsyncMsg>,
+) {
+    tokio::spawn(async move {
+        let safe_name = filename.replace(['/', '\\'], "_");
+        let dest_dir = documents_dir().join("iCloud_Photos");
+        let _ = std::fs::create_dir_all(&dest_dir);
+        let dest = dest_dir.join(safe_name);
+        let res = photo_download(None, &photo_id, &dest)
+            .await
+            .map(|p| format!("Downloaded -> {}", p.display()))
             .map_err(|e| format!("{e:#}"));
         let _ = tx.send(IcloudAsyncMsg::DriveOpened(res));
     });
@@ -2022,11 +2059,13 @@ pub fn render_icloud_pane(f: &mut Frame, area: Rect, sidebar_idx: usize, state: 
         } else if sidebar_idx == 2 {
             spans.push(Span::styled("v: Local files  ", Style::default().fg(Color::Cyan)));
             spans.push(Span::styled("Enter: Open  ", Style::default().fg(Color::Magenta)));
+            spans.push(Span::styled("d: Download  ", Style::default().fg(Color::Green)));
             spans.push(Span::styled("x/Del: Delete  ", Style::default().fg(Color::Red)));
             spans.push(Span::styled("Bksp/←: Parent", Style::default().fg(Color::Yellow)));
         } else if sidebar_idx == 3 {
             spans.push(Span::styled("v: Local files  ", Style::default().fg(Color::Cyan)));
             spans.push(Span::styled("Enter: Open (xdg-open)  ", Style::default().fg(Color::Magenta)));
+            spans.push(Span::styled("d: Download  ", Style::default().fg(Color::Green)));
             spans.push(Span::styled("x/Del: Delete", Style::default().fg(Color::Red)));
         }
         Line::from(spans)
