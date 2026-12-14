@@ -28,7 +28,7 @@ A Rust workspace for managing iOS devices on **Linux** over USB/Wi-Fi (`usbmuxd`
 
 - **Multi-Device & Transport (`litunes-core`)**
   - Switch seamlessly between multiple connected USB/Wi-Fi iOS devices (`F2` device switcher in TUI, `--udid` in CLI).
-  - Automatic USB-over-Wi-Fi transport priority, direct Wi-Fi TCP `62078` connection with `com.apple.mobile.heartbeat`, network device discovery (`litunes service network`), and Wi-Fi Sync toggle (`EnableWifiConnections` via `litunes service wifi-sync` or TUI Service).
+  - Automatic USB-over-Wi-Fi transport priority, direct Wi-Fi mDNS discovery (`_apple-mobdev2._tcp` via `mdns-sd` + `avahi-browse` fallback) + TCP `62078` (`TcpProvider` using `/var/lib/lockdown` pairing records, working even when stock Linux `usbmuxd` 1.1.1 does not expose Wi-Fi devices), single-session `com.apple.mobile.heartbeat`, automatic USB ↔ Wi-Fi reconnect in TUI, and Wi-Fi Sync toggle (`EnableWifiConnections` via `litunes service wifi-sync` or TUI Service).
   - Rich device dashboard for iPhone, iPad and iPod touch: model lookup through iPhone 18 / iPad Pro M5, `DeviceClass`, `ActivationState`, `HardwarePlatform` → CPU name mapping (legacy `s5l*` SoCs included), CPU architecture, and `DeveloperModeStatus`.
 
 - **Media & Storage (`litunes-media`)**
@@ -260,7 +260,7 @@ cd LiTunes
 sudo pacman -U python-pyicloud/python-pyicloud-2026.12.0-2-any.pkg.tar.zst
 
 # 3a. Install the included prebuilt Arch package directly:
-sudo pacman -U litunes-0.1.0-8-x86_64.pkg.tar.zst
+sudo pacman -U litunes-0.1.0-9-x86_64.pkg.tar.zst
 
 # OR 3b. Build & install from PKGBUILD (clean build):
 makepkg -Csi
@@ -311,6 +311,36 @@ We are actively looking for **Linux + iOS users, testers, UI/UX designers, and c
 - Different **Linux distributions** (Arch, Debian/Ubuntu, Fedora, NixOS, etc.)
 
 Feedback, compatibility reports, bug reports (**Issues**), and **Pull Requests** are always welcome! If something breaks or behaves differently on your device/iOS version, please open an issue with your device model, iOS version, distro, and command/TUI output.
+
+---
+
+## Where LiTunes Stores Data
+
+| Path | Purpose | Permissions |
+|------|---------|-------------|
+| `~/.local/share/litunes/logs/` | Rotated TUI session logs (last 30 runs) | `0700` / `0600` |
+| `~/.local/share/litunes/reports/` | Privacy-redacted diagnostic reports (`litunes report`) | `0700` / `0600` |
+| `~/.config/litunes/icloud.json` | Saved Apple ID (no plaintext password) | `0600` |
+| `~/.local/share/pyicloud/` | Trusted iCloud session cookies (shared with `conky-nextgen`) | `0700` / `0600` |
+| `~/Dokumentumok/iPhone_Backup/` (or `~/Documents/iPhone_Backup/`) | Local iOS device backups | user default |
+| `/var/lib/lockdown/<UDID>.plist` | System `usbmuxd` pairing records (read-only by LiTunes for Wi-Fi Sync) | system |
+
+## Reporting a Problem
+
+Run one command to generate a privacy-redacted bug report (automatically strips `$HOME`, username, hostname, email, UDID, MAC, non-loopback IP, and serial number):
+
+```bash
+litunes report --note "Short description of what happened"
+# or print directly to copy into a GitHub issue:
+litunes report --stdout
+```
+
+You can also inspect persistent session logs directly:
+
+```bash
+litunes logs --list
+litunes logs --tail 80
+```
 
 ---
 

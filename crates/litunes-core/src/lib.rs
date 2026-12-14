@@ -1,6 +1,12 @@
 //! UI-agnostic core models, navigation layout, JSON response envelopes,
 //! and USB/Wi-Fi iPhone discovery for LiTunes.
 
+pub mod openroot;
+pub mod report;
+pub mod wifi;
+
+use std::collections::HashMap;
+
 use anyhow::{Context, Result};
 use idevice::{
     IdeviceService,
@@ -9,6 +15,8 @@ use idevice::{
     usbmuxd::{Connection, UsbmuxdConnection},
 };
 use serde::{Deserialize, Serialize};
+
+pub use wifi::{LockdownDirStatus, WifiEndpoint, WifiSource};
 
 /// Top-level header sections shared by TUI and future GUI frontends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -446,75 +454,180 @@ impl<T: Serialize> JsonEnvelope<T> {
     }
 }
 
-/// Discover all devices currently visible to `usbmuxd`.
-pub async fn list_devices() -> Result<Vec<DiscoveredDevice>> {
-    let mut muxer = UsbmuxdConnection::default()
-        .await
-        .context("connecting to usbmuxd")?;
-    let devs = muxer.get_devices().await.context("listing usbmuxd devices")?;
-    let mut out = Vec::with_capacity(devs.len());
+/// Deduplicate discovered devices by UDID (case-insensitive), preferring USB over Network.
+pub fn dedupe_devices(devs: Vec<DiscoveredDevice>) -> Vec<DiscoveredDevice> {
+    let mut by_udid: HashMap<String, usize> = HashMap::new();
+    let mut out: Vec<DiscoveredDevice> = Vec::with_capacity(devs.len());
     for dev in devs {
-        let transport = match dev.connection_type {
-            Connection::Usb => TransportKind::Usb,
-            Connection::Network(_) => TransportKind::Network,
-            _ => TransportKind::Usb,
-        };
-        out.push(DiscoveredDevice {
-            udid: dev.udid,
-            device_id: dev.device_id,
-            transport,
-        });
+        let key = dev.udid.to_ascii_lowercase();
+        if let Some(&idx) = by_udid.get(&key) {
+            if out[idx].transport != TransportKind::Usb && dev.transport == TransportKind::Usb {
+                out[idx] = dev;
+            }
+        } else {
+            by_udid.insert(key, out.len());
+            out.push(dev);
+        }
     }
-    Ok(out)
+    out.sort_by_key(|d| usize::from(d.transport != TransportKind::Usb));
+    out
 }
 
-/// Build an `idevice` provider for the specified UDID (or the first connected device).
+/// Discover all devices currently visible to `usbmuxd` and/or direct Wi-Fi mDNS (`_apple-mobdev2._tcp`),
+/// deduplicated by UDID with USB prioritized over Network.
+pub async fn list_devices() -> Result<Vec<DiscoveredDevice>> {
+    let mut out = Vec::new();
+    let mut usbmux_err: Option<anyhow::Error> = None;
+
+    match UsbmuxdConnection::default().await {
+        Ok(mut muxer) => match muxer.get_devices().await {
+            Ok(devs) => {
+                for dev in devs {
+                    let transport = match dev.connection_type {
+                        Connection::Usb => TransportKind::Usb,
+                        Connection::Network(_) => TransportKind::Network,
+                        _ => TransportKind::Usb,
+                    };
+                    out.push(DiscoveredDevice {
+                        udid: dev.udid,
+                        device_id: dev.device_id,
+                        transport,
+                    });
+                }
+            }
+            Err(e) => usbmux_err = Some(anyhow::Error::from(e).context("listing usbmuxd devices")),
+        },
+        Err(e) => usbmux_err = Some(anyhow::Error::from(e).context("connecting to usbmuxd")),
+    }
+
+    if let Ok(wifi_eps) = wifi::browse_wifi_endpoints().await {
+        for ep in wifi_eps {
+            if let Some(udid) = ep.udid {
+                out.push(DiscoveredDevice {
+                    udid,
+                    device_id: 0,
+                    transport: TransportKind::Network,
+                });
+            }
+        }
+    }
+
+    let deduped = dedupe_devices(out);
+    if deduped.is_empty()
+        && let Some(err) = usbmux_err
+    {
+        return Err(err);
+    }
+    Ok(deduped)
+}
+
+/// Build an `idevice` provider for the specified UDID (or the first connected device):
+/// 1. `usbmuxd` USB
+/// 2. `usbmuxd` Network
+/// 3. Direct Wi-Fi mDNS + `/var/lib/lockdown` + `TcpProvider` (TCP 62078)
 pub async fn connect_provider(udid: Option<&str>) -> Result<(DiscoveredDevice, Box<dyn IdeviceProvider>)> {
-    let mut muxer = UsbmuxdConnection::default()
-        .await
-        .context("connecting to usbmuxd")?;
-    let mut devs = muxer.get_devices().await.context("listing usbmuxd devices")?;
-    // Prefer USB transport over Network when the same device is reachable on both.
-    devs.sort_by_key(|d| usize::from(!matches!(d.connection_type, Connection::Usb)));
-    let dev = match udid {
-        Some(target) => devs
+    if let Ok(mut muxer) = UsbmuxdConnection::default().await
+        && let Ok(mut devs) = muxer.get_devices().await
+    {
+        // Prefer USB transport over Network when the same device is reachable on both.
+        devs.sort_by_key(|d| usize::from(!matches!(d.connection_type, Connection::Usb)));
+        let found = match udid {
+            Some(target) => devs
+                .into_iter()
+                .find(|d| d.udid.eq_ignore_ascii_case(target)),
+            None => devs.into_iter().next(),
+        };
+        if let Some(dev) = found {
+            let transport = match dev.connection_type {
+                Connection::Usb => TransportKind::Usb,
+                Connection::Network(_) => TransportKind::Network,
+                _ => TransportKind::Usb,
+            };
+            let info = DiscoveredDevice {
+                udid: dev.udid.clone(),
+                device_id: dev.device_id,
+                transport,
+            };
+            let provider = dev.to_provider(idevice::usbmuxd::UsbmuxdAddr::default(), "litunes");
+            return Ok((info, Box::new(provider)));
+        }
+    }
+
+    // Fallback: direct Wi-Fi TCP 62078 via mDNS + local pairing record.
+    wifi::connect_wifi_provider(udid).await.with_context(|| match udid {
+        Some(target) => format!("device '{target}' not found on usbmuxd or Wi-Fi"),
+        None => "no iOS device connected over USB or Wi-Fi".to_string(),
+    })
+}
+
+/// Build a Wi-Fi / Network-only `idevice` provider (preferring `usbmuxd` Network, then direct `TcpProvider`).
+pub async fn connect_network_provider(
+    udid: Option<&str>,
+) -> Result<(DiscoveredDevice, Box<dyn IdeviceProvider>)> {
+    if let Ok(mut muxer) = UsbmuxdConnection::default().await
+        && let Ok(devs) = muxer.get_devices().await
+    {
+        let net_dev = devs
             .into_iter()
-            .find(|d| d.udid.eq_ignore_ascii_case(target))
-            .with_context(|| format!("device '{target}' not found on usbmuxd"))?,
-        None => devs
-            .into_iter()
-            .next()
-            .context("no iOS device connected to usbmuxd")?,
-    };
-    let transport = match dev.connection_type {
-        Connection::Usb => TransportKind::Usb,
-        Connection::Network(_) => TransportKind::Network,
-        _ => TransportKind::Usb,
-    };
-    let info = DiscoveredDevice {
-        udid: dev.udid.clone(),
-        device_id: dev.device_id,
-        transport,
-    };
-    let provider = dev.to_provider(idevice::usbmuxd::UsbmuxdAddr::default(), "litunes");
-    Ok((info, Box::new(provider)))
+            .filter(|d| matches!(d.connection_type, Connection::Network(_)))
+            .find(|d| udid.is_none_or(|t| d.udid.eq_ignore_ascii_case(t)));
+        if let Some(dev) = net_dev {
+            let info = DiscoveredDevice {
+                udid: dev.udid.clone(),
+                device_id: dev.device_id,
+                transport: TransportKind::Network,
+            };
+            let provider = dev.to_provider(idevice::usbmuxd::UsbmuxdAddr::default(), "litunes");
+            return Ok((info, Box::new(provider)));
+        }
+    }
+    wifi::connect_wifi_provider_without_heartbeat(udid).await
 }
 
 /// Keep a Wi-Fi (Network) device session alive using `com.apple.mobile.heartbeat` (`Marco` ↔ `Polo`).
 pub async fn run_wifi_heartbeat(udid: Option<&str>) -> Result<()> {
-    use idevice::{IdeviceService, heartbeat::HeartbeatClient};
-    let (dev, provider) = connect_provider(udid).await?;
-    if dev.transport != TransportKind::Network {
+    use idevice::heartbeat::HeartbeatClient;
+    if let Some(u) = udid
+        && wifi::has_active_process_heartbeat(u)
+    {
+        // Process-wide Wi-Fi heartbeat is already active for this UDID; wait passively while it lives
+        // so we never open a second competing heartbeat connection to iOS lockdownd.
+        while wifi::has_active_process_heartbeat(u) {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
+    }
+    let (dev, provider) = connect_network_provider(udid).await?;
+    if wifi::has_active_process_heartbeat(&dev.udid) {
+        while wifi::has_active_process_heartbeat(&dev.udid) {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
         return Ok(());
     }
     let mut hb = HeartbeatClient::connect(&*provider)
         .await
         .context("connecting com.apple.mobile.heartbeat")?;
+    let mut interval = 15u64;
+    let mut consecutive_failures = 0u8;
     loop {
-        let interval = hb.get_marco(10).await.unwrap_or(10);
-        hb.send_polo().await.context("sending heartbeat Polo")?;
-        if interval == 0 {
-            break;
+        match hb.get_marco(interval).await {
+            Ok(next) => {
+                consecutive_failures = 0;
+                hb.send_polo().await.context("sending heartbeat Polo")?;
+                if next == 0 {
+                    break;
+                }
+                interval = next.saturating_add(5).clamp(10, 60);
+            }
+            Err(e) => {
+                consecutive_failures += 1;
+                if consecutive_failures >= 3 {
+                    return Err(anyhow::Error::from(e).context("heartbeat Marco failed 3 times"));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    500 * u64::from(consecutive_failures),
+                ))
+                .await;
+            }
         }
     }
     Ok(())
@@ -609,7 +722,36 @@ pub fn sanitize_filename(s: &str, fallback: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{hardware_platform_to_cpu, product_type_to_model_name, sanitize_filename};
+    use super::{
+        DiscoveredDevice, TransportKind, dedupe_devices, hardware_platform_to_cpu,
+        product_type_to_model_name, sanitize_filename,
+    };
+
+    #[test]
+    fn dedupe_devices_prefers_usb_over_network() {
+        let out = dedupe_devices(vec![
+            DiscoveredDevice {
+                udid: "00008130-001679E9340A001C".to_string(),
+                device_id: 0,
+                transport: TransportKind::Network,
+            },
+            DiscoveredDevice {
+                udid: "00008130-001679e9340a001c".to_string(),
+                device_id: 5,
+                transport: TransportKind::Usb,
+            },
+            DiscoveredDevice {
+                udid: "OTHER-UDID".to_string(),
+                device_id: 0,
+                transport: TransportKind::Network,
+            },
+        ]);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].transport, TransportKind::Usb);
+        assert_eq!(out[0].device_id, 5);
+        assert_eq!(out[1].udid, "OTHER-UDID");
+        assert_eq!(out[1].transport, TransportKind::Network);
+    }
 
     #[test]
     fn sanitize_filename_replaces_windows_illegal_and_reserved() {

@@ -564,6 +564,148 @@ fn check_mb2_reply(reply: Option<plist::Dictionary>, action: &str) -> Result<()>
     Ok(())
 }
 
+/// `FsBackupDelegate` wrapper that streams throttled percentage/byte progress
+/// lines to a channel so CLI and TUI show live progress during built-in
+/// `mobilebackup2` runs (especially over Wi-Fi).
+struct ProgressFsBackupDelegate {
+    tx: tokio::sync::mpsc::UnboundedSender<String>,
+    last_emit: std::sync::Mutex<std::time::Instant>,
+}
+
+impl ProgressFsBackupDelegate {
+    fn new(tx: tokio::sync::mpsc::UnboundedSender<String>) -> Self {
+        Self {
+            tx,
+            last_emit: std::sync::Mutex::new(
+                std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(5))
+                    .unwrap_or_else(std::time::Instant::now),
+            ),
+        }
+    }
+}
+
+impl idevice::services::mobilebackup2::BackupDelegate for ProgressFsBackupDelegate {
+    fn get_free_disk_space(&self, path: &Path) -> u64 {
+        idevice::services::mobilebackup2::FsBackupDelegate.get_free_disk_space(path)
+    }
+    fn open_file_read<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = std::result::Result<Box<dyn std::io::Read + Send>, idevice::IdeviceError>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        idevice::services::mobilebackup2::FsBackupDelegate.open_file_read(path)
+    }
+    fn create_file_write<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = std::result::Result<
+                        Box<dyn std::io::Write + Send>,
+                        idevice::IdeviceError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        idevice::services::mobilebackup2::FsBackupDelegate.create_file_write(path)
+    }
+    fn create_dir_all<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = std::result::Result<(), idevice::IdeviceError>> + Send + 'a>,
+    > {
+        idevice::services::mobilebackup2::FsBackupDelegate.create_dir_all(path)
+    }
+    fn remove<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = std::result::Result<(), idevice::IdeviceError>> + Send + 'a>,
+    > {
+        idevice::services::mobilebackup2::FsBackupDelegate.remove(path)
+    }
+    fn rename<'a>(
+        &'a self,
+        from: &'a Path,
+        to: &'a Path,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = std::result::Result<(), idevice::IdeviceError>> + Send + 'a>,
+    > {
+        idevice::services::mobilebackup2::FsBackupDelegate.rename(from, to)
+    }
+    fn copy<'a>(
+        &'a self,
+        src: &'a Path,
+        dst: &'a Path,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = std::result::Result<(), idevice::IdeviceError>> + Send + 'a>,
+    > {
+        idevice::services::mobilebackup2::FsBackupDelegate.copy(src, dst)
+    }
+    fn exists<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        idevice::services::mobilebackup2::FsBackupDelegate.exists(path)
+    }
+    fn is_dir<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        idevice::services::mobilebackup2::FsBackupDelegate.is_dir(path)
+    }
+    fn list_dir<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = std::result::Result<
+                        Vec<idevice::services::mobilebackup2::DirEntryInfo>,
+                        idevice::IdeviceError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        idevice::services::mobilebackup2::FsBackupDelegate.list_dir(path)
+    }
+    fn on_progress(&self, p: idevice::services::mobilebackup2::BackupProgress) {
+        let should_emit = self
+            .last_emit
+            .lock()
+            .map(|mut last| {
+                if last.elapsed() >= std::time::Duration::from_millis(800) {
+                    *last = std::time::Instant::now();
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(true);
+        if !should_emit {
+            return;
+        }
+        let mb = p.session_bytes_done as f64 / (1024.0 * 1024.0);
+        let msg = if p.overall_progress >= 0.0 {
+            format!("Backup progress: {:.0}% ({mb:.1} MB)", p.overall_progress.clamp(0.0, 100.0))
+        } else {
+            format!("Backup transferring... ({mb:.1} MB)")
+        };
+        let _ = self.tx.send(msg);
+    }
+}
+
 /// Connect to `com.apple.mobilebackup2` the same way `idevicebackup2` does:
 /// start the service with the pairing record's **escrow bag**
 /// (`lockdownd_start_service_with_escrow_bag`), which lets the device unlock
@@ -572,6 +714,7 @@ fn check_mb2_reply(reply: Option<plist::Dictionary>, action: &str) -> Result<()>
 /// is locked (`MBErrorDomain/208`).
 async fn connect_mobilebackup2(
     provider: &dyn idevice::provider::IdeviceProvider,
+    udid: &str,
 ) -> Result<idevice::services::mobilebackup2::MobileBackup2Client> {
     use idevice::{
         IdeviceService,
@@ -607,8 +750,13 @@ async fn connect_mobilebackup2(
             .await
             .context("starting the mobilebackup2 SSL session")?;
     }
-    if let Some(udid) = pairing.udid.clone() {
-        idevice.set_udid(udid);
+    let effective_udid = pairing
+        .udid
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| udid.to_string());
+    if !effective_udid.is_empty() {
+        idevice.set_udid(effective_udid);
     }
     MobileBackup2Client::from_stream(idevice)
         .await
@@ -654,17 +802,22 @@ pub async fn run_backup_streaming<F>(
 where
     F: FnMut(String) + Send,
 {
-    // Prefer libimobiledevice's `idevicebackup2` in a child process: it is the
+    let (dev, provider) = litunes_core::connect_provider(udid).await?;
+
+    // Prefer libimobiledevice's `idevicebackup2` for USB devices: it is the
     // reference implementation and handles the locked-device passcode prompt
-    // correctly (the device presents the passcode UI and the tool waits for
-    // it). The pure-Rust mobilebackup2 client below stays as a fallback for
-    // hosts without the libimobiledevice tools installed.
-    if let Some(tool) = external_backup_tool() {
+    // cleanly. On Wi-Fi (Network) connections — where stock Linux `usbmuxd`
+    // does not expose the device to `idevicebackup2` — or when `idevicebackup2`
+    // is not installed, use the built-in pure-Rust `mobilebackup2` client.
+    if dev.transport == litunes_core::TransportKind::Usb
+        && let Some(tool) = external_backup_tool()
+    {
+        drop(provider);
         on_progress(format!(
             "Running {} (enter the device passcode on the iPhone if asked)",
             tool.display()
         ));
-        let args = backup_tool_args(udid, backup_dir, full);
+        let args = backup_tool_args(Some(&dev.udid), backup_dir, full);
         let mut result = run_streaming_cmd(
             &tool.to_string_lossy(),
             &args,
@@ -676,7 +829,15 @@ where
         result.command = "backup".into();
         return Ok(result);
     }
-    on_progress("idevicebackup2 not found on PATH, using the built-in mobilebackup2 client".into());
+    if dev.transport == litunes_core::TransportKind::Network {
+        on_progress(
+            "Wi-Fi connection detected — using the built-in Rust mobilebackup2 client".into(),
+        );
+    } else {
+        on_progress(
+            "idevicebackup2 not found on PATH, using the built-in mobilebackup2 client".into(),
+        );
+    }
 
     use idevice::{
         IdeviceService,
@@ -685,14 +846,11 @@ where
             errors::AfcError,
             opcode::{AfcFopenMode, AfcLockOp},
         },
-        services::{
-            mobilebackup2::FsBackupDelegate, notification_proxy::NotificationProxyClient,
-        },
+        services::notification_proxy::NotificationProxyClient,
     };
 
     std::fs::create_dir_all(backup_dir)?;
     on_progress("Connecting to com.apple.mobilebackup2...".into());
-    let (dev, provider) = litunes_core::connect_provider(udid).await?;
 
     // Mirror `idevicebackup2`: announce the sync over notification_proxy and
     // watch for the passcode UI *before* starting mobilebackup2. On a device
@@ -752,7 +910,7 @@ where
         }
         post_sync_notification(&*provider, NP_SYNC_DID_START).await;
 
-        let mut mb2 = connect_mobilebackup2(&*provider)
+        let mut mb2 = connect_mobilebackup2(&*provider, &dev.udid)
             .await
             .context("connecting com.apple.mobilebackup2")?;
 
@@ -771,9 +929,11 @@ where
             backup_dir.display()
         ));
 
-        // Relay notifications while the backup runs, so the passcode prompt
-        // shows up in the output instead of being mistaken for a hang.
+        // Relay notifications and transfer progress while the backup runs, so
+        // the passcode prompt and live transfer percentage show up in the output
+        // instead of looking like a hang.
         let (notify_tx, mut notify_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let mut observer_alive = false;
         if let Some(mut np) = np_observer.take() {
             observer_alive = true;
@@ -790,12 +950,17 @@ where
                 }
             });
         }
-        let backup =
-            mb2.backup_from_path(backup_dir, Some(&dev.udid), options, &FsBackupDelegate);
+        let delegate = ProgressFsBackupDelegate::new(prog_tx);
+        let backup = mb2.backup_from_path(backup_dir, Some(&dev.udid), options, &delegate);
         tokio::pin!(backup);
+        let mut prog_open = true;
         let reply = loop {
             tokio::select! {
                 result = &mut backup => break result.context("running mobilebackup2 backup")?,
+                maybe_prog = prog_rx.recv(), if prog_open => match maybe_prog {
+                    Some(line) => on_progress(line),
+                    None => prog_open = false,
+                },
                 maybe_name = notify_rx.recv(), if observer_alive => match maybe_name {
                     Some(name) if name == NP_PASSCODE_PRESENTED => {
                         passcode_prompted = true;
@@ -878,8 +1043,8 @@ where
     };
 
     on_progress("Connecting to com.apple.mobilebackup2...".into());
-    let (_dev, provider) = litunes_core::connect_provider(udid).await?;
-    let mut mb2 = connect_mobilebackup2(&*provider)
+    let (dev, provider) = litunes_core::connect_provider(udid).await?;
+    let mut mb2 = connect_mobilebackup2(&*provider, &dev.udid)
         .await
         .context("connecting com.apple.mobilebackup2")?;
 
@@ -949,8 +1114,8 @@ pub async fn erase_device_factory_reset(
         "Refusing to erase device without explicit confirmation"
     );
     use idevice::services::mobilebackup2::FsBackupDelegate;
-    let (_dev, provider) = litunes_core::connect_provider(udid).await?;
-    let mut mb2 = connect_mobilebackup2(&*provider)
+    let (dev, provider) = litunes_core::connect_provider(udid).await?;
+    let mut mb2 = connect_mobilebackup2(&*provider, &dev.udid)
         .await
         .context("connecting com.apple.mobilebackup2")?;
     let tmp = std::env::temp_dir().join("litunes_erase_tmp");
@@ -1255,13 +1420,9 @@ SUBSYSTEM=="usb", ATTR{idVendor}=="05ac", MODE="0666", TAG+="uaccess""#;
     }
 }
 
-/// Lists Wi-Fi (Network) paired Apple devices via usbmuxd.
-pub async fn discover_network_devices() -> Result<Vec<litunes_core::DiscoveredDevice>> {
-    let devs = litunes_core::list_devices().await?;
-    Ok(devs
-        .into_iter()
-        .filter(|d| d.transport == litunes_core::TransportKind::Network)
-        .collect())
+/// Lists Wi-Fi (Network) Apple devices via direct mDNS (`_apple-mobdev2._tcp`) + lockdown TCP 62078 probe.
+pub async fn discover_network_devices() -> Result<Vec<litunes_core::WifiEndpoint>> {
+    litunes_core::wifi::browse_wifi_endpoints().await
 }
 
 #[cfg(test)]

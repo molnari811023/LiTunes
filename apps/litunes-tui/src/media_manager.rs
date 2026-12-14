@@ -67,7 +67,7 @@ pub enum MediaModal {
         editing_field: Option<u8>,
     },
     ConfirmDelete {
-        item: PhoneBrowseItem,
+        items: Vec<PhoneBrowseItem>,
         kind: MediaKind,
         app_bundle: Option<String>,
     },
@@ -122,6 +122,10 @@ pub enum DownloadEntry {
         id: String,
         rel_dest: PathBuf,
     },
+    SyncedPhotoItem {
+        uuid: String,
+        rel_dest: PathBuf,
+    },
     AppDocFile {
         bundle_id: String,
         remote_path: String,
@@ -140,6 +144,8 @@ pub struct MediaManagerState {
     pub local_entries: Vec<LocalEntry>,
     pub local_idx: usize,
     pub local_selected: BTreeSet<PathBuf>,
+    local_stamp: Option<(std::time::SystemTime, usize)>,
+    local_settle_until: Option<std::time::Instant>,
 
     pub phone_level: PhoneLevel,
     pub phone_category_idx: usize,
@@ -169,6 +175,8 @@ impl MediaManagerState {
             local_entries: Vec::new(),
             local_idx: 0,
             local_selected: BTreeSet::new(),
+            local_stamp: None,
+            local_settle_until: None,
             phone_level: PhoneLevel::Categories,
             phone_category_idx: 0,
             phone_idx: 0,
@@ -187,7 +195,44 @@ impl MediaManagerState {
         st
     }
 
+    fn compute_dir_stamp(dir: &Path) -> Option<(std::time::SystemTime, usize)> {
+        let md = fs::metadata(dir).ok()?;
+        let mtime = md.modified().ok()?;
+        let count = fs::read_dir(dir).ok()?.flatten().count();
+        Some((mtime, count))
+    }
+
+    /// Returns `true` if `local_dir` changed externally (or is within the 2s post-change
+    /// settle window while a file copy is still growing).
+    pub fn local_dir_changed(&mut self) -> bool {
+        let stamp = Self::compute_dir_stamp(&self.local_dir);
+        let changed = stamp != self.local_stamp;
+        self.local_stamp = stamp;
+        if changed {
+            self.local_settle_until =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+            return true;
+        }
+        self.local_settle_until
+            .is_some_and(|until| until > std::time::Instant::now())
+    }
+
+    /// Reload `local_dir` while keeping the cursor anchored on the same path and pruning
+    /// any deleted files from `local_selected`.
+    pub fn reload_local_dir_preserving_cursor(&mut self) {
+        let anchor = self.local_entries.get(self.local_idx).map(|e| e.path.clone());
+        self.reload_local_dir();
+        if let Some(anchor) = anchor
+            && let Some(pos) = self.local_entries.iter().position(|e| e.path == anchor)
+        {
+            self.local_idx = pos;
+        }
+        let existing: BTreeSet<PathBuf> = self.local_entries.iter().map(|e| e.path.clone()).collect();
+        self.local_selected.retain(|p| existing.contains(p));
+    }
+
     pub fn reload_local_dir(&mut self) {
+        self.local_stamp = Self::compute_dir_stamp(&self.local_dir);
         let mut entries = Vec::new();
         if let Some(parent) = self.local_dir.parent() {
             entries.push(LocalEntry {
@@ -345,7 +390,7 @@ impl MediaManagerState {
             .unwrap_or_default()
     }
 
-    pub fn current_phone_item(&self) -> Option<PhoneBrowseItem> {
+    pub fn phone_item_at(&self, idx: usize) -> Option<PhoneBrowseItem> {
         match &self.phone_level {
             PhoneLevel::MusicTracks { artist, album } => {
                 let t = self
@@ -358,7 +403,7 @@ impl MediaManagerState {
                     .iter()
                     .find(|al| &al.album == album)?
                     .tracks
-                    .get(self.phone_idx)?;
+                    .get(idx)?;
                 Some(PhoneBrowseItem {
                     category: "music".to_string(),
                     id: t.pid.to_string(),
@@ -382,7 +427,7 @@ impl MediaManagerState {
                     .iter()
                     .find(|c| &c.album == album)?
                     .items
-                    .get(self.phone_idx)?;
+                    .get(idx)?;
                 Some(PhoneBrowseItem {
                     category: format!("{kind:?}").to_ascii_lowercase(),
                     id: t.pid.to_string(),
@@ -399,10 +444,23 @@ impl MediaManagerState {
                 })
             }
             PhoneLevel::AppDocsFiles { .. } | PhoneLevel::CategoryItems { .. } => {
-                self.phone_items.get(self.phone_idx).cloned()
+                self.phone_items.get(idx).cloned()
             }
             _ => None,
         }
+    }
+
+    pub fn current_phone_item(&self) -> Option<PhoneBrowseItem> {
+        self.phone_item_at(self.phone_idx)
+    }
+
+    pub fn selected_or_current_phone_items(&self) -> Vec<PhoneBrowseItem> {
+        let mut indices = self.selected_phone_indices();
+        indices.sort_unstable();
+        indices
+            .into_iter()
+            .filter_map(|i| self.phone_item_at(i))
+            .collect()
     }
 
     pub fn selected_music_track_pids(&self) -> Vec<i64> {
@@ -477,11 +535,11 @@ impl MediaManagerState {
             | PhoneLevel::MusicAlbums { .. }
             | PhoneLevel::MusicTracks { .. }
             | PhoneLevel::Playlists
-            | PhoneLevel::PlaylistTracks { .. } => "iPhone_Zene".to_string(),
+            | PhoneLevel::PlaylistTracks { .. } => "iPhone_Music".to_string(),
             PhoneLevel::GroupedCollections { kind } | PhoneLevel::GroupedItems { kind, .. } => {
                 match kind {
-                    MediaKind::Audiobook => "iPhone_Hangoskonyvek".to_string(),
-                    MediaKind::Podcast => "iPhone_Podcastok".to_string(),
+                    MediaKind::Audiobook => "iPhone_Audiobooks".to_string(),
+                    MediaKind::Podcast => "iPhone_Podcasts".to_string(),
                     _ => "iPhone".to_string(),
                 }
             }
@@ -496,14 +554,14 @@ impl MediaManagerState {
             }
             PhoneLevel::AppDocsApps => "iPhone_AppDocuments".to_string(),
             PhoneLevel::CategoryItems { kind } => match kind {
-                MediaKind::Music => "iPhone_Zene".to_string(),
-                MediaKind::Audiobook => "iPhone_Hangoskonyvek".to_string(),
-                MediaKind::Book => "iPhone_Konyvek".to_string(),
-                MediaKind::Movie => "iPhone_Filmek".to_string(),
-                MediaKind::Podcast => "iPhone_Podcastok".to_string(),
-                MediaKind::Ringtone => "iPhone_Csengohangok".to_string(),
-                MediaKind::SyncedPhoto => "iPhone_Fotok".to_string(),
-                MediaKind::CameraDcim => "iPhone_Kamera".to_string(),
+                MediaKind::Music => "iPhone_Music".to_string(),
+                MediaKind::Audiobook => "iPhone_Audiobooks".to_string(),
+                MediaKind::Book => "iPhone_Books".to_string(),
+                MediaKind::Movie => "iPhone_Movies".to_string(),
+                MediaKind::Podcast => "iPhone_Podcasts".to_string(),
+                MediaKind::Ringtone => "iPhone_Ringtones".to_string(),
+                MediaKind::SyncedPhoto => "iPhone_Photos".to_string(),
+                MediaKind::CameraDcim => "iPhone_Camera".to_string(),
                 MediaKind::AppDocuments => "iPhone_AppDocuments".to_string(),
             },
             PhoneLevel::Categories => "iPhone".to_string(),
@@ -642,9 +700,35 @@ impl MediaManagerState {
                 for idx in indices {
                     if let Some(it) = self.phone_items.get(idx) {
                         if *kind == MediaKind::Book {
+                            let ext = it
+                                .afc_path
+                                .as_deref()
+                                .and_then(|p| Path::new(p).extension())
+                                .and_then(|e| e.to_str())
+                                .unwrap_or("epub");
+                            let base = safe_fs_name(&it.title);
+                            let fname = if base
+                                .to_ascii_lowercase()
+                                .ends_with(&format!(".{}", ext.to_ascii_lowercase()))
+                            {
+                                base
+                            } else {
+                                format!("{base}.{ext}")
+                            };
                             out.push(DownloadEntry::BookItem {
                                 id: it.id.clone(),
-                                rel_dest: PathBuf::from(format!("{}.epub", safe_fs_name(&it.title))),
+                                rel_dest: PathBuf::from(fname),
+                            });
+                        } else if *kind == MediaKind::SyncedPhoto {
+                            let safe = safe_fs_name(&it.title);
+                            let fname = if Path::new(&safe).extension().is_some() {
+                                safe
+                            } else {
+                                format!("{safe}.jpg")
+                            };
+                            out.push(DownloadEntry::SyncedPhotoItem {
+                                uuid: it.id.clone(),
+                                rel_dest: PathBuf::from(fname),
                             });
                         } else if let Some(afc) = &it.afc_path {
                             let fname = clean_download_filename(&it.title, afc);
@@ -1004,6 +1088,130 @@ fn clean_download_filename(title: &str, afc_path: &str) -> String {
     }
 }
 
+async fn download_entries_to_dir(
+    udid: Option<&str>,
+    entries: Vec<DownloadEntry>,
+    dest_root: &Path,
+    skip_existing: bool,
+    prefer_afc_mount: bool,
+) -> anyhow::Result<(Vec<PathBuf>, u64, usize, usize)> {
+    let mut downloaded = Vec::new();
+    let mut total_bytes = 0u64;
+    let mut cached_count = 0usize;
+    let mut direct_mount_count = 0usize;
+    let afc_mount_root = std::env::temp_dir().join("iphone-afc");
+    let afc_mounted = prefer_afc_mount && afc_mount_root.join("DCIM").is_dir();
+    let try_mounted = |afc_path: &str| -> Option<(PathBuf, u64)> {
+        if !afc_mounted {
+            return None;
+        }
+        let rel = afc_path.trim_start_matches('/');
+        let mounted = afc_mount_root.join(rel);
+        std::fs::metadata(&mounted)
+            .ok()
+            .filter(|m| m.is_file() && m.len() > 0)
+            .map(|m| (mounted, m.len()))
+    };
+    let is_cached = |dst: &Path| -> Option<u64> {
+        if !skip_existing {
+            return None;
+        }
+        std::fs::metadata(dst)
+            .ok()
+            .filter(|m| m.is_file() && m.len() > 0)
+            .map(|m| m.len())
+    };
+    for entry in entries {
+        match entry {
+            DownloadEntry::AfcFile { afc_path, rel_dest } => {
+                if let Some((mounted, len)) = try_mounted(&afc_path) {
+                    total_bytes += len;
+                    direct_mount_count += 1;
+                    downloaded.push(mounted);
+                    continue;
+                }
+                let dst = dest_root.join(rel_dest);
+                if let Some(len) = is_cached(&dst) {
+                    total_bytes += len;
+                    cached_count += 1;
+                } else {
+                    let b = pull_afc_file(udid, &afc_path, &dst).await?;
+                    total_bytes += b as u64;
+                }
+                downloaded.push(dst);
+            }
+            DownloadEntry::BookItem { id, rel_dest } => {
+                let dst = dest_root.join(rel_dest);
+                if let Some(len) = is_cached(&dst) {
+                    total_bytes += len;
+                    cached_count += 1;
+                } else {
+                    let (_dev, provider) = litunes_core::connect_provider(udid).await?;
+                    let (_e, b) = litunes_media::books::pull_book(&*provider, &id, &dst).await?;
+                    total_bytes += b as u64;
+                }
+                downloaded.push(dst);
+            }
+            DownloadEntry::SyncedPhotoItem { uuid, rel_dest } => {
+                let dst = dest_root.join(rel_dest);
+                if let Some(len) = is_cached(&dst) {
+                    total_bytes += len;
+                    cached_count += 1;
+                } else {
+                    let (_dev, provider) = litunes_core::connect_provider(udid).await?;
+                    let (_remote, b) =
+                        litunes_media::photos_sync::pull_photo(&*provider, &uuid, &dst).await?;
+                    total_bytes += b as u64;
+                }
+                downloaded.push(dst);
+            }
+            DownloadEntry::AppDocFile {
+                bundle_id,
+                remote_path,
+                rel_dest,
+            } => {
+                let dst = dest_root.join(rel_dest);
+                if let Some(len) = is_cached(&dst) {
+                    total_bytes += len;
+                    cached_count += 1;
+                } else {
+                    let rep = pull_app_document(udid, &bundle_id, &remote_path, &dst).await?;
+                    total_bytes += rep.bytes as u64;
+                }
+                downloaded.push(dst);
+            }
+            DownloadEntry::AppDocDir {
+                bundle_id,
+                remote_dir,
+                rel_dest_prefix,
+            } => {
+                let mut stack = vec![(remote_dir, rel_dest_prefix)];
+                while let Some((cur_dir, cur_rel)) = stack.pop() {
+                    let ls = list_app_documents(udid, &bundle_id, Some(&cur_dir)).await?;
+                    for child in ls.entries {
+                        let next_rel = cur_rel.join(safe_fs_name(&child.name));
+                        if child.is_dir {
+                            stack.push((child.path, next_rel));
+                        } else {
+                            let dst = dest_root.join(&next_rel);
+                            if let Some(len) = is_cached(&dst) {
+                                total_bytes += len;
+                                cached_count += 1;
+                            } else {
+                                let rep =
+                                    pull_app_document(udid, &bundle_id, &child.path, &dst).await?;
+                                total_bytes += rep.bytes as u64;
+                            }
+                            downloaded.push(dst);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok((downloaded, total_bytes, cached_count, direct_mount_count))
+}
+
 pub fn spawn_batch_download(
     udid: Option<String>,
     entries: Vec<DownloadEntry>,
@@ -1011,61 +1219,121 @@ pub fn spawn_batch_download(
     tx: mpsc::UnboundedSender<MediaAsyncMsg>,
 ) {
     tokio::spawn(async move {
+        let res = download_entries_to_dir(udid.as_deref(), entries, &dest_root, false, false)
+            .await
+            .map(|(files, total_bytes, _, _)| {
+                format!(
+                    "Downloaded {} files ({}) -> {}",
+                    files.len(),
+                    fmt_size(total_bytes),
+                    dest_root.display()
+                )
+            });
+        let _ = tx.send(MediaAsyncMsg::ActionDone {
+            msg: res.map_err(|e| format!("{e:#}")),
+            refresh_after: false,
+        });
+    });
+}
+
+fn is_av_file(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "mp3" | "m4a" | "m4b" | "m4r" | "flac" | "wav" | "ogg" | "opus" | "aac" | "mp4" | "mov" | "mkv" | "m4v" | "avi" | "webm"
+    )
+}
+
+/// Open one or more selected iPhone items directly on the PC using the user's default apps:
+/// - If `/tmp/iphone-afc` is mounted via `ifuse` (USB), opens AFC media files directly from the
+///   mount without copying them to disk.
+/// - Otherwise (Wi-Fi, unmounted USB, EPUB books that must be repacked, or App Documents),
+///   caches files under `/tmp/litunes-open/` for the duration of the TUI session (deleted on exit).
+/// - Multiple audio/video files: writes `/tmp/litunes-open/playlist.m3u` and opens it via `xdg-open`
+///   so players like Audacious/VLC queue every selected track.
+/// - Multiple images/documents: passes all paths in one `gio open` call (fallback: per-file `xdg-open`).
+pub fn spawn_open_on_pc(
+    udid: Option<String>,
+    entries: Vec<DownloadEntry>,
+    tx: mpsc::UnboundedSender<MediaAsyncMsg>,
+) {
+    tokio::spawn(async move {
         let res: anyhow::Result<String> = async {
-            let mut count = 0usize;
-            let mut total_bytes = 0u64;
-            for entry in entries {
-                match entry {
-                    DownloadEntry::AfcFile { afc_path, rel_dest } => {
-                        let dst = dest_root.join(rel_dest);
-                        let b = pull_afc_file(udid.as_deref(), &afc_path, &dst).await?;
-                        total_bytes += b as u64;
-                        count += 1;
-                    }
-                    DownloadEntry::BookItem { id, rel_dest } => {
-                        let (_dev, provider) = litunes_core::connect_provider(udid.as_deref()).await?;
-                        let dst = dest_root.join(rel_dest);
-                        let (_e, b) = litunes_media::books::pull_book(&*provider, &id, &dst).await?;
-                        total_bytes += b as u64;
-                        count += 1;
-                    }
-                    DownloadEntry::AppDocFile {
-                        bundle_id,
-                        remote_path,
-                        rel_dest,
-                    } => {
-                        let dst = dest_root.join(rel_dest);
-                        let rep = pull_app_document(udid.as_deref(), &bundle_id, &remote_path, &dst).await?;
-                        total_bytes += rep.bytes as u64;
-                        count += 1;
-                    }
-                    DownloadEntry::AppDocDir {
-                        bundle_id,
-                        remote_dir,
-                        rel_dest_prefix,
-                    } => {
-                        let mut stack = vec![(remote_dir, rel_dest_prefix)];
-                        while let Some((cur_dir, cur_rel)) = stack.pop() {
-                            let ls = list_app_documents(udid.as_deref(), &bundle_id, Some(&cur_dir)).await?;
-                            for child in ls.entries {
-                                let next_rel = cur_rel.join(safe_fs_name(&child.name));
-                                if child.is_dir {
-                                    stack.push((child.path, next_rel));
-                                } else {
-                                    let dst = dest_root.join(&next_rel);
-                                    let rep = pull_app_document(udid.as_deref(), &bundle_id, &child.path, &dst).await?;
-                                    total_bytes += rep.bytes as u64;
-                                    count += 1;
-                                }
-                            }
-                        }
-                    }
+            let dest_root = litunes_core::openroot::session_open_dir();
+            fs::create_dir_all(&dest_root)?;
+            let (files, total_bytes, cached, direct) =
+                download_entries_to_dir(udid.as_deref(), entries, &dest_root, true, true).await?;
+            if files.is_empty() {
+                anyhow::bail!("No files available to open");
+            }
+            let mut notes = Vec::new();
+            if direct > 0 {
+                notes.push(format!("{direct} direct via /tmp/iphone-afc"));
+            }
+            if cached > 0 {
+                notes.push(format!("{cached} cached"));
+            }
+            let note_str = if notes.is_empty() {
+                String::new()
+            } else {
+                format!(", {}", notes.join(", "))
+            };
+            if files.len() > 1 && files.iter().all(|p| is_av_file(p)) {
+                let playlist_path = dest_root.join("playlist.m3u");
+                let mut m3u = String::from("#EXTM3U\n");
+                for f in &files {
+                    m3u.push_str(&f.display().to_string());
+                    m3u.push('\n');
                 }
+                fs::write(&playlist_path, m3u)?;
+                std::process::Command::new("xdg-open")
+                    .arg(&playlist_path)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .map_err(|e| {
+                        anyhow::anyhow!("launching xdg-open for {}: {e}", playlist_path.display())
+                    })?;
+                return Ok(format!(
+                    "Opened {} track(s) ({}{note_str}) as playlist via xdg-open",
+                    files.len(),
+                    fmt_size(total_bytes)
+                ));
+            }
+            if files.len() > 1
+                && std::process::Command::new("gio")
+                    .arg("open")
+                    .args(&files)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .is_ok()
+            {
+                return Ok(format!(
+                    "Opened {} file(s) ({}{note_str}) via gio open",
+                    files.len(),
+                    fmt_size(total_bytes)
+                ));
+            }
+            for f in &files {
+                std::process::Command::new("xdg-open")
+                    .arg(f)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .map_err(|e| anyhow::anyhow!("launching xdg-open for {}: {e}", f.display()))?;
             }
             Ok(format!(
-                "Downloaded {count} files ({}) -> {}",
-                fmt_size(total_bytes),
-                dest_root.display()
+                "Opened {} file(s) ({}{note_str}) via xdg-open",
+                files.len(),
+                fmt_size(total_bytes)
             ))
         }
         .await;
@@ -1076,45 +1344,90 @@ pub fn spawn_batch_download(
     });
 }
 
-pub fn spawn_delete_item(
+pub fn spawn_delete_items(
     udid: Option<String>,
-    item: PhoneBrowseItem,
+    items: Vec<PhoneBrowseItem>,
     kind: MediaKind,
     app_bundle: Option<String>,
     tx: mpsc::UnboundedSender<MediaAsyncMsg>,
 ) {
     tokio::spawn(async move {
         let res: anyhow::Result<String> = async {
+            if items.is_empty() {
+                return Ok("Nothing to delete".to_string());
+            }
             if let Some(bid) = app_bundle {
-                let remote = item.afc_path.as_deref().unwrap_or(&item.id);
-                remove_app_document(udid.as_deref(), &bid, remote).await?;
-                Ok(format!("Deleted from app: {remote}"))
+                let mut deleted = 0usize;
+                for item in &items {
+                    let remote = item.afc_path.as_deref().unwrap_or(&item.id);
+                    remove_app_document(udid.as_deref(), &bid, remote).await?;
+                    deleted += 1;
+                }
+                if deleted == 1 {
+                    let remote = items[0].afc_path.as_deref().unwrap_or(&items[0].id);
+                    Ok(format!("Deleted from app: {remote}"))
+                } else {
+                    Ok(format!("Deleted {deleted} file(s) from app"))
+                }
             } else {
                 match kind {
                     MediaKind::Book => {
                         let (_dev, provider) = litunes_core::connect_provider(udid.as_deref()).await?;
                         let trace = std::env::temp_dir().join("litunes_tui_rm_book");
-                        litunes_media::books::remove_books(&*provider, &[item.id], "litunes", &trace).await?;
-                        Ok(format!("Book deleted: {}", item.title))
+                        let ids: Vec<String> = items.iter().map(|it| it.id.clone()).collect();
+                        litunes_media::books::remove_books(&*provider, &ids, "litunes", &trace).await?;
+                        if items.len() == 1 {
+                            Ok(format!("Book deleted: {}", items[0].title))
+                        } else {
+                            Ok(format!("{} books deleted", items.len()))
+                        }
                     }
                     MediaKind::SyncedPhoto => {
                         let (_dev, provider) = litunes_core::connect_provider(udid.as_deref()).await?;
                         let trace = std::env::temp_dir().join("litunes_tui_rm_photo");
-                        litunes_media::photos_sync::remove_photos(&*provider, &[item.id], "litunes", &trace).await?;
-                        Ok(format!("Photo deleted: {}", item.title))
+                        let ids: Vec<String> = items.iter().map(|it| it.id.clone()).collect();
+                        litunes_media::photos_sync::remove_photos(&*provider, &ids, "litunes", &trace).await?;
+                        if items.len() == 1 {
+                            Ok(format!("Photo deleted: {}", items[0].title))
+                        } else {
+                            Ok(format!("{} photos deleted", items.len()))
+                        }
                     }
                     MediaKind::CameraDcim => {
-                        let msg = remove_dcim_gphoto2(&item.title).await?;
-                        Ok(format!("Camera file deleted: {msg}"))
+                        let mut deleted = 0usize;
+                        for item in &items {
+                            if let Err(e) = remove_dcim_gphoto2(&item.title).await {
+                                let msg = format!("{e:#}");
+                                if msg.contains("-53") || msg.contains("Could not claim") {
+                                    anyhow::bail!(
+                                        "{msg}\nHint: unmount the iPhone camera in your file manager (or run `gio mount -u gphoto2://...` / stop gvfs-gphoto2-volume-monitor) and unlock the iPhone before deleting DCIM files."
+                                    );
+                                }
+                                return Err(e);
+                            }
+                            deleted += 1;
+                        }
+                        if deleted == 1 {
+                            Ok(format!("Camera file deleted: {}", items[0].title))
+                        } else {
+                            Ok(format!("{deleted} camera files deleted"))
+                        }
                     }
                     MediaKind::Music
                     | MediaKind::Audiobook
                     | MediaKind::Movie
                     | MediaKind::Podcast
                     | MediaKind::Ringtone => {
-                        let pid: i64 = item.id.parse()?;
-                        remove_media_items(udid.as_deref(), kind, &[pid], "litunes").await?;
-                        Ok(format!("Deleted: {}", item.title))
+                        let mut pids = Vec::with_capacity(items.len());
+                        for item in &items {
+                            pids.push(item.id.parse::<i64>()?);
+                        }
+                        remove_media_items(udid.as_deref(), kind, &pids, "litunes").await?;
+                        if items.len() == 1 {
+                            Ok(format!("Deleted: {}", items[0].title))
+                        } else {
+                            Ok(format!("Deleted {} items", items.len()))
+                        }
                     }
                     MediaKind::AppDocuments => unreachable!(),
                 }
@@ -1244,7 +1557,7 @@ pub fn render_media_pane(f: &mut Frame, area: Rect, state: &MediaManagerState) {
                         "[ ] ".to_string()
                     };
                     let size_s = if e.is_dir {
-                        "<MAPPA>".to_string()
+                        "<DIR>".to_string()
                     } else {
                         fmt_size(e.size_bytes)
                     };
@@ -1541,6 +1854,8 @@ pub fn render_media_pane(f: &mut Frame, area: Rect, state: &MediaManagerState) {
                 Span::raw(": Open/Back  "),
                 Span::styled("d", Style::default().fg(Color::Green)),
                 Span::raw(": Download  "),
+                Span::styled("o", Style::default().fg(Color::Magenta)),
+                Span::raw(": Open PC  "),
                 Span::styled("x", Style::default().fg(Color::Red)),
                 Span::raw(": Delete  "),
                 Span::styled("v", Style::default().fg(Color::Yellow)),
@@ -1711,20 +2026,40 @@ fn render_modal(f: &mut Frame, area: Rect, state: &MediaManagerState) {
                 );
             }
         }
-        MediaModal::ConfirmDelete { item, .. } => {
-            let popup = centered_rect(55, 25, area);
+        MediaModal::ConfirmDelete { items, .. } => {
+            let popup = centered_rect(58, 28, area);
             f.render_widget(Clear, popup);
-            let p = Paragraph::new(format!(
-                "\nDelete this item from the iPhone?\n\n  {}\n\n[y / Enter]: Yes, delete   |   [n / Esc]: Cancel",
-                item.title
-            ))
-            .wrap(Wrap { trim: true })
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .style(Style::default().bg(Color::Black).fg(Color::Red))
-                    .title(" Confirm Delete "),
-            );
+            let body = if items.len() == 1 {
+                format!(
+                    "\nDelete this item from the iPhone?\n\n  {}\n\n[y / Enter]: Yes, delete   |   [n / Esc]: Cancel",
+                    items[0].title
+                )
+            } else {
+                let preview: Vec<String> = items
+                    .iter()
+                    .take(4)
+                    .map(|it| format!("  • {}", it.title))
+                    .collect();
+                let extra = if items.len() > 4 {
+                    format!("\n  … and {} more", items.len() - 4)
+                } else {
+                    String::new()
+                };
+                format!(
+                    "\nDelete {} selected items from the iPhone?\n\n{}{}\n\n[y / Enter]: Yes, delete all   |   [n / Esc]: Cancel",
+                    items.len(),
+                    preview.join("\n"),
+                    extra
+                )
+            };
+            let p = Paragraph::new(body)
+                .wrap(Wrap { trim: true })
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .style(Style::default().bg(Color::Black).fg(Color::Red))
+                        .title(" Confirm Delete "),
+                );
             f.render_widget(p, popup);
         }
         MediaModal::QrImport { server } => {

@@ -1289,6 +1289,8 @@ pub struct IcloudUiState {
     pub local_entries: Vec<IcloudLocalEntry>,
     pub local_idx: usize,
     pub local_selected: BTreeSet<PathBuf>,
+    local_stamp: Option<(std::time::SystemTime, usize)>,
+    local_settle_until: Option<std::time::Instant>,
     pub pim_text: Option<String>,
 }
 
@@ -1318,13 +1320,49 @@ impl IcloudUiState {
             local_entries: Vec::new(),
             local_idx: 0,
             local_selected: BTreeSet::new(),
+            local_stamp: None,
+            local_settle_until: None,
             pim_text: None,
         };
         st.reload_local_dir();
         st
     }
 
+    fn compute_dir_stamp(dir: &std::path::Path) -> Option<(std::time::SystemTime, usize)> {
+        let md = std::fs::metadata(dir).ok()?;
+        let mtime = md.modified().ok()?;
+        let count = std::fs::read_dir(dir).ok()?.flatten().count();
+        Some((mtime, count))
+    }
+
+    pub fn local_dir_changed(&mut self) -> bool {
+        let stamp = Self::compute_dir_stamp(&self.local_dir);
+        let changed = stamp != self.local_stamp;
+        self.local_stamp = stamp;
+        if changed {
+            self.local_settle_until =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+            return true;
+        }
+        self.local_settle_until
+            .is_some_and(|until| until > std::time::Instant::now())
+    }
+
+    pub fn reload_local_dir_preserving_cursor(&mut self) {
+        let anchor = self.local_entries.get(self.local_idx).map(|e| e.path.clone());
+        self.reload_local_dir();
+        if let Some(anchor) = anchor
+            && let Some(pos) = self.local_entries.iter().position(|e| e.path == anchor)
+        {
+            self.local_idx = pos;
+        }
+        let existing: BTreeSet<PathBuf> =
+            self.local_entries.iter().map(|e| e.path.clone()).collect();
+        self.local_selected.retain(|p| existing.contains(p));
+    }
+
     pub fn reload_local_dir(&mut self) {
+        self.local_stamp = Self::compute_dir_stamp(&self.local_dir);
         let mut entries = Vec::new();
         if let Some(parent) = self.local_dir.parent() {
             entries.push(IcloudLocalEntry {

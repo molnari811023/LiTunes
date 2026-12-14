@@ -14,12 +14,13 @@ use anyhow::{Context, Result, bail, ensure};
 use idevice::{IdeviceService, afc::AfcClient, provider::IdeviceProvider};
 use plist::{Dictionary, Value};
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use tokio::time::{Instant, timeout_at};
 
 const SESSION_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_PLIST_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PHOTO_BYTES: usize = 256 * 1024 * 1024;
 const MAC_EPOCH_OFFSET_SECS: i64 = 2_082_844_800;
 const DEFAULT_LIBRARY_UUID: &str = "00000000-0000-0000-0000-000000000000";
 const CURRENT_LIBRARY_UUID_PATH: &str = "/Photos/Sync/CurrentLibraryUUID.plist";
@@ -64,7 +65,11 @@ pub async fn list_photos(provider: &dyn IdeviceProvider) -> Result<PhotoLibraryS
     Ok(summarize_updates(&lib_uuid, &updates))
 }
 
-/// Export a USB-synced photo by UUID to a local file, stripping any `imth` v2 `.mthmb` trailer.
+/// Export a USB/Wi-Fi-synced photo by UUID to a local file.
+///
+/// Tries `/Photos/Thumbs/<UUID>.mthmb` (and `.mthmb`-less) first, then resolves the
+/// actual `/PhotoData/Sync/<folder>/<IMG_xxxx>` path via `/PhotoData/Photos.sqlite`
+/// (which modern iOS uses after moving synced assets out of `/Photos/Thumbs/`).
 pub async fn pull_photo(
     provider: &dyn IdeviceProvider,
     uuid: &str,
@@ -79,13 +84,22 @@ pub async fn pull_photo(
     ];
     let mut found = None;
     for path in &candidates {
-        if let Some(bytes) = read_afc_file_if_present(&mut afc, path, MAX_PLIST_BYTES).await? {
+        if let Some(bytes) = read_afc_file_if_present(&mut afc, path, MAX_PHOTO_BYTES).await? {
             found = Some((path.clone(), bytes));
             break;
         }
     }
+    if found.is_none()
+        && let Some(resolved_path) = resolve_synced_photo_path_via_sqlite(&mut afc, uuid).await?
+        && let Some(bytes) =
+            read_afc_file_if_present(&mut afc, &resolved_path, MAX_PHOTO_BYTES).await?
+    {
+        found = Some((resolved_path, bytes));
+    }
     let (remote_path, bytes) = found.with_context(|| {
-        format!("synced photo '{uuid}' not found under /Photos/Thumbs/")
+        format!(
+            "synced photo '{uuid}' not found under /Photos/Thumbs/ or /PhotoData/Sync/ (via Photos.sqlite)"
+        )
     })?;
     let raw = unwrap_imth_v2(&bytes);
     if let Some(parent) = dest_path.parent()
@@ -97,6 +111,61 @@ pub async fn pull_photo(
     std::fs::write(dest_path, raw)
         .with_context(|| format!("writing exported photo to {}", dest_path.display()))?;
     Ok((remote_path, raw.len()))
+}
+
+async fn resolve_synced_photo_path_via_sqlite(
+    afc: &mut AfcClient,
+    uuid: &str,
+) -> Result<Option<String>> {
+    let cache_path = std::env::temp_dir().join("litunes_photos_sqlite_cache.db");
+    let cache_fresh = std::fs::metadata(&cache_path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < Duration::from_secs(30));
+
+    if !cache_fresh {
+        let Some(db_bytes) =
+            read_afc_file_if_present(afc, "/PhotoData/Photos.sqlite", MAX_PHOTO_BYTES).await?
+        else {
+            return Ok(None);
+        };
+        let wal_path = std::env::temp_dir().join("litunes_photos_sqlite_cache.db-wal");
+        let shm_path = std::env::temp_dir().join("litunes_photos_sqlite_cache.db-shm");
+        let _ = std::fs::remove_file(&wal_path);
+        let _ = std::fs::remove_file(&shm_path);
+        std::fs::write(&cache_path, &db_bytes)
+            .with_context(|| format!("caching {}", cache_path.display()))?;
+        if let Ok(Some(wal_bytes)) =
+            read_afc_file_if_present(afc, "/PhotoData/Photos.sqlite-wal", MAX_PHOTO_BYTES).await
+        {
+            let _ = std::fs::write(&wal_path, &wal_bytes);
+        }
+    }
+
+    let uuid_owned = uuid.to_string();
+    let res = tokio::task::spawn_blocking(move || -> Result<Option<String>> {
+        let conn = rusqlite::Connection::open(&cache_path)?;
+        let mut stmt = conn.prepare(
+            "SELECT ZDIRECTORY, ZFILENAME FROM ZASSET WHERE UPPER(ZUUID) = UPPER(?1) LIMIT 1",
+        )?;
+        let mut rows = stmt.query([uuid_owned])?;
+        if let Some(row) = rows.next()? {
+            let dir: Option<String> = row.get(0)?;
+            let name: Option<String> = row.get(1)?;
+            if let (Some(d), Some(n)) = (dir, name)
+                && !d.is_empty()
+                && !n.is_empty()
+            {
+                let d_clean = d.trim_start_matches('/');
+                return Ok(Some(format!("/{d_clean}/{n}")));
+            }
+        }
+        Ok(None)
+    })
+    .await
+    .context("joining Photos.sqlite lookup task")??;
+    Ok(res)
 }
 
 /// Upload one or more JPG/PNG images into a synced album (creates album if missing).
@@ -114,10 +183,17 @@ pub async fn add_photos(
     struct PendingPhoto {
         uuid: String,
         filename: String,
+        mac_timestamp: i64,
     }
 
+    let mac_now = (SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64)
+        + MAC_EPOCH_OFFSET_SECS;
+
     let mut pending = Vec::with_capacity(files.len());
-    let mut pending_map: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut pending_map: HashMap<String, PathBuf> = HashMap::new();
     for &path in files {
         let ext = path
             .extension()
@@ -129,18 +205,27 @@ pub async fn add_photos(
             "unsupported photo format '{}' (expected .jpg, .jpeg, or .png)",
             path.display()
         );
-        let raw = std::fs::read(path)
-            .with_context(|| format!("reading photo {}", path.display()))?;
-        ensure!(!raw.is_empty(), "photo file {} is empty", path.display());
+        let meta = std::fs::metadata(path)
+            .with_context(|| format!("reading metadata for photo {}", path.display()))?;
+        ensure!(meta.len() > 0, "photo file {} is empty", path.display());
+        let mac_timestamp = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs() as i64) + MAC_EPOCH_OFFSET_SECS)
+            .unwrap_or(mac_now);
         let uuid = new_uppercase_uuid_v4()?;
         let filename = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("photo.jpg")
             .to_string();
-        let mthmb = wrap_imth_v2(&raw)?;
-        pending_map.insert(uuid.clone(), mthmb);
-        pending.push(PendingPhoto { uuid, filename });
+        pending_map.insert(uuid.clone(), path.to_path_buf());
+        pending.push(PendingPhoto {
+            uuid,
+            filename,
+            mac_timestamp,
+        });
     }
 
     let mut afc = AfcClient::connect(provider)
@@ -154,12 +239,6 @@ pub async fn add_photos(
 
     let (lib_uuid, mut updates) = read_existing_updates(&mut afc).await?;
     ensure_current_library_uuid_plist(&mut afc, &lib_uuid).await?;
-
-    let mac_now = (SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64)
-        + MAC_EPOCH_OFFSET_SECS;
 
     let mut new_uuids = Vec::with_capacity(pending.len());
     let mut added_entries = Vec::with_capacity(pending.len());
@@ -179,8 +258,8 @@ pub async fn add_photos(
             ("isFavorite", Value::Boolean(false)),
             ("latitude", Value::Real(0.0)),
             ("longitude", Value::Real(0.0)),
-            ("exposureDate", Value::Integer(mac_now.into())),
-            ("modificationDate", Value::Integer(mac_now.into())),
+            ("exposureDate", Value::Integer(p.mac_timestamp.into())),
+            ("modificationDate", Value::Integer(p.mac_timestamp.into())),
         ]));
     }
 
@@ -345,7 +424,7 @@ async fn run_photo_atc_session(
     host_name: &str,
     lib_uuid: &str,
     updates: &[Value],
-    pending_map: &mut HashMap<String, Vec<u8>>,
+    pending_map: &mut HashMap<String, PathBuf>,
     trace_dir: &Path,
     deadline: Instant,
 ) -> Result<()> {
@@ -511,7 +590,7 @@ async fn run_photo_atc_session(
                     .await?;
                 }
                 for asset_id in ids {
-                    let Some(mthmb_bytes) = pending_map.remove(&asset_id) else {
+                    let Some(src_path) = pending_map.remove(&asset_id) else {
                         send_atc(
                             &mut atc,
                             &mut seq,
@@ -533,6 +612,10 @@ async fn run_photo_atc_session(
                         .await?;
                         continue;
                     };
+                    let raw = tokio::fs::read(&src_path)
+                        .await
+                        .with_context(|| format!("reading photo {}", src_path.display()))?;
+                    let mthmb_bytes = wrap_imth_v2(&raw)?;
                     send_photo_progress(&mut atc, &mut seq, trace_dir, deadline, &asset_id, 0.0)
                         .await?;
                     let stage_path = format!("/Airlock/Photo/{asset_id}");
@@ -563,6 +646,19 @@ async fn run_photo_atc_session(
                     )
                     .await?;
                 }
+            }
+            Some("Ping") => {
+                send_atc(
+                    &mut atc,
+                    &mut seq,
+                    trace_dir,
+                    deadline,
+                    dict([
+                        ("Session", Value::Integer(1.into())),
+                        ("Command", Value::String("Pong".into())),
+                    ]),
+                )
+                .await?;
             }
             Some("SyncFailed") => bail!("Photo sync failed on device: {msg:?}"),
             Some("ConnectionInvalid") => bail!("device closed Photo sync unexpectedly"),

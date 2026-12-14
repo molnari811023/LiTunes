@@ -314,19 +314,38 @@ pub fn unmount_media(afc_mount: &Path, out_dir: &Path) -> Result<MountReport> {
             vec!["-u".to_string(), afc_mount.display().to_string()],
         ),
         (
+            "fusermount3",
+            vec!["-uz".to_string(), afc_mount.display().to_string()],
+        ),
+        (
             "fusermount",
             vec!["-u".to_string(), afc_mount.display().to_string()],
         ),
+        (
+            "fusermount",
+            vec!["-uz".to_string(), afc_mount.display().to_string()],
+        ),
         ("umount", vec![afc_mount.display().to_string()]),
+        (
+            "umount",
+            vec!["-l".to_string(), afc_mount.display().to_string()],
+        ),
     ] {
-        if has_bin(bin) {
-            if let Ok(st) = Command::new(bin).args(&args).status() {
-                if st.success() {
-                    break;
-                }
-            }
+        if has_bin(bin)
+            && let Ok(st) = Command::new(bin)
+                .args(&args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+            && st.success()
+        {
+            break;
         }
     }
+    // Remove the mountpoint directory ONLY if it is now empty (safe: never
+    // deletes phone contents if the unmount failed).
+    let _ = fs::remove_dir(afc_mount);
     Ok(MountReport {
         action: "unmount".to_string(),
         afc_mount: afc_mount.display().to_string(),
@@ -554,7 +573,7 @@ pub fn mount_media(
             }
         }
 
-        Ok(MountReport {
+    Ok(MountReport {
             action: "mount".to_string(),
             afc_mount: afc_mount.display().to_string(),
             out_dir: Some(out_dir.display().to_string()),

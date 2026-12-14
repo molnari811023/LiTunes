@@ -22,7 +22,7 @@ anyhow = "1"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
-idevice = { version = "=0.1.68", default-features = false, features = ["usbmuxd", "ring", "syslog_relay", "afc", "heartbeat", "mdns", "installation_proxy", "house_arrest", "springboardservices", "mobilebackup2", "notification_proxy", "diagnostics_relay", "crashreportcopymobile", "misagent", "screenshotr"] }
+idevice = { version = "=0.1.68", default-features = false, features = ["usbmuxd", "tcp", "ring", "syslog_relay", "afc", "heartbeat", "mdns", "installation_proxy", "house_arrest", "springboardservices", "mobilebackup2", "notification_proxy", "diagnostics_relay", "crashreportcopymobile", "misagent", "screenshotr"] }
 mdns-sd = "0.13"
 plist = "1.8"
 qrcode = { version = "0.14", default-features = false }

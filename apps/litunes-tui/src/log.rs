@@ -365,28 +365,44 @@ pub enum LogEvent {
 }
 
 static SINK: OnceLock<UnboundedSender<LogEvent>> = OnceLock::new();
+static LOG_FILE: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
 
 /// Create the receiver the UI drains. Calling this twice keeps the first sink.
+/// Also opens a private (`0600`) rotated session log file in `~/.local/share/litunes/logs/`.
 pub fn init() -> UnboundedReceiver<LogEvent> {
     let (tx, rx) = mpsc::unbounded_channel();
     let _ = SINK.set(tx);
+    let _ = LOG_FILE.get_or_init(|| litunes_core::report::create_session_log_file("tui").ok());
     rx
 }
 
 fn write(level: Level, source: &str, text: impl Into<String>) {
     let Some(tx) = SINK.get() else { return };
     let full = text.into();
+    let persist_path = LOG_FILE.get().and_then(|o| o.as_deref());
     let mut emitted = false;
     for part in full.split('\n') {
         let line = part.trim_end_matches('\r');
         if line.is_empty() {
             continue;
         }
-        let _ = tx.send(LogEvent::Line(LogLine::new(level, source, line)));
+        let log_line = LogLine::new(level, source, line);
+        if let Some(path) = persist_path {
+            let formatted = format!(
+                "{} {:<5} {:<8} {}",
+                log_line.stamp(),
+                log_line.level.short(),
+                source,
+                line
+            );
+            litunes_core::report::append_log_line(path, &formatted);
+        }
+        let _ = tx.send(LogEvent::Line(log_line));
         emitted = true;
     }
     if !emitted {
-        let _ = tx.send(LogEvent::Line(LogLine::new(level, source, full)));
+        let log_line = LogLine::new(level, source, full);
+        let _ = tx.send(LogEvent::Line(log_line));
     }
 }
 

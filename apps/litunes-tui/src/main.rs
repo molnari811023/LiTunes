@@ -25,7 +25,8 @@ use apps_manager::{
 };
 use media_manager::{
     MediaAsyncMsg, MediaManagerState, MediaModal, MediaViewPane, PhoneLevel, render_media_pane,
-    spawn_batch_download, spawn_delete_item, spawn_phone_load, spawn_qr_import, spawn_smart_plan,
+    spawn_batch_download, spawn_delete_items, spawn_open_on_pc, spawn_phone_load, spawn_qr_import,
+    spawn_smart_plan,
     spawn_smart_send,
 };
 use clap::Parser;
@@ -128,6 +129,9 @@ struct AppState {
     icloud_mgr: IcloudUiState,
     show_exit_menu: bool,
     exit_menu_idx: usize,
+    wifi_hb_task: Option<(String, tokio::task::JoinHandle<()>)>,
+    last_device_poll: Instant,
+    last_local_check: Instant,
 }
 
 impl AppState {
@@ -173,6 +177,9 @@ impl AppState {
             icloud_mgr: IcloudUiState::new(),
             show_exit_menu: false,
             exit_menu_idx: 0,
+            wifi_hb_task: None,
+            last_device_poll: Instant::now(),
+            last_local_check: Instant::now(),
         }
     }
 
@@ -273,6 +280,39 @@ impl AppState {
         }
     }
 
+    /// Maintain a single background Wi-Fi heartbeat supervisor per selected UDID.
+    fn ensure_wifi_heartbeat(&mut self) {
+        let Some(udid) = self.udid.clone() else {
+            return;
+        };
+        if let Some((cur, handle)) = &self.wifi_hb_task
+            && cur.eq_ignore_ascii_case(&udid)
+            && !handle.is_finished()
+        {
+            return;
+        }
+        if let Some((_, old)) = self.wifi_hb_task.take() {
+            old.abort();
+        }
+        let u = udid.clone();
+        let handle = tokio::spawn(async move {
+            let mut backoff_secs = 2u64;
+            loop {
+                match run_wifi_heartbeat(Some(&u)).await {
+                    Ok(()) => {
+                        backoff_secs = 2;
+                    }
+                    Err(e) => {
+                        log::debug("wifi", format!("heartbeat standby ({u}): {e:#}"));
+                        backoff_secs = (backoff_secs * 2).min(30);
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+            }
+        });
+        self.wifi_hb_task = Some((udid, handle));
+    }
+
     fn apply_log_event(&mut self, event: log::LogEvent) {
         match event {
             log::LogEvent::Line(line) => {
@@ -310,11 +350,6 @@ fn spawn_refresh(udid: Option<String>, tx: mpsc::UnboundedSender<BackendMsg>) {
             .await
             .map_err(|e| format!("{e:#}"));
         let _ = tx_dev.send(BackendMsg::DeviceSummary(res));
-    });
-
-    let u_hb = udid.clone();
-    tokio::spawn(async move {
-        let _ = run_wifi_heartbeat(u_hb.as_deref()).await;
     });
 
     let tx_bat = tx.clone();
@@ -1225,13 +1260,95 @@ async fn main() -> Result<()> {
     let mut terminal = Terminal::new(backend)?;
 
     let (tx, mut rx) = mpsc::unbounded_channel();
+    litunes_core::openroot::cleanup_stale_open_dirs();
     let mut app = AppState::new(args.device.clone());
     let mut log_rx = log::init();
     spawn_refresh(args.device.clone(), tx.clone());
 
     let res = run_loop(&mut terminal, &mut app, &mut rx, &tx, &mut log_rx).await;
     drop(_guard);
+    let tmp = std::env::temp_dir();
+    if AFC_MOUNTED.swap(false, std::sync::atomic::Ordering::SeqCst)
+        || tmp.join("iphone-afc").exists()
+    {
+        let _ = litunes_media::unmount_media(&tmp.join("iphone-afc"), &tmp.join("iphone_media"));
+    }
+    litunes_core::openroot::cleanup_session_open_dir();
+    let _ = std::fs::remove_file(tmp.join("litunes_photos_sqlite_cache.db"));
+    let _ = std::fs::remove_file(tmp.join("litunes_photos_sqlite_cache.db-wal"));
+    let _ = std::fs::remove_file(tmp.join("litunes_photos_sqlite_cache.db-shm"));
     res
+}
+
+static AFC_MOUNTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static AFC_MOUNT_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn sync_usb_afc_mount(usb_udid: Option<String>) {
+    use std::sync::atomic::Ordering;
+    let tmp = std::env::temp_dir();
+    let afc_mount = tmp.join("iphone-afc");
+    let out_dir = tmp.join("iphone_media");
+
+    match usb_udid {
+        Some(udid) => {
+            if AFC_MOUNTED.load(Ordering::SeqCst)
+                || AFC_MOUNT_IN_FLIGHT
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+            {
+                return;
+            }
+            tokio::task::spawn_blocking(move || {
+                struct ResetFlag;
+                impl Drop for ResetFlag {
+                    fn drop(&mut self) {
+                        AFC_MOUNT_IN_FLIGHT.store(false, Ordering::SeqCst);
+                    }
+                }
+                let _reset = ResetFlag;
+                if afc_mount.join("DCIM").is_dir() {
+                    AFC_MOUNTED.store(true, Ordering::SeqCst);
+                    return;
+                }
+                // Clear any stale FUSE mount left over from an earlier USB unplug.
+                if afc_mount.exists() {
+                    let _ = litunes_media::unmount_media(&afc_mount, &out_dir);
+                }
+                if std::fs::create_dir_all(&afc_mount).is_err() {
+                    return;
+                }
+                let status = std::process::Command::new("ifuse")
+                    .arg("-u")
+                    .arg(&udid)
+                    .arg(&afc_mount)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+                if status.is_ok_and(|s| s.success()) {
+                    AFC_MOUNTED.store(true, Ordering::SeqCst);
+                    log::info(
+                        "mount",
+                        format!(
+                            "Mounted USB AFC at {} (zero-copy Open PC ready)",
+                            afc_mount.display()
+                        ),
+                    );
+                } else {
+                    let _ = std::fs::remove_dir(&afc_mount);
+                }
+            });
+        }
+        None => {
+            if AFC_MOUNTED.swap(false, Ordering::SeqCst) {
+                tokio::task::spawn_blocking(move || {
+                    let _ = litunes_media::unmount_media(&afc_mount, &out_dir);
+                    log::info("mount", "Unmounted /tmp/iphone-afc (USB disconnected)");
+                });
+            }
+        }
+    }
 }
 
 async fn run_loop(
@@ -1312,6 +1429,7 @@ async fn run_loop(
         while let Ok(msg) = rx.try_recv() {
             match msg {
                 BackendMsg::DevicesList(Ok(devs)) => {
+                    let prev_transport = app.device.as_ref().map(|d| d.transport);
                     app.devices = devs;
                     if app.udid.is_none()
                         && let Some(first) = app
@@ -1321,6 +1439,35 @@ async fn run_loop(
                             .or_else(|| app.devices.first())
                     {
                         app.udid = Some(first.udid.clone());
+                    }
+                    app.ensure_wifi_heartbeat();
+                    let usb_udid = app
+                        .devices
+                        .iter()
+                        .find(|d| {
+                            d.transport == TransportKind::Usb
+                                && app
+                                    .udid
+                                    .as_deref()
+                                    .is_none_or(|u| d.udid.eq_ignore_ascii_case(u))
+                        })
+                        .map(|d| d.udid.clone());
+                    sync_usb_afc_mount(usb_udid);
+                    if let (Some(sel_udid), Some(old_t)) = (app.udid.as_deref(), prev_transport)
+                        && let Some(cur_dev) = app
+                            .devices
+                            .iter()
+                            .find(|d| d.udid.eq_ignore_ascii_case(sel_udid))
+                        && cur_dev.transport != old_t
+                    {
+                        log::info(
+                            "wifi",
+                            format!(
+                                "Transport changed ({:?} → {:?}) — reconnecting",
+                                old_t, cur_dev.transport
+                            ),
+                        );
+                        spawn_refresh(app.udid.clone(), tx.clone());
                     }
                 }
                 BackendMsg::DevicesList(Err(e)) => {
@@ -1411,6 +1558,37 @@ async fn run_loop(
                     app.status = "Media load error".into();
                 }
             }
+        }
+
+        // 1 Hz local folder auto-refresh (only when a Local pane is visible and no modal is open).
+        if app.last_local_check.elapsed() >= Duration::from_secs(1) {
+            app.last_local_check = Instant::now();
+            if app.section == Section::Media
+                && app.media_mgr.pane == MediaViewPane::Local
+                && matches!(app.media_mgr.modal, MediaModal::None)
+                && app.media_mgr.local_dir_changed()
+            {
+                app.media_mgr.reload_local_dir_preserving_cursor();
+            } else if app.section == Section::Icloud
+                && app.icloud_mgr.pane == IcloudViewPane::Local
+                && app.icloud_mgr.confirm_delete.is_none()
+                && app.icloud_mgr.upload_target_modal.is_none()
+                && app.icloud_mgr.local_dir_changed()
+            {
+                app.icloud_mgr.reload_local_dir_preserving_cursor();
+            }
+        }
+
+        // Periodic device/transport poll (every 6s when idle) so USB unplug -> Wi-Fi auto-reconnects seamlessly.
+        if !app.loading && app.last_device_poll.elapsed() >= Duration::from_secs(6) {
+            app.last_device_poll = Instant::now();
+            let poll_tx = tx.clone();
+            tokio::spawn(async move {
+                let res = litunes_core::list_devices()
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                let _ = poll_tx.send(BackendMsg::DevicesList(res));
+            });
         }
 
         terminal.draw(|f| ui(f, app))?;
@@ -1762,7 +1940,7 @@ fn handle_media_modal_key(
             true
         }
         MediaModal::ConfirmDelete {
-            item,
+            items,
             kind,
             app_bundle,
         } => {
@@ -1771,12 +1949,17 @@ fn handle_media_modal_key(
                     app.media_mgr.modal = MediaModal::None;
                 }
                 KeyCode::Char('y') | KeyCode::Enter => {
-                    let item_c = item.clone();
+                    let items_c = items.clone();
                     let bid = app_bundle.clone();
                     let k = *kind;
                     app.media_mgr.modal = MediaModal::None;
-                    app.media_mgr.busy_msg = Some("Deleting...".into());
-                    spawn_delete_item(app.udid.clone(), item_c, k, bid, media_tx.clone());
+                    app.media_mgr.phone_selected.clear();
+                    app.media_mgr.busy_msg = Some(if items_c.len() == 1 {
+                        "Deleting...".into()
+                    } else {
+                        format!("Deleting {} items...", items_c.len())
+                    });
+                    spawn_delete_items(app.udid.clone(), items_c, k, bid, media_tx.clone());
                 }
                 _ => {}
             }
@@ -1971,7 +2154,7 @@ fn handle_media_pane_key(
                                 artist: art.artist.clone(),
                             };
                             app.media_mgr.phone_idx = 0;
-                            app.media_mgr.phone_loaded_label = format!("Zene / {}", art.artist);
+                            app.media_mgr.phone_loaded_label = format!("Music / {}", art.artist);
                         }
                     }
                     PhoneLevel::MusicAlbums { artist } => {
@@ -1986,7 +2169,7 @@ fn handle_media_pane_key(
                             app.media_mgr.phone_idx = 0;
                             app.media_mgr.phone_selected.clear();
                             app.media_mgr.phone_loaded_label =
-                                format!("Zene / {artist} / {}", alb.album);
+                                format!("Music / {artist} / {}", alb.album);
                         }
                     }
                     PhoneLevel::GroupedCollections { kind } => {
@@ -2068,7 +2251,7 @@ fn handle_media_pane_key(
                             artist: artist.clone(),
                         };
                         app.media_mgr.phone_idx = 0;
-                        app.media_mgr.phone_loaded_label = format!("Zene / {artist}");
+                        app.media_mgr.phone_loaded_label = format!("Music / {artist}");
                     }
                     PhoneLevel::MusicAlbums { .. } => {
                         app.media_mgr.phone_level = PhoneLevel::MusicArtists;
@@ -2307,6 +2490,19 @@ fn handle_media_pane_key(
             }
             false
         }
+        KeyCode::Char('o') if app.media_mgr.pane == MediaViewPane::Phone => {
+            let entries = app.media_mgr.collect_download_entries();
+            if entries.is_empty() {
+                app.status = "Select at least one file, album, or folder to open on PC".into();
+            } else {
+                app.media_mgr.busy_msg = Some(format!(
+                    "Opening ({} item(s)/group(s)) on PC...",
+                    entries.len()
+                ));
+                spawn_open_on_pc(app.udid.clone(), entries, media_tx.clone());
+            }
+            true
+        }
         KeyCode::Char('d') if app.media_mgr.pane == MediaViewPane::Phone => {
             let entries = app.media_mgr.collect_download_entries();
             if entries.is_empty() {
@@ -2380,12 +2576,16 @@ fn handle_media_pane_key(
                 }
                 return true;
             }
-            if let Some(item) = app.media_mgr.current_phone_item()
-                && item.capabilities.can_remove
-            {
+            let items: Vec<_> = app
+                .media_mgr
+                .selected_or_current_phone_items()
+                .into_iter()
+                .filter(|it| it.capabilities.can_remove)
+                .collect();
+            if !items.is_empty() {
                 let (kind, bid) = app.media_mgr.active_kind_and_bundle();
                 app.media_mgr.modal = MediaModal::ConfirmDelete {
-                    item,
+                    items,
                     kind,
                     app_bundle: bid,
                 };

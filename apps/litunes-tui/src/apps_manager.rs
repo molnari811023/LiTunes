@@ -694,7 +694,7 @@ pub fn render_apps_pane(f: &mut Frame, area: Rect, sidebar_idx: usize, state: &A
                 .map(|e| {
                     let icon = if e.is_dir { "📁" } else { "📦" };
                     let sz = if e.is_dir {
-                        "<MAPPA>".to_string()
+                        "<DIR>".to_string()
                     } else {
                         fmt_size(e.size_bytes)
                     };

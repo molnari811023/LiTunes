@@ -54,6 +54,33 @@ enum Command {
     },
     /// Run anonymized environment & dependency diagnostics (works without a device).
     Doctor,
+    /// Inspect persistent session/operation logs stored in `~/.local/share/litunes/logs/`.
+    Logs {
+        /// Print the persistent logs directory path.
+        #[arg(long)]
+        path: bool,
+        /// List available rotated log files (newest first).
+        #[arg(long)]
+        list: bool,
+        /// Print the last N lines of the newest log file (default: 80).
+        #[arg(long)]
+        tail: Option<usize>,
+    },
+    /// Generate a privacy-redacted diagnostic bundle (doctor + recent logs) for GitHub issues.
+    Report {
+        /// Optional short note describing what happened.
+        #[arg(long)]
+        note: Option<String>,
+        /// Number of recent session log files to include (default: 3).
+        #[arg(long, default_value_t = 3)]
+        logs: usize,
+        /// Write the redacted report to a specific file path instead of `~/.local/share/litunes/reports/`.
+        #[arg(short, long)]
+        out: Option<std::path::PathBuf>,
+        /// Print the redacted report directly to stdout instead of saving to disk.
+        #[arg(long)]
+        stdout: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -964,6 +991,9 @@ struct DoctorReport {
     arch: &'static str,
     usbmuxd_socket: bool,
     connected_devices_count: Option<usize>,
+    lockdown_dir_readable: bool,
+    pairing_records_count: usize,
+    wifi_mdns_devices_count: usize,
     pyicloud_version: Option<String>,
     tools: Vec<DoctorTool>,
 }
@@ -1010,6 +1040,11 @@ async fn run_doctor() -> DoctorReport {
     let usbmuxd_socket = false;
 
     let connected_devices_count = list_devices().await.ok().map(|v| v.len());
+    let lockdown_status = litunes_core::wifi::inspect_lockdown_dir();
+    let wifi_mdns_devices_count = litunes_core::wifi::browse_wifi_endpoints()
+        .await
+        .map(|v| v.len())
+        .unwrap_or(0);
 
     let py_bin = if cfg!(windows) { "python" } else { "python3" };
     let pyicloud_version = tokio::time::timeout(
@@ -1052,6 +1087,9 @@ async fn run_doctor() -> DoctorReport {
         arch: std::env::consts::ARCH,
         usbmuxd_socket,
         connected_devices_count,
+        lockdown_dir_readable: lockdown_status.readable,
+        pairing_records_count: lockdown_status.pairing_records,
+        wifi_mdns_devices_count,
         pyicloud_version,
         tools,
     }
@@ -2197,6 +2235,123 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Doctor => {
             let rep = run_doctor().await;
             print_out("litunes.doctor", &rep, cli.json)?;
+        }
+        Command::Logs { path, list, tail } => {
+            let dir = litunes_core::report::logs_dir();
+            if path {
+                print_out(
+                    "litunes.logs.path",
+                    &serde_json::json!({ "logs_dir": dir.display().to_string() }),
+                    cli.json,
+                )?;
+            } else if let Some(n) = tail {
+                let files = litunes_core::report::list_log_files();
+                if let Some(newest) = files.first() {
+                    let content = litunes_core::report::read_log_tail(
+                        std::path::Path::new(&newest.path),
+                        n,
+                    )?;
+                    if cli.json {
+                        print_out(
+                            "litunes.logs.tail",
+                            &serde_json::json!({
+                                "file": newest.path,
+                                "lines": content.lines().collect::<Vec<_>>(),
+                            }),
+                            true,
+                        )?;
+                    } else {
+                        println!("=== {} (last {n} lines) ===\n{content}", newest.path);
+                    }
+                } else {
+                    print_out(
+                        "litunes.logs.tail",
+                        &serde_json::json!({
+                            "logs_dir": dir.display().to_string(),
+                            "message": "No persistent log files found yet (run litunes-tui to record a session log).",
+                        }),
+                        cli.json,
+                    )?;
+                }
+            } else {
+                let _ = list;
+                let files = litunes_core::report::list_log_files();
+                print_out(
+                    "litunes.logs.list",
+                    &serde_json::json!({
+                        "logs_dir": dir.display().to_string(),
+                        "count": files.len(),
+                        "files": files,
+                    }),
+                    cli.json,
+                )?;
+            }
+        }
+        Command::Report {
+            note,
+            logs,
+            out,
+            stdout,
+        } => {
+            let doc = run_doctor().await;
+            let doc_json = serde_json::to_string_pretty(&doc)?;
+            let mut bundle = String::new();
+            bundle.push_str("# LiTunes Diagnostic Report (redacted)\n\n");
+            bundle.push_str(&format!(
+                "version: {}\n",
+                env!("CARGO_PKG_VERSION")
+            ));
+            if let Some(n) = note
+                && !n.trim().is_empty()
+            {
+                bundle.push_str(&format!("\n## User Note\n{}\n", n.trim()));
+            }
+            bundle.push_str("\n## Doctor\n```json\n");
+            bundle.push_str(&doc_json);
+            bundle.push_str("\n```\n");
+
+            let files = litunes_core::report::list_log_files();
+            let mut included = 0usize;
+            for f in files.iter().take(logs) {
+                if let Ok(tail) =
+                    litunes_core::report::read_log_tail(std::path::Path::new(&f.path), 150)
+                {
+                    bundle.push_str(&format!("\n## Log: {}\n```\n", f.name));
+                    bundle.push_str(&tail);
+                    bundle.push_str("\n```\n");
+                    included += 1;
+                }
+            }
+            if included == 0 {
+                bundle.push_str("\n## Logs\n(no persistent session logs found yet)\n");
+            }
+
+            let redacted = litunes_core::report::redact_text(&bundle);
+            if stdout {
+                if cli.json {
+                    print_out(
+                        "litunes.report",
+                        &serde_json::json!({
+                            "logs_included": included,
+                            "report": redacted,
+                        }),
+                        true,
+                    )?;
+                } else {
+                    print!("{redacted}");
+                }
+            } else {
+                let saved = litunes_core::report::save_report(&redacted, out.as_deref())?;
+                print_out(
+                    "litunes.report",
+                    &serde_json::json!({
+                        "saved_path": saved.display().to_string(),
+                        "logs_included": included,
+                        "redacted": true,
+                    }),
+                    cli.json,
+                )?;
+            }
         }
     }
     Ok(())
