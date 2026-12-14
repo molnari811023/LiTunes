@@ -33,12 +33,14 @@ A Rust workspace for managing iOS devices on **Linux** over USB/Wi-Fi (`usbmuxd`
 
 - **Media & Storage (`litunes-media`)**
   - Detailed device storage breakdown: Apps, Photos & Camera, Music, Books, Audiobooks, Podcasts, Ringtones, System & Free space.
-  - Browse, upload, download, edit tags (`ffmpeg`), and delete tracks, audiobooks, books (EPUB/PDF catalog sync), movies, podcasts, ringtones, synced photos, `/DCIM`, and App `/Documents` (HouseArrest).
+  - Browse, upload, download, **open directly on PC (`o`)**, edit tags (`ffmpeg`), and batch-delete (`x`/`Delete`) tracks, audiobooks, books (EPUB/PDF catalog sync), movies, podcasts, ringtones, synced photos (streaming ATC upload + `Photos.sqlite` pull), `/DCIM`, and App `/Documents` (HouseArrest).
+  - **Open on PC (`o` in TUI Phone pane):** Open one or multiple selected items with your default desktop apps — zero-copy via auto-mounted USB `/tmp/iphone-afc`, or RAM-first `tmpfs` session cache (`litunes-open-<pid>`, auto-cleaned on exit + crash sweep on startup) on Wi-Fi / Books / App Documents; queues multiple audio/video tracks via `.m3u` playlist and opens multiple images/docs via `gio open` / `xdg-open`.
+  - **1 Hz Local Folder Auto-Refresh:** Both Media and iCloud Local panes automatically detect external file additions/deletions every second while preserving cursor position and pruning deleted selections.
   - **App Documents `.Trash` Cleaner:** Scan `.Trash` / `.Trashes` sizes across file-sharing apps and empty them per-app or globally (`litunes media app-docs trash-scan` / `clean-trash`, or `t` / `T` in TUI App Documents).
   - **Music Playlists (`com.apple.atc`):** List, create (`insert_playlist`), update (`update_playlist`), and delete (`delete_playlist`) Music playlists (`litunes media playlist` CLI, `Shift+P` from Music or `n`/`e`/`x` in `Media -> Playlists` in TUI) without re-transferring audio files.
   - **Camera Roll QR Import (`qr_import`):** Local Wi-Fi HTTP server (`:8080`) + direct offline terminal half-block QR code (`litunes media qr-import <files...>` CLI or `i` in TUI Local pane) with per-session token authentication for saving photos/videos directly to the editable iOS Camera Roll (no internet required).
   - **Smart Send**: automatic category routing for mixed local media folders.
-  - **Mount / Unmount**: `ifuse` filesystem mounting support (Linux/macOS).
+  - **Mount / Unmount**: automatic USB `ifuse` mount (`/tmp/iphone-afc`) on TUI start with clean lazy-unmount (`fusermount3 -uz`) on USB disconnect or exit.
 
 - **App Management (`litunes-apps`)**
   - List installed user/system apps with sizes and file-sharing flags; uninstall apps.
@@ -49,7 +51,7 @@ A Rust workspace for managing iOS devices on **Linux** over USB/Wi-Fi (`usbmuxd`
   - Device info (`ideviceinfo` equivalent), battery health & cycle count, **USB cable/charger power negotiation** (signed `InstantAmperage` charge/discharge decoding, wattage/voltage, USB 2.0 vs 3.2 & MFi FastCharge indicator), live syslog stream, crash reports, provisioning profiles (pure-Rust `misagent`), screenshots (pure-Rust `screenshotr`), virtual GPS location, pairing/unpairing, Linux `udev-rule` generator, `Photos.sqlite` gallery summary, and AFC speed test.
   - **Security & Developer Tools:** 2-step **Jailbreak check** (`com.apple.afc2` + root `/bin` probe) and **Reveal Developer Mode Menu** (`com.apple.amfi.lockdown`) from both TUI and CLI (`jailbreak-check`, `reveal-devmode`).
   - **SpringBoard & Lockwatch:** Lockscreen/homescreen wallpaper preview PNG (`getWallpaperPreviewImage` without Developer Mode), live lock/unlock event watcher (`lockwatch`), SpringBoard icon layout, and app icon PNG export.
-  - Incremental backups & restore (`com.apple.mobilebackup2`; backups run libimobiledevice's `idevicebackup2` in a child process when available so a locked phone can be unlocked at its passcode prompt, and fall back to the pure-Rust client otherwise) with a verified encryption toggle (`backup-encryption` CLI or `e`/`E` in TUI; the device reply and `Manifest.plist.IsEncrypted` are checked), plus selective backup extraction (SMS/iMessage with attachments plus read/unread state and `attributedBody` decoding, Contacts + contact photos, Call History, Notes including `ZICNOTEDATA.ZDATA` gzip+protobuf decoding and image/audio attachments, Voice Memos, WhatsApp, Safari bookmarks/history/open tabs, Calendar with recurrence/alarms/attendees/attachments, Health, Journal with photos/locations/reflections, Books annotations) and readable export (VCF with embedded photo previews/CSV/JSON/TXT/ICS/HTML/XML/Markdown).
+  - Incremental backups & restore (`com.apple.mobilebackup2`; uses `idevicebackup2` on USB and automatically switches to the built-in pure-Rust `mobilebackup2` client with live `%` + `MB` progress over Wi-Fi) with a verified encryption toggle (`backup-encryption` CLI or `e`/`E` in TUI; the device reply and `Manifest.plist.IsEncrypted` are checked), plus selective backup extraction (SMS/iMessage with attachments plus read/unread state and `attributedBody` decoding, Contacts + contact photos, Call History, Notes including `ZICNOTEDATA.ZDATA` gzip+protobuf decoding and image/audio attachments, Voice Memos, WhatsApp with media attachments, Safari bookmarks/history/open tabs, Calendar with recurrence/alarms/attendees/attachments, Health, Journal with photos/locations/reflections, Books annotations, and **Preview Documents** — Apple Preview PDFs/PNGs, iCloud Drive scanned documents & On My iPhone files) and readable export (VCF with embedded photo previews/CSV/JSON/TXT/ICS/HTML/XML/Markdown).
   - Full backup restore (`RESTORE` confirmation modal) and factory reset (`EraseDevice` with `ERASE` confirmation modal).
   - `ipsw.me` firmware lookup, cancellable IPSW download with SHA-1 verification, and `idevicerestore` Update / Clean Restore (`UPDATE` / `ERASE` confirmation modals).
   - **AirPlay Screen Mirroring (`rsplay`):** Pure-Rust AirPlay receiver (`Service -> AirPlay Mirror` in TUI or `litunes service airplay` in CLI) piping live H.264 video (including dynamic portrait/landscape rotation) and live audio (PCM / AAC-ELD / ALAC, Matroska-piped to `mpv` / `ffplay`) directly to `mpv` or `ffplay`. mDNS advertisement (`_airplay._tcp` & `_raop._tcp`) automatically selects `avahi-publish` (Linux), `dns-sd` (macOS or Windows with Bonjour), or the built-in pure-Rust `mdns-sd` fallback (zero external mDNS daemon required on Windows).
@@ -57,8 +59,8 @@ A Rust workspace for managing iOS devices on **Linux** over USB/Wi-Fi (`usbmuxd`
 - **iCloud (`litunes-icloud`)**
   - Sign-in & 2FA session management (stored in a shared app-independent directory: `~/.local/share/pyicloud` on Linux or `%LOCALAPPDATA%\pyicloud` on Windows, overridable via `PYICLOUD_SESSION_DIR`).
   - Find My devices list, play sound, **OpenStreetMap Nominatim reverse geocoding** (street & house number), and 3×3 OSM street-level PNG map tile rendering (`imagemagick`).
-  - iCloud Drive browsing, downloading & opening (`xdg-open`), multi-select recursive upload (including custom target folder modal), and Trash deletion.
-  - iCloud Photos browsing, downloading & opening, upload, and Trash deletion.
+  - iCloud Drive browsing, opening (`Enter` via `tmpfs` session cache), downloading (`d` → `~/Documents/iCloud_Drive/`), multi-select recursive upload (including custom target folder modal), and Trash deletion.
+  - iCloud Photos browsing, opening (`Enter`), downloading (`d` → `~/Documents/iCloud_Photos/`), upload, and Trash deletion.
   - **iCloud PIM:** Browse Contacts (with `.vcf` export), Calendar events, and Reminders (`4. iCloud -> Contacts / Calendar / Reminders` in TUI or `litunes icloud contacts` / `calendar` / `reminders`).
 
 ### TUI Quick Keybindings
@@ -66,7 +68,12 @@ A Rust workspace for managing iOS devices on **Linux** over USB/Wi-Fi (`usbmuxd`
 | Key | Scope | Action |
 |---|---|---|
 | `F2` | Global | Switch between multiple connected USB/Wi-Fi devices |
+| `F12` / `Ctrl+L` | Global | Toggle full-screen wrapped log viewer (`f` follow, `l` level filter, `y` copy, `c` clear) |
+| `Ctrl+Y` | Global | Copy entire session log to clipboard (`wl-copy` / `xclip` / `xsel`) |
 | `Tab` / `1`–`5` | Global | Switch panels / top sections (`Home`, `Media`, `Service`, `Apps`, `iCloud`) |
+| `o` | Media (Phone pane) | Open selected item(s)/album on PC (zero-copy USB mount or `tmpfs` cache; `.m3u` playlist for multiple tracks) |
+| `d` | Media (Phone) / iCloud | Download selected item(s) to `~/Documents/iPhone_*` or `~/Documents/iCloud_*` |
+| `x` / `Delete` | Media (Phone) / iCloud | Batch-delete selected item(s) with confirmation |
 | `i` | Media (Local pane) | Start Camera Roll QR Import server & display terminal QR code |
 | `Shift+P` | Media (Music) | Add selected tracks/albums/artists to a Music playlist |
 | `n` / `e` / `x` | Media (Playlists) | Create, rename, or delete a Music playlist |
@@ -102,7 +109,7 @@ LiTunes/
 ### Adding a GUI Frontend (`apps/litunes-gui`)
 
 The core engine powering `litunes-tui` and `litunes-cli` is **already GUI-ready**:
-- The main backend APIs return structured, `serde`-serializable Rust types, and `litunes-cli` exposes machine-readable **JSON outputs** (`--json`), making it straightforward to connect either a native Rust GUI or a web-based desktop shell (such as Tauri). A few legacy helpers still return plain `String`s, and the human (non-`--json`) CLI prints debug representations; prefer the `--json` envelope for IPC.
+- The main backend APIs return structured, `serde`-serializable Rust types, and `litunes-cli` exposes clean human output by default plus machine-readable **JSON envelopes** (`--json`), making it straightforward to connect either a native Rust GUI or a web-based desktop shell (such as Tauri). Prefer `--json` for IPC.
 - To add a native Rust GUI:
   1. Create a new crate under `apps/litunes-gui` (e.g. using `egui`, `iced`, `slint`, `gtk4-rs`, or `tauri`) and add it to `[workspace].members` in `Cargo.toml`.
   2. Call the exact same async functions in `litunes-media`, `litunes-service`, `litunes-apps`, `litunes-icloud`, and `litunes-core` that `litunes-tui` and `litunes-cli` use (or invoke `litunes-cli --json` for IPC-based frontends).

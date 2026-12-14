@@ -2,6 +2,22 @@
 
 All notable changes to **LiTunes** are documented in this file.
 
+## [0.1.0-10] - 2026-12-14
+
+### Added & Improved
+- **Preview Documents Backup Export (`preview-documents`):** New backup extract & export category in `litunes_backup.py`, `litunes_backup_export.py`, and TUI (`Service -> Backup`) covering Apple Preview (`com.apple.Preview`) documents (`Library/Mobile Documents/com~apple~Preview/Documents/`), scanned PDFs saved to iCloud Drive (`com~apple~CloudDocs/`), and On My iPhone FileProvider files (`File Provider Storage/`), skipping `.Trash` and 0-byte iCloud stubs, with `index.csv` + `index.json` manifests.
+- **TUI iCloud Drive & Photos Download (`d`):** Added `d` (Download) in TUI iCloud Drive (`~/Documents/iCloud_Drive/`) and iCloud Photos (`~/Documents/iCloud_Photos/`), and moved `Enter` (Open) previews to the RAM-first `tmpfs` session directory (`litunes-open-<pid>`) so temporary files auto-clean on exit.
+
+## [0.1.0-9] - 2026-12-14
+
+### Added & Fixed
+- **Direct Wi-Fi Sync & Backup (Linux):** Added `crates/litunes-core/src/wifi.rs` with pure-Rust mDNS discovery (`_apple-mobdev2._tcp` via `mdns-sd` + Linux `avahi-browse` fallback), unpaired TCP `62078` `lockdownd` probing, `/var/lib/lockdown` MAC/UDID pairing record matching with `InvalidHostID` fallback, `TcpProvider` support (working even when stock Linux `usbmuxd` 1.1.1 does not list Wi-Fi devices), single-session process-wide `com.apple.mobile.heartbeat`, TUI 6-second USB ↔ Wi-Fi auto-reconnect, and native Rust `mobilebackup2` Wi-Fi backups with live `%` + `MB` progress (`ProgressFsBackupDelegate`).
+- **TUI Open on PC (`o`):** Open single or multiple selected iPhone items directly on your PC using your default desktop apps (zero-copy from auto-mounted USB `/tmp/iphone-afc` when available, or RAM-first `tmpfs` session cache via `crates/litunes-core/src/openroot.rs` with startup stale-PID crash sweep; `.m3u` playlist for multiple audio/video tracks, `gio open` / `xdg-open` for photos, books, and documents).
+- **TUI Multi-Select Batch Delete & 1 Hz Local Folder Auto-Refresh:** Fixed `x`/`Delete` to delete all selected items in one batch across Books, Synced Photos, Music, Audiobooks, Movies, Podcasts, Ringtones, App Documents, and Camera Roll (with `gvfs-gphoto2-volume-monitor` busy-interface hint); added 1 Hz local folder auto-refresh with path-preserving cursor and 2 s settle window in both Media and iCloud Local panes.
+- **Synced Photos Improvements (`photos_sync.rs`):** Streaming ATC upload (reads images on demand during `AssetManifest`), real file `mtime` timestamps, `Ping`/`Pong` handling in the manifest loop, 256 MiB `pull_photo` limit, and `/PhotoData/Photos.sqlite` (+ WAL) path resolution for modern iOS.
+- **Diagnostics, Persistent Logs & Redacted Bug Reports (`report.rs`):** Automatic rotated TUI session logs (`~/.local/share/litunes/logs/`, `0600`, max 30 files), `litunes logs` (`--list`/`--path`/`--tail`), privacy-redacted `litunes report` (`--note`/`--stdout`/`--out`), extended `litunes doctor` Wi-Fi fields, and simplified `.github/ISSUE_TEMPLATE/bug.yml`.
+- **Clean Unmount & UI Polish:** Auto-mount USB `/tmp/iphone-afc` on TUI start and auto-unmount on USB disconnect/exit with lazy FUSE fallback (`fusermount3 -uz` / `umount -l`), removing empty mountpoints cleanly; English download folder names (`iPhone_Music`, `iPhone_Books`, etc.).
+
 ## [0.1.0-8] - 2026-12-13
 
 ### Added & Fixed

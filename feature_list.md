@@ -147,9 +147,12 @@ Complete feature inventory derived from the `Litunes-rust` workspace (`crates/*`
 Global flags: `--udid <UDID>`, `--json` (machine-readable JSON envelope on stdout).
 
 - `ui nav`
+- `doctor` (anonymized OS/arch, `usbmuxd`, device count, `/var/lib/lockdown` status, pairing record count, mDNS Wi-Fi count, `pyicloud` & tool versions)
+- `logs` (`--list`, `--path`, `--tail N`)
+- `report` (`--note`, `--logs N`, `--out`, `--stdout` — privacy-redacted diagnostic bundle)
 - `device`: `list`, `info`
-- `media`: `categories`, `init` (`--dry-run` / `--yes`, prepare a never-synced phone), `verify [category]` (read-back catalogue/file/size/cover audit), `list`, `pull`, `add` (verifies by default; `--no-verify` skips), `remove`, `app-docs` (`apps`, `ls`, `push`, `pull`, `rm`, `trash-scan`, `clean-trash`), `mount`, `pull-camera`, `metadata`, `artwork`, `clear`, `smart-plan`, `smart-send`, `browse`, `playlist` (`list`, `create`, `update`, `delete`), `qr-import`
-- `service`: `battery`, `storage`, `full-info`, `date`, `springboard-preview`, `springboard-icon`, `springboard-layout`, `crashlogs`, `syslog`, `speedtest`, `power`, `firmware-list`, `backup-info`, `pair-check`, `cable`, `gallery`, `lockwatch`, `test-all`, `backup`, `backup-extract` (16 concrete categories + `all`), `backup-export` (`-k/--kind <KIND>`, default `all`), `firmware-status`, `firmware-download`, `firmware-apply`, `profiles`, `screenshot`, `set-location`, `pair`, `unpair`, `backup-encryption`, `udev-rule`, `network`, `airplay`, `jailbreak-check`, `reveal-devmode`, `wifi-sync`
+- `media`: `categories`, `stats [kind]`, `init` (`--dry-run` / `--yes`, prepare a never-synced phone), `verify [category]` (read-back catalogue/file/size/cover audit), `list`, `pull`, `add` (verifies by default; `--no-verify` skips), `remove`, `app-docs` (`apps`, `ls`, `push`, `pull`, `rm`, `trash-scan`, `clean-trash`), `mount`, `pull-camera`, `metadata`, `artwork`, `clear`, `smart-plan`, `smart-send`, `browse`, `playlist` (`list`, `create`, `update`, `delete`), `qr-import`
+- `service`: `battery`, `storage`, `full-info`, `date`, `springboard-preview`, `springboard-icon`, `springboard-layout`, `crashlogs`, `syslog`, `speedtest`, `power`, `firmware-list`, `backup-info`, `pair-check`, `cable`, `gallery`, `lockwatch`, `test-all`, `backup` (USB `idevicebackup2` + Wi-Fi pure-Rust `mobilebackup2` with live `%` + `MB` progress), `backup-extract` (16 concrete categories including `whatsapp` media attachments and `preview-documents` + `all`), `backup-export` (`-k/--kind <KIND>`, default `all`), `firmware-status`, `firmware-download`, `firmware-apply`, `profiles`, `screenshot`, `set-location`, `pair`, `unpair`, `backup-encryption`, `udev-rule`, `network` (mDNS + `avahi-browse` + TCP 62078 probe), `airplay`, `jailbreak-check`, `reveal-devmode`, `wifi-sync`
 - `apps`: `list`, `install`, `uninstall`, `store-search`, `store-auth-info`, `store-auth-login`, `store-auth-revoke`, `store-download`, `store-purchases`
 - `icloud`: `status`, `login`, `logout`, `storage`, `devices`, `drive-ls`, `drive-pull`, `drive-push`, `photos`, `photos-pull`, `contacts`, `calendar`, `reminders`, `reverse-geocode`, `map`, `fetch`, `play-sound`, `run`
 
@@ -158,25 +161,28 @@ Global flags: `--udid <UDID>`, `--json` (machine-readable JSON envelope on stdou
 ## 7. Terminal UI Frontend (`apps/litunes-tui`, binary `litunes-tui`)
 
 - **5-Tab Interactive Ratatui Workspace**: `0. Home`, `1. Media`, `2. Service`, `3. IPA / Apps`, `4. iCloud`.
-- **Multi-Device Switcher**: `F2` modal to switch active USB/Wi-Fi device live.
+- **Multi-Device & Direct Wi-Fi Sync (`litunes-core/src/wifi.rs`)**:
+  - `F2` modal to switch active USB/Wi-Fi device live; 6-second periodic poll automatically switches USB ↔ Wi-Fi on cable plug/unplug.
+  - Pure-Rust mDNS discovery (`_apple-mobdev2._tcp` via `mdns-sd` + Linux `avahi-browse` fallback), TCP `62078` `TcpProvider` with `/var/lib/lockdown` MAC/UDID matching and `InvalidHostID` fallback, and single-session process-wide `com.apple.mobile.heartbeat`.
 - **Media Dual-Pane Manager (`media_manager.rs`)**:
-  - Local filesystem browser + device category browser, Smart Send routing with live overall progress (`SmartSendProgress`), metadata/artwork editor, bulk Camera Roll pull, `ifuse` mount/unmount.
-  - Interactive `QR Import` modal (`i` in Local pane) displaying a half-block terminal QR code.
+  - Local filesystem browser (with **1 Hz auto-refresh**, 2 s copy-settle window, path-preserving cursor, and deleted-selection pruning) + device category browser, Smart Send routing with live overall progress (`SmartSendProgress`), metadata/artwork editor, bulk Camera Roll pull, and automatic USB `ifuse` mount (`/tmp/iphone-afc`) on start with lazy-unmount (`fusermount3 -uz`) on USB disconnect/exit.
+  - **Open on PC (`o`):** Opens single or multiple selected Phone items directly with the user's default apps — zero-copy from `/tmp/iphone-afc` on USB, or RAM-first `tmpfs` session cache (`crates/litunes-core/src/openroot.rs`, `litunes-open-<pid>`, auto-cleaned on exit + crash stale sweep on startup) for Wi-Fi, EPUB books, Synced Photos (`Photos.sqlite` + WAL lookup), and App Documents. Queues multiple audio/video tracks via `.m3u` playlist and opens multiple images/docs via `gio open` / `xdg-open`.
+  - **Multi-Select Batch Delete (`x` / `Delete`):** Deletes all selected items in one batch across Books, Synced Photos, Music, Audiobooks, Movies, Podcasts, Ringtones, App Documents, and Camera Roll.
+  - Interactive offline `QR Import` modal (`i` in Local pane) displaying a half-block terminal QR code pointing directly to the local LAN HTTP server.
   - `Playlists` view & `PlaylistEdit` modal (`Shift+P` in Music, `n` / `e` / `x` in Playlists).
   - App Documents `.Trash` size display and `t` / `T` clean actions.
 - **Service, Backup, Firmware & AirPlay Manager (`service_icloud_manager.rs`)**:
   - Live `test-all`, `speedtest`, `cable`, `gallery`, `syslog`, `crashlogs`, `jailbreak-check`, `reveal-devmode`, `wifi-sync` toggle, `lockwatch`, wallpaper/icon preview, virtual GPS modal.
-  - 17-row backup menu: Messages, Contacts (with photos), Call History, Notes, Voice Memos, WhatsApp, Safari bookmarks/history/open tabs, Calendar, Health, Journal, Books highlights, plus All Categories, restore and factory reset. `needs_backup` is derived from the menu length (`1..=len-3`), so Start Backup, Restore and Factory Reset never require a prior extraction while every extract/export row does.
-  - Streaming backup & restore with `RESTORE` / `ERASE` / `UPDATE` safety confirmation modals and an `e` / `E` backup encryption toggle that surfaces the verified device/`Manifest.plist` result.
+  - 18-row backup menu: Messages, Contacts (with photos), Call History, Notes, Voice Memos, WhatsApp (with media attachments), Safari bookmarks/history/open tabs, Calendar, Health, Journal, Books highlights, **Preview Documents** (PDF/PNG/Files), plus All Categories, restore and factory reset. Auto-prompts for backup password on first category export in a session.
+  - Streaming backup & restore (USB `idevicebackup2` + Wi-Fi pure-Rust `mobilebackup2` with live `%` + `MB` progress) with `RESTORE` / `ERASE` / `UPDATE` safety confirmation modals and an `e` / `E` backup encryption toggle that surfaces the verified device/`Manifest.plist` result.
   - Live AirPlay Mirror tab (`s` start/stop, `p` switch `mpv` / `ffplay`).
-- **In-process Log Bar & Progress (`log.rs`)**:
-  - Bounded ring buffer (2000 lines) with `Debug` / `Info` / `Warn` / `Error` levels and source-tagged, timestamped lines; the first error auto-opens the full-screen view.
-  - Bottom bar shows the current progress (percentage or animated spinner, task + phase) above the latest log lines; finished progress stays visible for 1.2 s.
-  - `F12` / `Ctrl+L` opens the full log, `` ` `` toggles the bar, `f` toggles follow, `1/2/3` filter Debug/Info/Warn, `PgUp`/`PgDn` and `j`/`k` scroll, `Esc` returns. Background media, apps, backup and iCloud tasks push log + progress events through one channel (drained max 50 events per tick).
+- **Persistent Session Log, Wrapped Viewer & Clipboard Copy (`log.rs`, `report.rs`)**:
+  - Bounded ring buffer (2000 lines) mirrored to rotated private (`0600`) files in `~/.local/share/litunes/logs/` (last 30 runs), with `Debug` / `Info` / `Warn` / `Error` levels and source-tagged, timestamped lines.
+  - `F12` / `Ctrl+L` opens the pre-wrapped full-screen log viewer (`f` follow, `l` level filter, `y` copy, `c` clear, `PgUp`/`PgDn`/`j`/`k`/`Home`/`End` scroll); global `Ctrl+Y` copies the entire log to clipboard (`wl-copy` / `xclip` / `xsel`).
 - **Apps Manager (`apps_manager.rs`)**:
   - Installed apps filter, local `.ipa` browser & installer, App Store search/auth/download/install, purchased apps list.
 - **iCloud Manager (`service_icloud_manager.rs`)**:
-  - 2FA login flow, Find My locator + Play Sound + OSM map preview, iCloud Drive & Photos upload/download/Trash, Contacts / Calendar / Reminders viewer.
+  - 2FA login flow, Find My locator + Play Sound + OSM map preview, iCloud Drive & Photos open (`Enter` via `tmpfs` cache), direct download (`d` → `~/Documents/iCloud_Drive/` & `~/Documents/iCloud_Photos/`), upload (with 1 Hz local folder auto-refresh), and Trash deletion, plus Contacts / Calendar / Reminders viewer.
 
 ---
 

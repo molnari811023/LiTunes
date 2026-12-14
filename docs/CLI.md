@@ -636,9 +636,10 @@ $ printf '%s\n' "my-password" | litunes service backup-extract ~/iphone-backup/<
 
 Available categories: `all`, `messages`, `contacts`, `contacts-images`,
 `calls`, `voicememos`, `notes`, `whatsapp`, `safari-bookmarks`, `safari-history`,
-`safari-tabs`, `calendar`, `health`, `journal`, `books-annotations`.
+`safari-tabs`, `calendar`, `health`, `journal`, `books-annotations`,
+`preview-documents`.
 
-Then export readable files (VCF/CSV/JSON/TXT/ICS/HTML/MD):
+Then export readable files (VCF/CSV/JSON/TXT/ICS/HTML/MD/PDF/PNG):
 
 ```bash
 $ litunes service backup-export ./extracted ./readable
@@ -647,6 +648,7 @@ $ litunes service backup-export ./extracted ./messages -k messages
 $ litunes service backup-export ./extracted ./calls -k calls
 $ litunes service backup-export ./extracted ./notes -k notes
 $ litunes service backup-export ./extracted ./journal -k journal
+$ litunes service backup-export ./extracted ./preview -k preview-documents
 ```
 
 > Remember the encryption password. Without it an encrypted backup cannot be
@@ -1032,7 +1034,9 @@ In the repository under `scripts/`, or installed under
 | `litunes ui nav` | Print the 5-tab navigation tree |
 | `litunes device list` | List USB/Wi-Fi devices |
 | `litunes device info` | Device overview |
-| `litunes doctor` | Anonymized environment & dependency diagnostics (no device needed) |
+| `litunes doctor` | Anonymized environment, dependency & Wi-Fi diagnostics (no device needed) |
+| `litunes logs [--list\|--path\|--tail N]` | Inspect rotated persistent session logs (`~/.local/share/litunes/logs/`) |
+| `litunes report [--note TEXT] [--stdout\|--out PATH]` | Generate a privacy-redacted diagnostic bundle for GitHub issues |
 | `litunes --help` | List all modules |
 
 ### Media
