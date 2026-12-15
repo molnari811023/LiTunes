@@ -16,7 +16,7 @@ use service_icloud_manager::{
     spawn_drive_open, spawn_drive_upload, spawn_erase_device_action, spawn_icloud_load,
     spawn_icloud_sound, spawn_ipsw_download, spawn_ipsw_flash_action, spawn_ipsw_search,
     spawn_photo_delete, spawn_photo_download, spawn_photo_open, spawn_photos_upload,
-    spawn_airplay_start,
+    spawn_airplay_start, spawn_pair_action,
     spawn_reveal_devmode, spawn_service_load, spawn_speedtest_action, spawn_wifi_sync_toggle,
 };
 use apps_manager::{
@@ -2659,10 +2659,32 @@ fn handle_service_pane_key(
     }
 
     if let Some(mut modal) = app.service_mgr.danger_modal.take() {
+        if modal.required_word.is_empty() {
+            match code {
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {}
+                KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    if matches!(modal.kind, ServiceDangerKind::UnpairDevice) {
+                        log::info("service", "Unpairing device...");
+                        app.service_mgr.busy_msg = Some("Unpairing device...".into());
+                        spawn_pair_action(app.udid.clone(), true, svc_tx.clone());
+                    }
+                }
+                _ => {
+                    app.service_mgr.danger_modal = Some(modal);
+                }
+            }
+            return true;
+        }
         match code {
             KeyCode::Esc => {}
             KeyCode::Enter => {
-                if modal.typed.trim() == modal.required_word {
+                let confirmed = match modal.kind {
+                    ServiceDangerKind::UnpairDevice => {
+                        modal.typed.trim().eq_ignore_ascii_case(&modal.required_word)
+                    }
+                    _ => modal.typed.trim() == modal.required_word,
+                };
+                if confirmed {
                     match modal.kind {
                         ServiceDangerKind::RestoreBackup => {
                             app.service_mgr.busy_msg =
@@ -2677,6 +2699,11 @@ fn handle_service_pane_key(
                             app.service_mgr.busy_msg =
                                 Some("Sending factory reset (EraseDevice)...".into());
                             spawn_erase_device_action(app.udid.clone(), svc_tx.clone());
+                        }
+                        ServiceDangerKind::UnpairDevice => {
+                            log::info("service", "Unpairing device...");
+                            app.service_mgr.busy_msg = Some("Unpairing device...".into());
+                            spawn_pair_action(app.udid.clone(), true, svc_tx.clone());
                         }
                         ServiceDangerKind::IpswFlash {
                             ipsw_path,
@@ -2695,10 +2722,12 @@ fn handle_service_pane_key(
                         }
                     }
                 } else {
-                    app.status = format!(
+                    let msg = format!(
                         "Invalid confirmation word (expected: {}) — action cancelled.",
                         modal.required_word
                     );
+                    log::warn("service", &msg);
+                    app.status = msg;
                 }
             }
             KeyCode::Backspace => {
@@ -2965,6 +2994,22 @@ fn handle_service_pane_key(
                 app.service_mgr.busy_msg = Some("Refreshing service info...".into());
                 spawn_service_load(app.udid.clone(), app.sidebar_idx, svc_tx.clone());
             }
+            true
+        }
+        KeyCode::Char('p') if app.sidebar_idx == 0 => {
+            app.service_mgr.busy_msg =
+                Some("Pairing device (tap Trust on iPhone if asked)...".into());
+            spawn_pair_action(app.udid.clone(), false, svc_tx.clone());
+            true
+        }
+        KeyCode::Char('u') if app.sidebar_idx == 0 => {
+            app.service_mgr.danger_modal = Some(ServiceDangerModal {
+                kind: ServiceDangerKind::UnpairDevice,
+                warning: "Remove this computer's trust pairing record from the iPhone? (You can re-pair via USB anytime.)"
+                    .into(),
+                required_word: "",
+                typed: String::new(),
+            });
             true
         }
         KeyCode::Char('w') if app.sidebar_idx == 0 => {

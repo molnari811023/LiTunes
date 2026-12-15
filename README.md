@@ -267,7 +267,7 @@ cd LiTunes
 sudo pacman -U python-pyicloud/python-pyicloud-2026.12.0-2-any.pkg.tar.zst
 
 # 3a. Install the included prebuilt Arch package directly:
-sudo pacman -U litunes-0.1.0-10-x86_64.pkg.tar.zst
+sudo pacman -U litunes-0.1.0-11-x86_64.pkg.tar.zst
 
 # OR 3b. Build & install from PKGBUILD (clean build):
 makepkg -Csi

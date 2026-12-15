@@ -14,7 +14,8 @@ use litunes_service::{
     IpswRelease, JailbreakStatus, PairCheckReport, SpeedtestReport, TestAllReport, afc_speedtest,
     backup_encryption, capture_syslog, check_jailbreak, crashlogs,
     download_ipsw_url_cancellable, erase_device_factory_reset, export_backup_data, extract_backup, firmware_status,
-    get_wifi_connections, inspect_backup_dir, list_ipsw_firmwares, pair_check, preview_wallpaper,
+    get_wifi_connections, inspect_backup_dir, list_ipsw_firmwares, pair_check, pair_device,
+    preview_wallpaper,
     read_cable_info, read_gallery_summary, read_icon_layout, reveal_developer_mode_menu,
     run_backup_restore_streaming, run_backup_streaming, run_idevicerestore_streaming, run_test_all,
     search_ipsw_device_catalog, set_wifi_connections, start_airplay_receiver, udev_rule,
@@ -86,6 +87,7 @@ pub const BACKUP_MENU_ITEMS: [(&str, Option<&str>, Option<&str>); 18] = [
 pub enum ServiceDangerKind {
     RestoreBackup,
     EraseDevice,
+    UnpairDevice,
     IpswFlash {
         ipsw_path: PathBuf,
         erase: bool,
@@ -809,6 +811,32 @@ pub fn spawn_reveal_devmode(udid: Option<String>, tx: mpsc::UnboundedSender<Serv
     });
 }
 
+pub fn spawn_pair_action(
+    udid: Option<String>,
+    unpair: bool,
+    tx: mpsc::UnboundedSender<ServiceAsyncMsg>,
+) {
+    tokio::spawn(async move {
+        let res = pair_device(udid.as_deref(), unpair, unpair)
+            .await
+            .map(|r| {
+                if r.output.trim().is_empty() {
+                    if unpair {
+                        "Device unpaired.".to_string()
+                    } else {
+                        "Device paired.".to_string()
+                    }
+                } else {
+                    r.output.trim().to_string()
+                }
+            })
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(ServiceAsyncMsg::ActionText(res));
+        let check = pair_check(udid.as_deref()).await.map_err(|e| format!("{e:#}"));
+        let _ = tx.send(ServiceAsyncMsg::PairCheck(check));
+    });
+}
+
 pub fn spawn_ipsw_flash_action(
     udid: Option<String>,
     ipsw_path: PathBuf,
@@ -1177,6 +1205,8 @@ pub fn render_service_pane(
             Span::styled(" b/Bksp: Sidebar  ", Style::default().fg(Color::Yellow)),
             Span::styled("↑↓: Scroll  ", Style::default().fg(Color::Cyan)),
             Span::styled("r: Refresh  ", Style::default().fg(Color::Green)),
+            Span::styled("p: Pair  ", Style::default().fg(Color::Green)),
+            Span::styled("u: Unpair  ", Style::default().fg(Color::Red)),
             Span::styled("w: Wi-Fi Sync  ", Style::default().fg(Color::Cyan)),
             Span::styled("d: Reveal DevMode  ", Style::default().fg(Color::Yellow)),
             Span::styled("s: Speedtest", Style::default().fg(Color::Magenta)),
@@ -1196,11 +1226,19 @@ pub fn render_service_pane(
             height: 9,
         };
         f.render_widget(Clear, popup);
-        f.render_widget(
-            Paragraph::new(format!(
+        let body = if modal.required_word.is_empty() {
+            format!(
+                "{}\n\n[y / Enter]: Yes   |   [n / Esc]: Cancel",
+                modal.warning
+            )
+        } else {
+            format!(
                 "{}\n\nType exactly: {}   →   > {}_\n\n[Enter: Execute]    [Esc: Cancel]",
                 modal.warning, modal.required_word, modal.typed
-            ))
+            )
+        };
+        f.render_widget(
+            Paragraph::new(body)
             .wrap(Wrap { trim: false })
             .block(
                 Block::default()

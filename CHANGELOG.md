@@ -2,6 +2,11 @@
 
 All notable changes to **LiTunes** are documented in this file.
 
+## [0.1.0-11] - 2026-12-15
+
+### Added
+- **TUI Pair & Unpair (`p` / `u` in Service → Diagnostics):** Added live device pairing (`p`) and unpairing (`u`, with quick `y`/`Enter` confirmation) directly inside the TUI, automatically refreshing the pairing status afterwards.
+
 ## [0.1.0-10] - 2026-12-14
 
 ### Added & Improved
