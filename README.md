@@ -2,6 +2,8 @@
   <img src="logo_github.png" alt="LiTunes Logo" width="420" />
 </p>
 
+<h3 align="center">LiTunes – Free. Open Source. Your iPhone, your rules.</h3>
+
 # LiTunes
 
 A Rust workspace for managing iOS devices on **Linux** over USB/Wi-Fi (`usbmuxd` / `idevice`) and iCloud, featuring a Terminal UI (`litunes-tui`), a scriptable CLI (`litunes-cli`), and modular library crates ready for a future desktop GUI. *(Windows is unsupported / community-only.)*
