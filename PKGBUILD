@@ -17,7 +17,7 @@ depends=(
   'imagemagick'
   'xdg-utils'
   'python'
-  'python-pyicloud>=2026.12.0'
+  'python-pyicloud>=2026.12.3'
 )
 makedepends=(
   'rust'

@@ -165,7 +165,7 @@ You **must** use the Arch package provided in this repository under [`python-pyi
 **Option A — Install the included prebuilt Arch package:**
 
 ```bash
-sudo pacman -U python-pyicloud/python-pyicloud-2026.12.0-2-any.pkg.tar.zst
+sudo pacman -U python-pyicloud/python-pyicloud-2026.12.3-1-any.pkg.tar.zst
 ```
 
 **Option B — Build and install from [`python-pyicloud/PKGBUILD`](python-pyicloud/PKGBUILD):**
@@ -264,7 +264,7 @@ git clone https://github.com/molnari811023/LiTunes.git
 cd LiTunes
 
 # 2. Install the bundled python-pyicloud package first (not the AUR one!)
-sudo pacman -U python-pyicloud/python-pyicloud-2026.12.0-2-any.pkg.tar.zst
+sudo pacman -U python-pyicloud/python-pyicloud-2026.12.3-1-any.pkg.tar.zst
 
 # 3a. Install the included prebuilt Arch package directly:
 sudo pacman -U litunes-0.1.0-11-x86_64.pkg.tar.zst
@@ -287,7 +287,7 @@ cd LiTunes
 # 2. Install Arch Linux system dependencies (official repos + AUR) and the bundled python-pyicloud package
 sudo pacman -S --needed rust usbmuxd libimobiledevice libirecovery ifuse ffmpeg imagemagick gphoto2 xdg-utils python avahi mpv
 yay -S --needed idevicerestore ideviceinstaller ipatool-bin
-sudo pacman -U python-pyicloud/python-pyicloud-2026.12.0-2-any.pkg.tar.zst
+sudo pacman -U python-pyicloud/python-pyicloud-2026.12.3-1-any.pkg.tar.zst
 sudo systemctl enable --now usbmuxd
 
 # 3. Build all crates and apps (or run directly)
