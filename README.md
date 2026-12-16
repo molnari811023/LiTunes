@@ -2,7 +2,7 @@
   <img src="logo_github.png" alt="LiTunes Logo" width="420" />
 </p>
 
-<h3 align="center">LiTunes – Free. Open Source. Your iPhone, your rules.</h3>
+<h3 align="center">LiTunes – Free. Open Source. Your Apple Device, Your Rules.</h3>
 
 # LiTunes
 
