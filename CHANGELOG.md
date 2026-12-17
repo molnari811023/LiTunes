@@ -2,6 +2,13 @@
 
 All notable changes to **LiTunes** are documented in this file.
 
+## [0.2.1] - 2026-12-17
+
+### Fixed & Hardened
+- **`openroot.rs`:** Added `symlink_metadata` guard to the `LITUNES_OPEN_DIR` override path (matching the default tmpfs session path).
+- **`wifi.rs`:** Prune finished Wi-Fi heartbeat handles from the process registry (`retain`) and abort duplicate concurrent spawns.
+- **CI & Repo Hygiene:** Removed obsolete Python backup test job from `.github/workflows/ci.yml`, removed legacy `litunes-0.1.0-11` and `python-pyicloud/` artifacts from git.
+
 ## [0.2.0] - 2026-12-17
 
 ### Added & Changed (100% Native Rust — Zero Python, Zero AUR Required Deps)

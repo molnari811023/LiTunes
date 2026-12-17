@@ -2,7 +2,7 @@
 # Note: build from the repository root (makepkg -Cf --clean).
 
 pkgname=litunes
-pkgver=0.2.0
+pkgver=0.2.1
 pkgrel=1
 pkgdesc="Linux iOS device manager (TUI + CLI) over USB/Wi-Fi and iCloud"
 arch=('x86_64')
