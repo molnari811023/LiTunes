@@ -635,7 +635,12 @@ async fn ensure_process_wifi_heartbeat(udid: &str, provider: &TcpProvider) {
     });
 
     if let Ok(mut guard) = heartbeat_registry().lock() {
-        guard.insert(key, handle);
+        guard.retain(|_, h| !h.is_finished());
+        if guard.contains_key(&key) {
+            handle.abort();
+        } else {
+            guard.insert(key, handle);
+        }
     }
 }
 

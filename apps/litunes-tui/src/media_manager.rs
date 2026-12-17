@@ -1252,8 +1252,9 @@ fn is_av_file(path: &Path) -> bool {
 /// - If `/tmp/iphone-afc` is mounted via `ifuse` (USB), opens AFC media files directly from the
 ///   mount without copying them to disk.
 /// - Otherwise (Wi-Fi, unmounted USB, EPUB books that must be repacked, or App Documents),
-///   caches files under `/tmp/litunes-open/` for the duration of the TUI session (deleted on exit).
-/// - Multiple audio/video files: writes `/tmp/litunes-open/playlist.m3u` and opens it via `xdg-open`
+///   caches files under the RAM-first session directory (`litunes_core::openroot::session_open_dir()`,
+///   deleted on exit).
+/// - Multiple audio/video files: writes `playlist.m3u` inside the session directory and opens it via `xdg-open`
 ///   so players like Audacious/VLC queue every selected track.
 /// - Multiple images/documents: passes all paths in one `gio open` call (fallback: per-file `xdg-open`).
 pub fn spawn_open_on_pc(

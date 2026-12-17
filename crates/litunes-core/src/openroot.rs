@@ -138,7 +138,10 @@ pub fn session_open_dir() -> PathBuf {
                 && !override_dir.is_empty()
             {
                 let p = PathBuf::from(override_dir);
-                if fs::create_dir_all(&p).is_ok() {
+                let is_symlink = fs::symlink_metadata(&p)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false);
+                if !is_symlink && fs::create_dir_all(&p).is_ok() {
                     set_private_dir_perms(&p);
                     return p;
                 }

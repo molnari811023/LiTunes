@@ -2,6 +2,19 @@
 
 All notable changes to **LiTunes** are documented in this file.
 
+## [0.2.0] - 2026-12-17
+
+### Added & Changed (100% Native Rust — Zero Python, Zero AUR Required Deps)
+- **Native Rust iCloud (`icloud-rs v0.1.2`):** Replaced `python-pyicloud` and `scripts/litunes_icloud.py` with direct `icloud_rs::IcloudClient` calls (Apple SRP-6a + HSA2 WebSocket push 2FA bridge, shared private `~/.local/share/icloud-rs/sessions` store) and expanded TUI `4. iCloud` to 12 dedicated sidebar panels (Account & Storage, Find My, Drive, Photos, Mail, Notes, Contacts, Calendar, Reminders, Hide My Email, Apple Invites, Doctor & Session).
+- **Pure-Rust Backup Extractor & 14-Category Exporter (`crates/litunes-backup` + `vendor/crabapple`):** Replaced `scripts/litunes_backup.py` and `scripts/litunes_backup_export.py` with native Rust encrypted/plain backup decryption (PBKDF2-HMAC-SHA256/SHA1 + RFC 3394 AES-KW + AES-256-CBC) and all 14 offline exporters (Contacts, Messages with `attributedBody` & placeholder cleanup, Calls, Notes, Voice Memos, WhatsApp, Safari bookmarks/history/tabs, Calendar ICS/JSON/CSV, Health, Journal, Books annotations, Preview Documents).
+- **Pure-Rust `libimobiledevice` Replacement (`idevice`):** Replaced `idevicebackup2`, `idevicepair`, and `idevicesetlocation` with pure-Rust `MobileBackup2Client` (USB + Wi-Fi with `Info.plist` generation and `syncCancelRequest` handling), `LockdownClient::pair/unpair`, and `LocationSimulationService`.
+- **Embedded FUSE3 Mount (`vendor/ifuse`):** Vendored `uncor3/ifuse-rs` so USB AFC mounting works without an external `ifuse` binary (requires only `fuse3`).
+- **Built-in App Store Client (`ipatool-core`):** Replaced `ipatool-bin` (AUR) with native Rust App Store auth, search, purchases, and `.ipa` downloads.
+- **iOS Apple TV Smart Video Converter (`anything -> MP4`):** 3-tier `ffprobe`/`ffmpeg` pipeline on movie upload (instant passthrough/remux with `-tag:v hvc1`, audio-only AAC, or full H.264 `yuv420p` transcode).
+- **Pure-Rust OSM Map Tiles (`image` crate) & Linux Sysfs Recovery/DFU Detection:** Replaced `imagemagick`, `libirecovery`, `scripts/litunes_firmware.py`, and `mpv` (AirPlay now defaults to `ffplay`, bundled with `ffmpeg`).
+- **Wi-Fi Heartbeat Polish:** Skipped redundant TCP 62078 standby probes while connected over USB and cleaned finished heartbeat handles in the registry.
+- **Arch Packaging (`PKGBUILD`):** Reduced runtime dependencies to 4 base OS packages (`usbmuxd`, `fuse3`, `ffmpeg`, `xdg-utils`); removed `python`, `python-pyicloud/`, and `scripts/`.
+
 ## [0.1.0-11] - 2026-12-15
 
 ### Added
