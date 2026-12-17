@@ -57,7 +57,7 @@ pub use media_sync::{
     add_media_items_with_options, add_media_items_with_progress, remove_media_items,
 };
 pub use media_sync::{LocalAudioTagInspection, inspect_local_media_tags};
-pub use mount::{MountReport, mount_media, unmount_media};
+pub use mount::{MountReport, mount_afc_embedded, mount_media, unmount_media};
 pub use playlists::{
     PlaylistEntry, PlaylistMutationReport, PlaylistTrackEntry, create_playlist, delete_playlist,
     list_playlists, update_playlist,

@@ -299,6 +299,145 @@ pub fn inspect_local_media_tags(path: &Path) -> LocalAudioTagInspection {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VideoConvertMode {
+    Passthrough,
+    Remux { hevc_tag: bool },
+    AudioOnly { hevc_tag: bool },
+    FullTranscode,
+}
+
+fn decide_ios_video_mode(
+    ext: &str,
+    v_codec: Option<&str>,
+    pix_fmt: Option<&str>,
+    a_codec: Option<&str>,
+) -> VideoConvertMode {
+    let is_mp4_container = matches!(ext, "mp4" | "m4v");
+    let video_ok = matches!(v_codec, Some("h264" | "hevc" | "h265"))
+        && matches!(pix_fmt, None | Some("yuv420p" | "yuvj420p"));
+    let hevc_tag = matches!(v_codec, Some("hevc" | "h265"));
+    let audio_ok = matches!(a_codec, None | Some("aac"));
+
+    if is_mp4_container && video_ok && audio_ok {
+        VideoConvertMode::Passthrough
+    } else if video_ok && audio_ok {
+        VideoConvertMode::Remux { hevc_tag }
+    } else if video_ok {
+        VideoConvertMode::AudioOnly { hevc_tag }
+    } else {
+        VideoConvertMode::FullTranscode
+    }
+}
+
+fn probe_video_streams(path: &Path) -> (Option<String>, Option<String>, Option<String>) {
+    let Ok(out) = std::process::Command::new("ffprobe")
+        .args(["-v", "quiet", "-print_format", "json", "-show_streams"])
+        .arg(path)
+        .output()
+    else {
+        return (None, None, None);
+    };
+    if !out.status.success() {
+        return (None, None, None);
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+        return (None, None, None);
+    };
+    let Some(streams) = val.get("streams").and_then(|s| s.as_array()) else {
+        return (None, None, None);
+    };
+    let mut v_codec = None;
+    let mut pix_fmt = None;
+    let mut a_codec = None;
+    for s in streams {
+        match s.get("codec_type").and_then(|v| v.as_str()) {
+            Some("video") if v_codec.is_none() => {
+                v_codec = s
+                    .get("codec_name")
+                    .and_then(|v| v.as_str())
+                    .map(|c| c.to_ascii_lowercase());
+                pix_fmt = s
+                    .get("pix_fmt")
+                    .and_then(|v| v.as_str())
+                    .map(|p| p.to_ascii_lowercase());
+            }
+            Some("audio") if a_codec.is_none() => {
+                a_codec = s
+                    .get("codec_name")
+                    .and_then(|v| v.as_str())
+                    .map(|c| c.to_ascii_lowercase());
+            }
+            _ => {}
+        }
+    }
+    (v_codec, pix_fmt, a_codec)
+}
+
+fn convert_video_for_ios_apple_tv(path: &Path, ext: &str) -> Result<Option<Vec<u8>>> {
+    let (v_codec, pix_fmt, a_codec) = probe_video_streams(path);
+    let mode = decide_ios_video_mode(
+        ext,
+        v_codec.as_deref(),
+        pix_fmt.as_deref(),
+        a_codec.as_deref(),
+    );
+    if mode == VideoConvertMode::Passthrough {
+        return Ok(None);
+    }
+
+    let tmp_mp4 = std::env::temp_dir().join(format!(
+        "litunes-ios-tv-{}-{}.mp4",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+
+    let mut cmd = std::process::Command::new("ffmpeg");
+    cmd.args(["-y", "-v", "error", "-i"])
+        .arg(path)
+        .args(["-map", "0:v:0", "-map", "0:a:0?"]);
+
+    match mode {
+        VideoConvertMode::Passthrough => unreachable!(),
+        VideoConvertMode::Remux { hevc_tag } => {
+            cmd.args(["-c", "copy"]);
+            if hevc_tag {
+                cmd.args(["-tag:v", "hvc1"]);
+            }
+        }
+        VideoConvertMode::AudioOnly { hevc_tag } => {
+            cmd.args(["-c:v", "copy"]);
+            if hevc_tag {
+                cmd.args(["-tag:v", "hvc1"]);
+            }
+            cmd.args(["-c:a", "aac", "-b:a", "192k", "-ac", "2"]);
+        }
+        VideoConvertMode::FullTranscode => {
+            cmd.args([
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-profile:v", "high", "-level", "4.1",
+                "-crf", "20", "-preset", "veryfast", "-c:a", "aac", "-b:a", "192k", "-ac", "2",
+            ]);
+        }
+    }
+    cmd.args(["-movflags", "+faststart"]).arg(&tmp_mp4);
+
+    let status = cmd
+        .status()
+        .context("running ffmpeg to convert video for iOS Apple TV app")?;
+    ensure!(
+        status.success(),
+        "ffmpeg failed converting {} to iOS-compatible MP4",
+        path.display()
+    );
+    let bytes = std::fs::read(&tmp_mp4)?;
+    let _ = std::fs::remove_file(&tmp_mp4);
+    ensure!(!bytes.is_empty(), "converted MP4 output is empty");
+    Ok(Some(bytes))
+}
+
 fn prepare_media_item(
     kind: MediaKind,
     path: &Path,
@@ -366,6 +505,14 @@ fn prepare_media_item(
             .and_then(|p| p.read().ok());
         let _ = std::fs::remove_file(&tmp_m4b);
         ("m4b".to_string(), b, p2)
+    } else if kind == MediaKind::Movie {
+        if let Some(converted) = convert_video_for_ios_apple_tv(path, &ext)? {
+            ("mp4".to_string(), converted, probed)
+        } else {
+            let b = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+            ensure!(!b.is_empty(), "file {} is empty", path.display());
+            (ext, b, probed)
+        }
     } else {
         let b = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
         ensure!(!b.is_empty(), "file {} is empty", path.display());
@@ -1129,4 +1276,33 @@ pub async fn remove_media_items(
         removed_count: pids.len(),
         removed_pids: pids.to_vec(),
     })
+}
+
+#[cfg(test)]
+mod video_convert_tests {
+    use super::*;
+
+    #[test]
+    fn ios_apple_tv_video_mode_selection() {
+        assert_eq!(
+            decide_ios_video_mode("mp4", Some("h264"), Some("yuv420p"), Some("aac")),
+            VideoConvertMode::Passthrough
+        );
+        assert_eq!(
+            decide_ios_video_mode("mkv", Some("h264"), Some("yuv420p"), Some("aac")),
+            VideoConvertMode::Remux { hevc_tag: false }
+        );
+        assert_eq!(
+            decide_ios_video_mode("mkv", Some("hevc"), Some("yuv420p"), Some("ac3")),
+            VideoConvertMode::AudioOnly { hevc_tag: true }
+        );
+        assert_eq!(
+            decide_ios_video_mode("avi", Some("mpeg4"), Some("yuv420p"), Some("mp3")),
+            VideoConvertMode::FullTranscode
+        );
+        assert_eq!(
+            decide_ios_video_mode("mkv", Some("hevc"), Some("yuv420p10le"), Some("aac")),
+            VideoConvertMode::FullTranscode
+        );
+    }
 }

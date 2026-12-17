@@ -1330,7 +1330,7 @@ pub struct IcloudUiState {
     pub local_selected: BTreeSet<PathBuf>,
     local_stamp: Option<(std::time::SystemTime, usize)>,
     local_settle_until: Option<std::time::Instant>,
-    pub pim_text: Option<String>,
+    pub text_panels: std::collections::BTreeMap<usize, String>,
 }
 
 impl IcloudUiState {
@@ -1361,7 +1361,7 @@ impl IcloudUiState {
             local_selected: BTreeSet::new(),
             local_stamp: None,
             local_settle_until: None,
-            pim_text: None,
+            text_panels: std::collections::BTreeMap::new(),
         };
         st.reload_local_dir();
         st
@@ -1540,9 +1540,10 @@ impl IcloudUiState {
                 Some(s)
             }
             IcloudAsyncMsg::UploadDone(Err(e)) => Some(format!("Upload error: {e}")),
-            IcloudAsyncMsg::TextOutput { kind: _, res } => match res {
+            IcloudAsyncMsg::TextOutput { kind, res } => match res {
                 Ok(txt) => {
-                    self.pim_text = Some(txt);
+                    self.text_panels.insert(kind, txt);
+                    self.scroll = 0;
                     Some("iCloud data loaded".into())
                 }
                 Err(e) => Some(format!("iCloud error: {e}")),
@@ -1765,25 +1766,76 @@ pub fn spawn_icloud_load(sidebar_idx: usize, force_map: bool, tx: mpsc::Unbounde
                 let _ = tx.send(IcloudAsyncMsg::PhotosLoaded(res));
             });
         }
+        4 => {
+            tokio::spawn(async move {
+                let res = run_subcommand(None, "mail", &["--folder".into(), "INBOX".into()])
+                    .await
+                    .map(|o| format!("=== iCloud Mail (INBOX) ===\n\n{}", o.output))
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(IcloudAsyncMsg::TextOutput { kind: 4, res });
+            });
+        }
+        5 => {
+            tokio::spawn(async move {
+                let res = run_subcommand(None, "notes", &[])
+                    .await
+                    .map(|o| format!("=== iCloud Notes ===\n\n{}", o.output))
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(IcloudAsyncMsg::TextOutput { kind: 5, res });
+            });
+        }
+        6 => {
+            tokio::spawn(async move {
+                let res = run_subcommand(None, "contacts", &[])
+                    .await
+                    .map(|o| format!("=== iCloud Contacts ===\n\n{}", o.output))
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(IcloudAsyncMsg::TextOutput { kind: 6, res });
+            });
+        }
+        7 => {
+            tokio::spawn(async move {
+                let res = run_subcommand(None, "calendar", &["--days".into(), "30".into()])
+                    .await
+                    .map(|o| format!("=== iCloud Calendar (next 30 days) ===\n\n{}", o.output))
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(IcloudAsyncMsg::TextOutput { kind: 7, res });
+            });
+        }
+        8 => {
+            tokio::spawn(async move {
+                let res = run_subcommand(None, "reminders", &[])
+                    .await
+                    .map(|o| format!("=== iCloud Reminders ===\n\n{}", o.output))
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(IcloudAsyncMsg::TextOutput { kind: 8, res });
+            });
+        }
+        9 => {
+            tokio::spawn(async move {
+                let res = run_subcommand(None, "hidemyemail", &[])
+                    .await
+                    .map(|o| format!("=== Hide My Email Aliases ===\n\n{}", o.output))
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(IcloudAsyncMsg::TextOutput { kind: 9, res });
+            });
+        }
+        10 => {
+            tokio::spawn(async move {
+                let res = run_subcommand(None, "invites", &[])
+                    .await
+                    .map(|o| format!("=== Apple Invites ===\n\n{}", o.output))
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(IcloudAsyncMsg::TextOutput { kind: 10, res });
+            });
+        }
         _ => {
             tokio::spawn(async move {
-                let cal_args = vec!["--days".to_string(), "14".to_string()];
-                let (ct, ca, re) = tokio::join!(
-                    run_subcommand(None, "contacts", &[]),
-                    run_subcommand(None, "calendar", &cal_args),
-                    run_subcommand(None, "reminders", &[]),
-                );
-                let mut parts = Vec::new();
-                for (label, res) in [("Contacts", ct), ("Calendar", ca), ("Reminders", re)] {
-                    match res {
-                        Ok(out) => parts.push(out.output),
-                        Err(e) => parts.push(format!("{label} error: {e:#}")),
-                    }
-                }
-                let _ = tx.send(IcloudAsyncMsg::TextOutput {
-                    kind: 4,
-                    res: Ok(parts.join("\n\n")),
-                });
+                let res = run_subcommand(None, "doctor", &[])
+                    .await
+                    .map(|o| format!("=== iCloud Doctor & Session ===\n\n{}", o.output))
+                    .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(IcloudAsyncMsg::TextOutput { kind: 11, res });
             });
         }
     }
@@ -2042,7 +2094,7 @@ pub fn render_icloud_pane(f: &mut Frame, area: Rect, sidebar_idx: usize, state: 
                     st.session_dir
                 );
                 if !st.signed_in {
-                    s.push_str("\n\nTo sign in from terminal:\n  litunes icloud login\n  (or: icloud auth login)");
+                    s.push_str("\n\nTo sign in from terminal:\n  litunes icloud login\n  (or: icloud-rs -u you@icloud.com auth login)");
                 }
                 if let Some(sto) = &state.storage {
                     const GIB: f64 = 1_073_741_824.0;
@@ -2055,10 +2107,11 @@ pub fn render_icloud_pane(f: &mut Frame, area: Rect, sidebar_idx: usize, state: 
                 }
                 s
             }
-            _ => state
-                .pim_text
-                .clone()
-                .unwrap_or_else(|| "Press 'r' to fetch Contacts + Calendar + Reminders.".into()),
+            idx => state
+                .text_panels
+                .get(&idx)
+                .cloned()
+                .unwrap_or_else(|| format!("Press 'r' or Enter to load {title}.")),
         };
         f.render_widget(
             Paragraph::new(text)

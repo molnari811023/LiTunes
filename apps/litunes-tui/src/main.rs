@@ -281,11 +281,22 @@ impl AppState {
         }
     }
 
-    /// Maintain a single background Wi-Fi heartbeat supervisor per selected UDID.
+    /// Maintain a single background Wi-Fi heartbeat supervisor per selected UDID
+    /// (only when connected over Wi-Fi; skipped while connected over USB).
     fn ensure_wifi_heartbeat(&mut self) {
         let Some(udid) = self.udid.clone() else {
             return;
         };
+        let is_usb = self
+            .devices
+            .iter()
+            .any(|d| d.udid.eq_ignore_ascii_case(&udid) && d.transport == TransportKind::Usb);
+        if is_usb {
+            if let Some((_, old)) = self.wifi_hb_task.take() {
+                old.abort();
+            }
+            return;
+        }
         if let Some((cur, handle)) = &self.wifi_hb_task
             && cur.eq_ignore_ascii_case(&udid)
             && !handle.is_finished()
@@ -297,15 +308,20 @@ impl AppState {
         }
         let u = udid.clone();
         let handle = tokio::spawn(async move {
-            let mut backoff_secs = 2u64;
+            let mut backoff_secs = 5u64;
+            let mut logged_standby = false;
             loop {
                 match run_wifi_heartbeat(Some(&u)).await {
                     Ok(()) => {
-                        backoff_secs = 2;
+                        backoff_secs = 5;
+                        logged_standby = false;
                     }
                     Err(e) => {
-                        log::debug("wifi", format!("heartbeat standby ({u}): {e:#}"));
-                        backoff_secs = (backoff_secs * 2).min(30);
+                        if !logged_standby {
+                            log::debug("wifi", format!("heartbeat standby ({u}): {e:#}"));
+                            logged_standby = true;
+                        }
+                        backoff_secs = (backoff_secs * 2).min(60);
                     }
                 }
                 tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
@@ -1319,20 +1335,12 @@ fn sync_usb_afc_mount(usb_udid: Option<String>) {
                 if std::fs::create_dir_all(&afc_mount).is_err() {
                     return;
                 }
-                let status = std::process::Command::new("ifuse")
-                    .arg("-u")
-                    .arg(&udid)
-                    .arg(&afc_mount)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
-                if status.is_ok_and(|s| s.success()) {
+                if litunes_media::mount_afc_embedded(Some(&udid), &afc_mount).is_ok() {
                     AFC_MOUNTED.store(true, Ordering::SeqCst);
                     log::info(
                         "mount",
                         format!(
-                            "Mounted USB AFC at {} (zero-copy Open PC ready)",
+                            "Mounted USB AFC at {} via built-in ifuse-rs (zero-copy Open PC ready)",
                             afc_mount.display()
                         ),
                     );

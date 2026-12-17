@@ -2,22 +2,17 @@
 # Note: build from the repository root (makepkg -Cf --clean).
 
 pkgname=litunes
-pkgver=0.1.0
-pkgrel=11
+pkgver=0.2.0
+pkgrel=1
 pkgdesc="Linux iOS device manager (TUI + CLI) over USB/Wi-Fi and iCloud"
 arch=('x86_64')
 url="https://github.com/molnari811023/LiTunes"
 license=('GPL-3.0-or-later')
 depends=(
   'usbmuxd'
-  'libimobiledevice'
-  'libirecovery'
-  'ifuse'
+  'fuse3'
   'ffmpeg'
-  'imagemagick'
   'xdg-utils'
-  'python'
-  'python-pyicloud>=2026.12.3'
 )
 makedepends=(
   'rust'
@@ -25,11 +20,8 @@ makedepends=(
 )
 optdepends=(
   'avahi: mDNS advertisement for AirPlay Screen Mirroring (fallback built-in)'
-  'mpv: Recommended low-latency player for AirPlay Screen Mirroring'
   'gphoto2: Camera Roll (/DCIM) fallback import'
   'idevicerestore: iOS IPSW firmware update and clean restore (AUR)'
-  'ideviceinstaller: Companion CLI for .ipa management (AUR)'
-  'ipatool-bin: App Store search and .ipa download (AUR)'
 )
 install=litunes.install
 provides=('litunes' 'litunes-tui')
@@ -53,9 +45,6 @@ package() {
 
   install -Dm755 "${srcdir}/target/release/litunes-tui" "${pkgdir}/usr/bin/litunes-tui"
   install -Dm755 "${srcdir}/target/release/litunes" "${pkgdir}/usr/bin/litunes"
-
-  install -d "${pkgdir}/usr/share/litunes/scripts"
-  install -Dm755 scripts/litunes_*.py "${pkgdir}/usr/share/litunes/scripts/"
 
   install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
   install -Dm644 feature_list.md "${pkgdir}/usr/share/doc/${pkgname}/feature_list.md"

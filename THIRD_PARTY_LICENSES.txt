@@ -28,3 +28,19 @@ THIRD-PARTY LICENSES AND ATTRIBUTIONS
 
 2. idevice (https://github.com/jkcoxson/idevice)
    Licensed under the MIT License.
+
+3. ifuse-rs (https://github.com/uncor3/ifuse-rs)
+   Vendored in `vendor/ifuse` for built-in FUSE3 mounting over AFC.
+   Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).
+
+4. crabapple (https://github.com/ReagentX/crabapple)
+   Vendored in `vendor/crabapple` for encrypted iOS backup decryption.
+   Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).
+
+5. ipatool-rs / ipatool-core (https://github.com/Kosthi/ipatool-rs)
+   Used for native App Store authentication, search, and IPA downloads.
+   Licensed under the MIT License.
+
+6. icloud-rs (https://github.com/molnari811023/icloud-rs)
+   Native Rust iCloud client library.
+   Licensed under the GNU General Public License v3.0 or later (GPL-3.0-or-later).

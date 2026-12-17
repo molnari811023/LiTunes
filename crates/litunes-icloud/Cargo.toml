@@ -6,7 +6,11 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+chrono = "0.4"
+icloud-rs = { git = "https://github.com/molnari811023/icloud-rs.git", tag = "v0.1.2" }
+image = { version = "0.25", default-features = false, features = ["png"] }
 reqwest.workspace = true
+rpassword = "7"
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

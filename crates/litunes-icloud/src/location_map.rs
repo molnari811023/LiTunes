@@ -5,7 +5,6 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 use std::path::Path;
-use std::process::Command;
 use std::time::Duration;
 
 const USER_AGENT: &str = "LiTunes/0.1 (https://github.com/molnari811023/LiTunes)";
@@ -199,121 +198,92 @@ pub fn lat_lon_to_tile_pixel(lat: f64, lon: f64, zoom: u8) -> (i32, i32, i32, i3
     (cx, cy, px, py)
 }
 
-fn find_magick_bin() -> Result<&'static str> {
-    for bin in ["magick", "convert"] {
-        if Command::new(bin).arg("-version").output().is_ok() {
-            return Ok(bin);
+fn blend_pixel(dst: &mut image::Rgba<u8>, src: [u8; 4]) {
+    let sa = src[3] as f32 / 255.0;
+    let da = 1.0 - sa;
+    dst[0] = (src[0] as f32 * sa + dst[0] as f32 * da).round().clamp(0.0, 255.0) as u8;
+    dst[1] = (src[1] as f32 * sa + dst[1] as f32 * da).round().clamp(0.0, 255.0) as u8;
+    dst[2] = (src[2] as f32 * sa + dst[2] as f32 * da).round().clamp(0.0, 255.0) as u8;
+    dst[3] = 255;
+}
+
+fn draw_findmy_marker(img: &mut image::RgbaImage) {
+    let cx = 256.0f32;
+    let cy = 256.0f32;
+    let (w, h) = img.dimensions();
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x as f32 - cx;
+            let dy = y as f32 - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let px = img.get_pixel_mut(x, y);
+            if dist <= 7.0 {
+                *px = image::Rgba([0x21, 0x96, 0xf3, 255]);
+            } else if dist <= 10.0 {
+                *px = image::Rgba([255, 255, 255, 255]);
+            } else if (dist - 36.0).abs() <= 1.2 {
+                blend_pixel(px, [0x21, 0x96, 0xf3, 115]);
+            } else if dist < 36.0 {
+                blend_pixel(px, [0x21, 0x96, 0xf3, 41]);
+            }
         }
     }
-    anyhow::bail!("ImageMagick (`magick` or `convert`) is required to compose the Find My map PNG")
 }
 
 /// Downloads a 3x3 grid of OpenStreetMap tiles around `(lat, lon)` at `zoom`, stitches & crops
-/// 512x512 centered on the device, and draws the Find My blue dot + accuracy halo.
+/// 512x512 centered on the device in pure Rust (`image` crate, zero ImageMagick / temp files),
+/// and draws the Find My blue dot + accuracy halo.
 pub async fn build_iphone_map(
     lat: f64,
     lon: f64,
     zoom: u8,
     out_png: &Path,
 ) -> Result<MapBuildResult> {
-    let magick = find_magick_bin()?;
     let (cx, cy, px, py) = lat_lon_to_tile_pixel(lat, lon, zoom);
 
-    if let Some(parent) = out_png.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("Failed to create output dir {}", parent.display()))?;
-        }
+    if let Some(parent) = out_png.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create output dir {}", parent.display()))?;
     }
-
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "litunes_osm_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&tmp_dir)
-        .with_context(|| format!("Failed to create temp tile dir {}", tmp_dir.display()))?;
 
     let client = build_http_client()?;
     let max_tile = (1_i32 << zoom) - 1;
-    let mut tile_paths = Vec::with_capacity(9);
+    let mut grid = image::RgbaImage::from_pixel(768, 768, image::Rgba([0x1e, 0x22, 0x2a, 255]));
     let mut failed_tiles = 0usize;
 
     for dy in [-1, 0, 1] {
         for dx in [-1, 0, 1] {
             let tx = (cx + dx).clamp(0, max_tile);
             let ty = (cy + dy).clamp(0, max_tile);
-            let idx = (dy + 1) * 3 + (dx + 1);
-            let tile_path = tmp_dir.join(format!("tile_{idx}.png"));
             let url = format!("https://tile.openstreetmap.org/{zoom}/{tx}/{ty}.png");
 
-            let downloaded = match client.get(&url).send().await {
+            let tile_img = match client.get(&url).send().await {
                 Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-                    Ok(bytes) if bytes.len() > 100 => std::fs::write(&tile_path, &bytes).is_ok(),
-                    _ => false,
+                    Ok(bytes) if bytes.len() > 100 => image::load_from_memory(&bytes).ok(),
+                    _ => None,
                 },
-                _ => false,
+                _ => None,
             };
 
-            if !downloaded {
+            if let Some(img) = tile_img {
+                let ox = ((dx + 1) * 256) as i64;
+                let oy = ((dy + 1) * 256) as i64;
+                image::imageops::overlay(&mut grid, &img.to_rgba8(), ox, oy);
+            } else {
                 failed_tiles += 1;
-                let status = Command::new(magick)
-                    .args(["-size", "256x256", "xc:#1e222a"])
-                    .arg(&tile_path)
-                    .status()
-                    .context("Failed to generate fallback map tile with ImageMagick")?;
-                if !status.success() {
-                    let _ = std::fs::remove_dir_all(&tmp_dir);
-                    anyhow::bail!("ImageMagick failed generating fallback tile");
-                }
             }
-            tile_paths.push(tile_path);
         }
     }
 
-    let grid_path = tmp_dir.join("grid.png");
-    let mut stitch_cmd = Command::new(magick);
-    // Stitch 3 rows horizontally, then vertically into a 768x768 grid
-    for row in 0..3 {
-        stitch_cmd.arg("(");
-        for col in 0..3 {
-            stitch_cmd.arg(&tile_paths[row * 3 + col]);
-        }
-        stitch_cmd.arg("+append");
-        stitch_cmd.arg(")");
-    }
-    stitch_cmd.arg("-append").arg(&grid_path);
-
-    let stitch_status = stitch_cmd
-        .status()
-        .context("Failed to invoke ImageMagick to stitch OSM tiles")?;
-    if !stitch_status.success() {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        anyhow::bail!("ImageMagick failed stitching 3x3 OSM tile grid");
-    }
-
-    let crop_x = (px).clamp(0, 256);
-    let crop_y = (py).clamp(0, 256);
-    let crop_geom = format!("512x512+{crop_x}+{crop_y}");
-
-    let draw_status = Command::new(magick)
-        .arg(&grid_path)
-        .args(["-crop", &crop_geom, "+repage"])
-        .args(["-fill", "rgba(33,150,243,0.16)", "-stroke", "rgba(33,150,243,0.45)", "-strokewidth", "1.5", "-draw", "circle 256,256 256,220"])
-        .args(["-fill", "#ffffff", "-stroke", "none", "-draw", "circle 256,256 256,246"])
-        .args(["-fill", "#2196f3", "-stroke", "none", "-draw", "circle 256,256 256,249"])
-        .arg(out_png)
-        .status()
-        .context("Failed to crop and annotate Find My map PNG")?;
-
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-
-    if !draw_status.success() {
-        anyhow::bail!("ImageMagick failed cropping/annotating Find My map PNG");
-    }
+    let crop_x = px.clamp(0, 256) as u32;
+    let crop_y = py.clamp(0, 256) as u32;
+    let mut cropped = image::imageops::crop_imm(&grid, crop_x, crop_y, 512, 512).to_image();
+    draw_findmy_marker(&mut cropped);
+    cropped
+        .save(out_png)
+        .with_context(|| format!("Failed to save Find My map PNG to {}", out_png.display()))?;
 
     Ok(MapBuildResult {
         lat,

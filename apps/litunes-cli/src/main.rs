@@ -187,7 +187,7 @@ enum MediaCommand {
         #[command(subcommand)]
         action: AppDocsCommand,
     },
-    /// Mount all playable & browsable iPhone media (Music, Audiobooks, Podcasts, Movies, Ringtones, Books, Camera, SyncedPhotos) via ifuse, or export with embedded cover art. Voice Memos are backup-only: use `service backup-extract -c voicememos`.
+    /// Mount all playable & browsable iPhone media (Music, Audiobooks, Podcasts, Movies, Ringtones, Books, Camera, SyncedPhotos) via built-in FUSE3 (ifuse), or export with embedded cover art. Voice Memos are backup-only: use `service backup-extract -c voicememos`.
     Mount {
         #[arg(long, default_value = "/tmp/iphone-afc")]
         afc_mount: std::path::PathBuf,
@@ -450,7 +450,7 @@ enum ServiceCommand {
     },
     /// Run all safe read-only device checks.
     TestAll,
-    /// Run incremental or full idevicebackup2 backup.
+    /// Run incremental or full pure-Rust iOS backup (USB or Wi-Fi).
     Backup {
         dir: std::path::PathBuf,
         #[arg(long)]
@@ -523,7 +523,7 @@ enum ServiceCommand {
     UdevRule,
     /// Discover Wi-Fi (Network) paired Apple devices.
     Network,
-    /// Start AirPlay Screen Mirroring receiver (pipes video to mpv or ffplay).
+    /// Start AirPlay Screen Mirroring receiver (pipes video to ffplay).
     Airplay {
         /// Advertised AirPlay receiver name.
         #[arg(long, default_value = "LiTunes-AirPlay")]
@@ -593,7 +593,7 @@ enum AppsCommand {
         #[arg(long, default_value_t = 15)]
         limit: usize,
     },
-    /// Check ipatool App Store authentication info.
+    /// Check App Store authentication info (built-in ipatool-core).
     StoreAuthInfo,
     /// Authenticate with Apple App Store via ipatool.
     StoreAuthLogin {
@@ -747,7 +747,7 @@ enum IcloudCommand {
         #[arg(long)]
         yes: bool,
     },
-    /// Run an iCloud action (storage, devices, drive-ls, photos, contacts, calendar, reminders, ...).
+    /// Run an iCloud action (storage, devices, drive-ls, photos, mail, notes, contacts, calendar, reminders, hidemyemail, invites, doctor).
     Run {
         #[arg(long)]
         apple_id: Option<String>,
@@ -1046,35 +1046,14 @@ async fn run_doctor() -> DoctorReport {
         .map(|v| v.len())
         .unwrap_or(0);
 
-    let py_bin = if cfg!(windows) { "python" } else { "python3" };
-    let pyicloud_version = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        tokio::process::Command::new(py_bin)
-            .args([
-                "-c",
-                "import importlib.metadata; print(importlib.metadata.version('pyicloud'))",
-            ])
-            .stdin(std::process::Stdio::null())
-            .output(),
-    )
-    .await
-    .ok()
-    .and_then(|r| r.ok())
-    .filter(|o| o.status.success())
-    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-    .filter(|s| !s.is_empty());
+    let pyicloud_version = Some("built-in (icloud-rs)".to_string());
 
     let tool_specs = [
-        ("ideviceinfo", "--version"),
-        ("idevicebackup2", "--version"),
-        ("idevicerestore", "--version"),
-        ("ifuse", "--version"),
         ("ffmpeg", "-version"),
-        ("magick", "-version"),
-        ("mpv", "--version"),
+        ("ffplay", "-version"),
+        ("xdg-open", "--version"),
         ("gphoto2", "--version"),
-        ("ipatool", "--version"),
-        ("python3", "--version"),
+        ("idevicerestore", "--version"),
     ];
     let mut tools = Vec::with_capacity(tool_specs.len());
     for (name, flag) in tool_specs {

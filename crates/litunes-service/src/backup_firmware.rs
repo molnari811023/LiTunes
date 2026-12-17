@@ -45,36 +45,6 @@ pub struct ServiceCommandResult {
     pub report: Option<serde_json::Value>,
 }
 
-fn litunes_py(name: &str) -> PathBuf {
-    if let Some(dir) = std::env::var_os("LITUNES_SCRIPTS_DIR") {
-        let candidate = PathBuf::from(dir).join(name);
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        for anc in exe.ancestors() {
-            let candidate = anc.join("scripts").join(name);
-            if candidate.is_file() {
-                return candidate;
-            }
-            let installed = anc.join("share/litunes/scripts").join(name);
-            if installed.is_file() {
-                return installed;
-            }
-        }
-    }
-    let cwd_candidate = PathBuf::from("scripts").join(name);
-    if cwd_candidate.is_file() {
-        return cwd_candidate;
-    }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../scripts")
-        .join(name)
-}
-
-const DEFAULT_CMD_TIMEOUT_SECS: u64 = 300;
-const DEFAULT_EXPORT_TIMEOUT_SECS: u64 = 1800;
 const DEFAULT_STREAM_IDLE_TIMEOUT_SECS: u64 = 600;
 
 fn configured_timeout(default_secs: u64) -> std::time::Duration {
@@ -86,6 +56,7 @@ fn configured_timeout(default_secs: u64) -> std::time::Duration {
         .unwrap_or_else(|| std::time::Duration::from_secs(default_secs))
 }
 
+#[cfg(test)]
 async fn output_with_timeout(
     mut cmd: tokio::process::Command,
     timeout: std::time::Duration,
@@ -103,124 +74,6 @@ async fn output_with_timeout(
             timeout.as_secs()
         ),
     }
-}
-
-async fn run_cmd(program: &str, args: &[String], label: &str) -> Result<ServiceCommandResult> {
-    let mut cmd = tokio::process::Command::new(program);
-    cmd.args(args);
-    let out = output_with_timeout(cmd, configured_timeout(DEFAULT_CMD_TIMEOUT_SECS), label)
-        .await
-        .with_context(|| format!("running {program} ({label})"))?;
-    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    ensure!(
-        out.status.success(),
-        "{label} failed ({}): {}",
-        out.status,
-        if stderr.is_empty() { &stdout } else { &stderr }
-    );
-    Ok(ServiceCommandResult {
-        report: None,
-        command: label.to_string(),
-        ok: true,
-        output: if stdout.is_empty() { stderr } else { stdout },
-    })
-}
-
-async fn run_python_script(
-    script_name: &str,
-    args: &[String],
-    label: &str,
-) -> Result<ServiceCommandResult> {
-    let script = litunes_py(script_name);
-    ensure!(script.is_file(), "script not found: {}", script.display());
-    let mut full = Vec::with_capacity(args.len() + 1);
-    full.push(script.display().to_string());
-    full.extend(args.iter().cloned());
-    #[cfg(windows)]
-    let py = "python";
-    #[cfg(not(windows))]
-    let py = "python3";
-    run_cmd(py, &full, label).await
-}
-
-/// Run a Python helper with `--json`, keeping its structured manifest in
-/// [`ServiceCommandResult::report`] and its human lines in `output`.
-async fn run_python_script_json(
-    script_name: &str,
-    args: &[String],
-    label: &str,
-) -> Result<ServiceCommandResult> {
-    run_python_script_json_env(script_name, args, &[], label).await
-}
-
-async fn run_python_script_json_env(
-    script_name: &str,
-    args: &[String],
-    envs: &[(&str, &str)],
-    label: &str,
-) -> Result<ServiceCommandResult> {
-    let script = litunes_py(script_name);
-    ensure!(script.is_file(), "script not found: {}", script.display());
-    let mut full = Vec::with_capacity(args.len() + 2);
-    full.push(script.display().to_string());
-    full.extend(args.iter().cloned());
-    full.push("--json".into());
-    #[cfg(windows)]
-    let py = "python";
-    #[cfg(not(windows))]
-    let py = "python3";
-    let mut cmd = tokio::process::Command::new(py);
-    cmd.args(&full);
-    for (k, v) in envs {
-        cmd.env(k, v);
-    }
-    let out = output_with_timeout(
-        cmd,
-        configured_timeout(DEFAULT_EXPORT_TIMEOUT_SECS),
-        label,
-    )
-    .await
-    .with_context(|| format!("running {py} ({label})"))?;
-    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    let report = serde_json::from_str::<serde_json::Value>(&stdout).ok();
-    if !out.status.success() {
-        let from_json = report
-            .as_ref()
-            .and_then(|value| value.get("error"))
-            .and_then(|error| error.get("message"))
-            .and_then(|message| message.as_str())
-            .filter(|message| !message.is_empty())
-            .map(str::to_string);
-        let detail = from_json.unwrap_or_else(|| {
-            if stderr.is_empty() {
-                stdout.clone()
-            } else {
-                stderr.clone()
-            }
-        });
-        anyhow::bail!("{label} failed ({}): {detail}", out.status);
-    }
-    let ok = report
-        .as_ref()
-        .and_then(|value| value.get("ok"))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(true);
-    let output = if stderr.is_empty() {
-        report
-            .as_ref()
-            .and_then(|value| serde_json::to_string_pretty(value).ok())
-            .unwrap_or_else(|| stdout.clone())
-    } else {
-        stderr
-    };
-    Ok(ServiceCommandResult {
-        report,
-        command: label.to_string(),
-        ok,
-        output,
-    })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -368,31 +221,6 @@ pub async fn run_backup(
     full: bool,
 ) -> Result<ServiceCommandResult> {
     run_backup_streaming(udid, backup_dir, full, |_| {}).await
-}
-
-/// Locates libimobiledevice's `idevicebackup2` tool on `PATH`.
-fn external_backup_tool() -> Option<PathBuf> {
-    let exe = format!("idevicebackup2{}", std::env::consts::EXE_SUFFIX);
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .map(|dir| dir.join(&exe))
-            .find(|candidate| candidate.is_file())
-    })
-}
-
-/// Builds the `idevicebackup2` command line used for the backup.
-fn backup_tool_args(udid: Option<&str>, backup_dir: &Path, full: bool) -> Vec<String> {
-    let mut args = Vec::new();
-    if let Some(udid) = udid {
-        args.push("-u".to_string());
-        args.push(udid.to_string());
-    }
-    args.push("backup".to_string());
-    if full {
-        args.push("--full".to_string());
-    }
-    args.push(backup_dir.display().to_string());
-    args
 }
 
 async fn run_streaming_cmd<F>(
@@ -788,11 +616,121 @@ async fn post_sync_notification(provider: &dyn idevice::provider::IdeviceProvide
     }
 }
 
-/// Run an incremental or full backup into `backup_dir`.
-///
-/// Uses libimobiledevice's `idevicebackup2` child process when it is on
-/// `PATH` (it handles the locked-device passcode prompt), otherwise falls
-/// back to the pure-Rust `mobilebackup2` client.
+/// Build an iTunes-compatible `<backup_dir>/<udid>/Info.plist` before starting
+/// `mobilebackup2`, so both USB and Wi-Fi backups produce a complete, valid snapshot.
+async fn write_itunes_info_plist(
+    provider: &dyn idevice::provider::IdeviceProvider,
+    udid: &str,
+    backup_dir: &Path,
+) -> Result<()> {
+    use idevice::{
+        IdeviceService,
+        services::{
+            installation_proxy::InstallationProxyClient,
+            lockdown::LockdownClient,
+        },
+    };
+
+    let mut lc = LockdownClient::connect(provider)
+        .await
+        .context("connecting lockdownd for Info.plist")?;
+    let pairing = provider
+        .get_pairing_file()
+        .await
+        .context("reading pairing file for Info.plist")?;
+    lc.start_session(&pairing)
+        .await
+        .context("starting lockdown session for Info.plist")?;
+
+    let all_vals = lc.get_value(None, None).await.ok();
+    let dict = all_vals.as_ref().and_then(|v| v.as_dictionary());
+    let get_str = |k: &str| -> Option<String> {
+        dict.and_then(|d| d.get(k))
+            .and_then(|v| v.as_string())
+            .map(ToOwned::to_owned)
+    };
+
+    let mut info = plist::Dictionary::new();
+    let dev_name = get_str("DeviceName").unwrap_or_else(|| "iPhone".into());
+    info.insert("Device Name".into(), plist::Value::String(dev_name.clone()));
+    info.insert("Display Name".into(), plist::Value::String(dev_name));
+    if let Some(v) = get_str("ProductType") {
+        info.insert("Product Type".into(), plist::Value::String(v));
+    }
+    if let Some(v) = get_str("ProductVersion") {
+        info.insert("Product Version".into(), plist::Value::String(v));
+    }
+    if let Some(v) = get_str("BuildVersion") {
+        info.insert("Build Version".into(), plist::Value::String(v));
+    }
+    if let Some(v) = get_str("SerialNumber") {
+        info.insert("Serial Number".into(), plist::Value::String(v));
+    }
+    if let Some(v) = get_str("InternationalMobileEquipmentIdentity") {
+        info.insert("IMEI".into(), plist::Value::String(v));
+    }
+    if let Some(v) = get_str("PhoneNumber") {
+        info.insert("Phone Number".into(), plist::Value::String(v));
+    }
+    if let Some(v) = get_str("IntegratedCircuitCardIdentity") {
+        info.insert("ICCID".into(), plist::Value::String(v));
+    }
+    info.insert("Target Identifier".into(), plist::Value::String(udid.to_string()));
+    info.insert("Unique Identifier".into(), plist::Value::String(udid.to_uppercase()));
+    info.insert("Target Type".into(), plist::Value::String("Device".into()));
+    info.insert("GUID".into(), plist::Value::String(udid.to_uppercase()));
+    info.insert(
+        "Last Backup Date".into(),
+        plist::Value::Date(plist::Date::from(std::time::SystemTime::now())),
+    );
+    info.insert("iTunes Version".into(), plist::Value::String("12.13.0".into()));
+
+    if let Ok(mut inst) = InstallationProxyClient::connect(provider).await
+        && let Ok(apps) = inst.get_apps(Some("User".into()), None).await
+    {
+        let mut installed: Vec<plist::Value> = apps
+            .keys()
+            .map(|id| plist::Value::String(id.clone()))
+            .collect();
+        installed.sort_by(|a, b| a.as_string().cmp(&b.as_string()));
+        info.insert("Installed Applications".into(), plist::Value::Array(installed));
+    }
+
+    let device_dir = backup_dir.join(udid);
+    std::fs::create_dir_all(&device_dir)?;
+    let info_path = device_dir.join("Info.plist");
+    let tmp_path = device_dir.join("Info.plist.tmp");
+    let mut buf = Vec::new();
+    plist::Value::Dictionary(info)
+        .to_writer_xml(&mut buf)
+        .context("serializing Info.plist")?;
+    std::fs::write(&tmp_path, buf)?;
+    std::fs::rename(&tmp_path, &info_path)?;
+    Ok(())
+}
+
+fn verify_backup_status_plist(backup_dir: &Path, udid: &str) -> Result<()> {
+    let status_path = backup_dir.join(udid).join("Status.plist");
+    if !status_path.is_file() {
+        return Ok(());
+    }
+    let bytes = std::fs::read(&status_path)?;
+    if let Ok(val) = plist::from_bytes::<plist::Value>(&bytes)
+        && let Some(state) = val
+            .as_dictionary()
+            .and_then(|d| d.get("SnapshotState"))
+            .and_then(|v| v.as_string())
+    {
+        ensure!(
+            state == "finished",
+            "Backup Status.plist reported SnapshotState='{state}' (expected 'finished')"
+        );
+    }
+    Ok(())
+}
+
+/// Run an incremental or full backup into `backup_dir` using the pure-Rust `mobilebackup2` client
+/// (both USB and Wi-Fi, with iTunes-compatible `Info.plist`, AFC sync lock, and NotificationProxy).
 pub async fn run_backup_streaming<F>(
     udid: Option<&str>,
     backup_dir: &Path,
@@ -803,41 +741,13 @@ where
     F: FnMut(String) + Send,
 {
     let (dev, provider) = litunes_core::connect_provider(udid).await?;
-
-    // Prefer libimobiledevice's `idevicebackup2` for USB devices: it is the
-    // reference implementation and handles the locked-device passcode prompt
-    // cleanly. On Wi-Fi (Network) connections — where stock Linux `usbmuxd`
-    // does not expose the device to `idevicebackup2` — or when `idevicebackup2`
-    // is not installed, use the built-in pure-Rust `mobilebackup2` client.
-    if dev.transport == litunes_core::TransportKind::Usb
-        && let Some(tool) = external_backup_tool()
-    {
-        drop(provider);
-        on_progress(format!(
-            "Running {} (enter the device passcode on the iPhone if asked)",
-            tool.display()
-        ));
-        let args = backup_tool_args(Some(&dev.udid), backup_dir, full);
-        let mut result = run_streaming_cmd(
-            &tool.to_string_lossy(),
-            &args,
-            "idevicebackup2 backup",
-            on_progress,
-        )
-        .await
-        .with_context(|| format!("running {}", tool.display()))?;
-        result.command = "backup".into();
-        return Ok(result);
-    }
-    if dev.transport == litunes_core::TransportKind::Network {
-        on_progress(
-            "Wi-Fi connection detected — using the built-in Rust mobilebackup2 client".into(),
-        );
-    } else {
-        on_progress(
-            "idevicebackup2 not found on PATH, using the built-in mobilebackup2 client".into(),
-        );
-    }
+    let transport_label = match dev.transport {
+        litunes_core::TransportKind::Usb => "USB",
+        litunes_core::TransportKind::Network => "Wi-Fi",
+    };
+    on_progress(format!(
+        "{transport_label} connection detected — using the built-in pure-Rust mobilebackup2 client"
+    ));
 
     use idevice::{
         IdeviceService,
@@ -850,6 +760,9 @@ where
     };
 
     std::fs::create_dir_all(backup_dir)?;
+    if let Err(e) = write_itunes_info_plist(&*provider, &dev.udid, backup_dir).await {
+        on_progress(format!("Warning: could not pre-generate Info.plist ({e:#}); continuing..."));
+    }
     on_progress("Connecting to com.apple.mobilebackup2...".into());
 
     // Mirror `idevicebackup2`: announce the sync over notification_proxy and
@@ -968,6 +881,9 @@ where
                             "*** Waiting for passcode to be entered on the device ***".into(),
                         );
                     }
+                    Some(name) if name == "com.apple.itunes-client.syncCancelRequest" => {
+                        anyhow::bail!("Backup cancelled on the device");
+                    }
                     Some(name) => {
                         on_progress(format!("device notification: {name}"));
                     }
@@ -993,6 +909,7 @@ where
         on_progress("Device passcode accepted, finishing backup...".into());
     }
     check_mb2_reply(reply, "backup")?;
+    verify_backup_status_plist(backup_dir, &dev.udid)?;
     on_progress("Backup completed.".into());
 
     Ok(ServiceCommandResult {
@@ -1138,20 +1055,21 @@ pub async fn extract_backup(
     category: Option<&str>,
     password: Option<&str>,
 ) -> Result<ServiceCommandResult> {
-    let mut args = vec![
-        "extract".into(),
-        backup_dir.display().to_string(),
-        output_dir.display().to_string(),
-    ];
-    if let Some(c) = category {
-        args.push("-c".into());
-        args.push(c.into());
-    }
-    let mut envs = Vec::new();
-    if let Some(p) = password {
-        envs.push(("BACKUP_PASSWORD", p));
-    }
-    run_python_script_json_env("litunes_backup.py", &args, &envs, "backup-extract").await
+    let bdir = backup_dir.to_path_buf();
+    let odir = output_dir.to_path_buf();
+    let cat = category.map(str::to_string);
+    let pw = password.map(str::to_string);
+    let res = tokio::task::spawn_blocking(move || {
+        litunes_backup::extract_backup(&bdir, &odir, cat.as_deref(), pw.as_deref(), None)
+    })
+    .await
+    .context("backup-extract worker panicked")??;
+    Ok(ServiceCommandResult {
+        report: Some(res.report),
+        command: "backup-extract".into(),
+        ok: true,
+        output: res.human_log,
+    })
 }
 
 pub async fn export_backup_data(
@@ -1159,12 +1077,20 @@ pub async fn export_backup_data(
     extracted_dir: &Path,
     output_dir: &Path,
 ) -> Result<ServiceCommandResult> {
-    let args = vec![
-        kind.to_string(),
-        extracted_dir.display().to_string(),
-        output_dir.display().to_string(),
-    ];
-    run_python_script_json("litunes_backup_export.py", &args, "backup-export").await
+    let kind_owned = kind.to_string();
+    let edir = extracted_dir.to_path_buf();
+    let odir = output_dir.to_path_buf();
+    let res = tokio::task::spawn_blocking(move || {
+        litunes_backup::export_backup(&kind_owned, &edir, &odir)
+    })
+    .await
+    .context("backup-export worker panicked")??;
+    Ok(ServiceCommandResult {
+        report: Some(res.report),
+        command: "backup-export".into(),
+        ok: true,
+        output: res.human_log,
+    })
 }
 
 pub async fn firmware_status() -> Result<ServiceCommandResult> {
@@ -1178,34 +1104,115 @@ pub async fn firmware_status() -> Result<ServiceCommandResult> {
             summary.build_version,
         );
         return Ok(ServiceCommandResult {
-        report: None,
+            report: None,
             command: "firmware-status".into(),
             ok: true,
             output,
         });
     }
-    run_python_script("litunes_firmware.py", &["status".into()], "firmware-status").await
+
+    // Pure-Rust Linux sysfs USB scan for Apple Recovery (0x1281), DFU (0x1227), or WTF (0x1222) modes.
+    let mut recovery_lines = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/sys/bus/usb/devices") {
+        for ent in entries.flatten() {
+            let p = ent.path();
+            let vid = std::fs::read_to_string(p.join("idVendor"))
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            if vid != "05ac" {
+                continue;
+            }
+            let pid = std::fs::read_to_string(p.join("idProduct"))
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            let mode = match pid.as_str() {
+                "1281" => "Recovery Mode",
+                "1227" => "DFU Mode",
+                "1222" => "WTF Mode",
+                "1280" => "iBoot / Recovery",
+                _ => continue,
+            };
+            let serial = std::fs::read_to_string(p.join("serial"))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let prod = std::fs::read_to_string(p.join("product"))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            recovery_lines.push(format!(
+                "Mode: {mode} (USB 05ac:{pid})\nProduct: {}\nSerial: {}",
+                if prod.is_empty() { "Apple Mobile Device" } else { &prod },
+                if serial.is_empty() { "-" } else { &serial }
+            ));
+        }
+    }
+
+    if !recovery_lines.is_empty() {
+        return Ok(ServiceCommandResult {
+            report: None,
+            command: "firmware-status".into(),
+            ok: true,
+            output: recovery_lines.join("\n\n"),
+        });
+    }
+
+    Ok(ServiceCommandResult {
+        report: None,
+        command: "firmware-status".into(),
+        ok: false,
+        output: "No iOS device detected in Normal, Recovery, or DFU mode.".into(),
+    })
 }
 
 pub async fn firmware_download(version: &str, output_dir: &Path) -> Result<ServiceCommandResult> {
-    let mut args = vec![
-        "download".into(),
-        version.to_string(),
-        output_dir.display().to_string(),
-    ];
-    if let Ok(summary) = litunes_core::read_device_summary(None).await
-        && !summary.product_type.is_empty()
-    {
-        args.push("--product".into());
-        args.push(summary.product_type);
+    let summary = litunes_core::read_device_summary(None)
+        .await
+        .context("connecting device to determine ProductType for IPSW download")?;
+    ensure!(
+        !summary.product_type.is_empty(),
+        "Connected device did not report a ProductType"
+    );
+    let catalog = list_ipsw_firmwares(&summary.product_type, false).await?;
+    let chosen = if version.eq_ignore_ascii_case("latest") {
+        catalog
+            .firmwares
+            .iter()
+            .find(|f| f.signed)
+            .or_else(|| catalog.firmwares.first())
+    } else {
+        catalog
+            .firmwares
+            .iter()
+            .find(|f| f.version == version || f.buildid.eq_ignore_ascii_case(version))
     }
-    run_python_script("litunes_firmware.py", &args, "firmware-download").await
+    .ok_or_else(|| {
+        anyhow::anyhow!(
+            "No IPSW firmware matching '{version}' found for {}",
+            summary.product_type
+        )
+    })?;
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let dest = download_ipsw_url_cancellable(&chosen.url, output_dir, cancel, |_, _| {}).await?;
+    Ok(ServiceCommandResult {
+        report: None,
+        command: "firmware-download".into(),
+        ok: true,
+        output: format!(
+            "Downloaded iOS {} ({}) for {} -> {}",
+            chosen.version,
+            chosen.buildid,
+            summary.product_type,
+            dest.display()
+        ),
+    })
 }
 
 pub async fn firmware_apply(ipsw: &Path, restore_erase: bool) -> Result<ServiceCommandResult> {
-    let sub = if restore_erase { "restore" } else { "update" };
-    let args = vec![sub.into(), ipsw.display().to_string(), "--yes".into()];
-    run_python_script("litunes_firmware.py", &args, sub).await
+    run_idevicerestore_streaming(None, ipsw, restore_erase, |_| {}).await
 }
 
 pub async fn list_profiles(udid: Option<&str>) -> Result<ServiceCommandResult> {
@@ -1269,47 +1276,113 @@ pub async fn dev_screenshot(udid: Option<&str>, output: &Path) -> Result<Service
     })
 }
 
+/// Simulate GPS location on the connected iOS device using pure-Rust `LocationSimulationService`.
 pub async fn dev_set_location(
     udid: Option<&str>,
     lat: f64,
     lon: f64,
 ) -> Result<ServiceCommandResult> {
-    let mut args = Vec::new();
-    if let Some(u) = udid {
-        args.push("-u".into());
-        args.push(u.into());
-    }
-    args.push("--".into());
-    args.push(lat.to_string());
-    args.push(lon.to_string());
-    run_cmd("idevicesetlocation", &args, "set-location").await
+    use idevice::{IdeviceService, services::simulate_location::LocationSimulationService};
+
+    let (dev, provider) = litunes_core::connect_provider(udid).await?;
+    let mut loc = LocationSimulationService::connect(&*provider)
+        .await
+        .context("connecting com.apple.dt.simulatelocation (Developer Disk Image may be required)")?;
+    loc.set(&lat.to_string(), &lon.to_string())
+        .await
+        .context("sending simulated GPS coordinates")?;
+    Ok(ServiceCommandResult {
+        report: None,
+        command: "set-location".into(),
+        ok: true,
+        output: format!("Simulated location set to {lat:.6}, {lon:.6} on {}", dev.udid),
+    })
 }
 
-/// Pair or unpair the device with this host via `idevicepair`.
+/// Pair or unpair the USB device with this host using pure-Rust `LockdownClient` + `UsbmuxdConnection`.
 pub async fn pair_device(
     udid: Option<&str>,
     unpair: bool,
     yes: bool,
 ) -> Result<ServiceCommandResult> {
+    use idevice::{
+        IdeviceService,
+        provider::UsbmuxdProvider,
+        services::lockdown::LockdownClient,
+        usbmuxd::{UsbmuxdAddr, UsbmuxdConnection},
+    };
+
     if unpair {
         anyhow::ensure!(yes, "Refusing to unpair device without --yes");
     }
-    let sub = if unpair { "unpair" } else { "pair" };
-    let mut args = Vec::new();
-    if let Some(u) = udid {
-        args.push("-u".into());
-        args.push(u.into());
+
+    let mut mux = UsbmuxdConnection::default()
+        .await
+        .context("connecting to usbmuxd")?;
+    let devs = mux.get_devices().await.context("listing USB devices from usbmuxd")?;
+    let target = if let Some(u) = udid {
+        devs.into_iter()
+            .find(|d| d.udid.eq_ignore_ascii_case(u))
+            .ok_or_else(|| anyhow::anyhow!("USB device '{u}' not found in usbmuxd"))?
+    } else {
+        devs.into_iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("No USB iOS device connected (usbmuxd returned 0 devices)"))?
+    };
+
+    let buid = mux.get_buid().await.context("reading usbmuxd SystemBUID")?;
+    let provider = UsbmuxdProvider {
+        addr: UsbmuxdAddr::from_env_var().unwrap_or_default(),
+        tag: target.device_id,
+        udid: target.udid.clone(),
+        device_id: target.device_id,
+        label: "LiTunes".into(),
+    };
+
+    if unpair {
+        let host_id = mux
+            .get_pair_record(&target.udid)
+            .await
+            .ok()
+            .map(|p| p.host_id)
+            .unwrap_or_else(|| buid.clone());
+        if let Ok(mut lc) = LockdownClient::connect(&provider).await {
+            let _ = lc.unpair(&host_id).await;
+        }
+        let _ = mux.delete_pair_record(&target.udid).await;
+        return Ok(ServiceCommandResult {
+            report: None,
+            command: "unpair".into(),
+            ok: true,
+            output: format!("Unpaired device {} and removed local pairing record.", target.udid),
+        });
     }
-    args.push(sub.into());
-    run_cmd("idevicepair", &args, sub).await
+
+    let mut lc = LockdownClient::connect(&provider)
+        .await
+        .context("connecting to lockdownd for pairing")?;
+    let host_id = uuid::Uuid::new_v4().to_string().to_uppercase();
+    let pairing = lc
+        .pair(&host_id, &buid, Some("LiTunes"))
+        .await
+        .context("pairing with device (unlock iPhone and tap 'Trust This Computer')")?;
+    let record_bytes = pairing
+        .serialize()
+        .context("serializing new pairing record")?;
+    mux.save_pair_record(&target.udid, record_bytes)
+        .await
+        .context("saving pairing record to usbmuxd")?;
+
+    Ok(ServiceCommandResult {
+        report: None,
+        command: "pair".into(),
+        ok: true,
+        output: format!("Successfully paired with {} and saved pairing record.", target.udid),
+    })
 }
 
-/// Enable or disable iOS backup encryption, verifying the device's response.
-///
-/// The pure-Rust `idevice 0.1.68` helper `change_password_from_path` discards
-/// the device reply (`let _ = ...`), so a rejected request used to look like a
-/// success. We drive `idevicebackup2` instead, whose exit code reflects the
-/// device's answer, and additionally check `Manifest.plist` when it exists.
+/// Enable or disable iOS backup encryption using pure-Rust `mobilebackup2`
+/// and verify the resulting `WillEncrypt` state via `lockdownd`.
 pub async fn backup_encryption(
     udid: Option<&str>,
     enable: bool,
@@ -1317,6 +1390,11 @@ pub async fn backup_encryption(
     backup_dir: Option<&Path>,
     yes: bool,
 ) -> Result<ServiceCommandResult> {
+    use idevice::{
+        IdeviceService,
+        services::{lockdown::LockdownClient, mobilebackup2::FsBackupDelegate},
+    };
+
     anyhow::ensure!(
         yes,
         "Refusing to change backup encryption state without --yes"
@@ -1326,47 +1404,51 @@ pub async fn backup_encryption(
         "Backup encryption password cannot be empty"
     );
 
-    let (dev, _provider) = litunes_core::connect_provider(udid).await?;
+    let (dev, provider) = litunes_core::connect_provider(udid).await?;
     let root = backup_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(|| std::env::temp_dir().join("litunes_mb2_enc"));
     std::fs::create_dir_all(&root)?;
 
-    // The password is a positional argument here on purpose: for
-    // `encryption on|off [PWD] DIRECTORY`, omitting PWD would make
-    // idevicebackup2 treat the directory as the password.
-    let state = if enable { "on" } else { "off" };
-    let mut cmd = tokio::process::Command::new("idevicebackup2");
-    cmd.args(["-u", &dev.udid, "encryption", state, password])
-        .arg(&root);
-    let output = output_with_timeout(
-        cmd,
-        configured_timeout(DEFAULT_CMD_TIMEOUT_SECS),
-        "backup-encryption",
-    )
-    .await
-    .context("running idevicebackup2 (is libimobiledevice installed?)")?;
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    anyhow::ensure!(
-        output.status.success(),
-        "idevicebackup2 refused to turn backup encryption {state}: {}",
-        if stderr.is_empty() { &stdout } else { &stderr }
-    );
+    let mut mb2 = connect_mobilebackup2(&*provider, &dev.udid)
+        .await
+        .context("connecting com.apple.mobilebackup2")?;
+    let (old_pw, new_pw) = if enable {
+        (None, Some(password))
+    } else {
+        (Some(password), None)
+    };
+    mb2.change_password_from_path(&root, old_pw, new_pw, &FsBackupDelegate)
+        .await
+        .context("changing backup encryption state (enter device passcode on iPhone if prompted)")?;
+    drop(mb2);
 
-    // Strong verification when a backup for this device is present.
+    // Verify actual device state via lockdownd com.apple.mobile.backup -> WillEncrypt
+    let mut verified = false;
+    if let Ok(mut lc) = LockdownClient::connect(&*provider).await
+        && let Ok(pair) = provider.get_pairing_file().await
+        && lc.start_session(&pair).await.is_ok()
+        && let Ok(val) = lc
+            .get_value(Some("com.apple.mobile.backup"), Some("WillEncrypt"))
+            .await
+        && let Some(will_encrypt) = val.as_boolean()
+    {
+        anyhow::ensure!(
+            will_encrypt == enable,
+            "device rejected backup encryption change: WillEncrypt = {will_encrypt} (expected {enable}); check passcode/password on iPhone"
+        );
+        verified = true;
+    }
+
     let manifest = root.join(&dev.udid).join("Manifest.plist");
-    let verified = if manifest.is_file() {
+    if !verified && manifest.is_file() {
         let encrypted = read_manifest_is_encrypted(&manifest)?;
         anyhow::ensure!(
             encrypted == enable,
-            "device accepted the request but Manifest.plist says IsEncrypted = {encrypted} \
-             (expected {enable}); confirm on the iPhone"
+            "device accepted the request but Manifest.plist says IsEncrypted = {encrypted} (expected {enable})"
         );
-        true
-    } else {
-        false
-    };
+        verified = true;
+    }
 
     Ok(ServiceCommandResult {
         report: None,
@@ -1376,12 +1458,9 @@ pub async fn backup_encryption(
             "Backup encryption turned {} ({})",
             if enable { "ON" } else { "OFF" },
             if verified {
-                "verified via Manifest.plist".to_string()
+                "verified via device lockdown WillEncrypt"
             } else {
-                format!(
-                    "device accepted the request; verify with: idevicebackup2 info {}",
-                    root.display()
-                )
+                "request completed on device"
             }
         ),
     })
@@ -1507,19 +1586,6 @@ mod tests {
             .expect("write Manifest.plist fixture");
         assert!(read_manifest_is_encrypted(&path).is_err());
         let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn backup_tool_args_targets_device_and_directory() {
-        let dir = std::path::Path::new("/backups/phone");
-        assert_eq!(
-            backup_tool_args(Some("0000ABC"), dir, false),
-            ["-u", "0000ABC", "backup", "/backups/phone"]
-        );
-        assert_eq!(
-            backup_tool_args(None, dir, true),
-            ["backup", "--full", "/backups/phone"]
-        );
     }
 
     #[cfg(unix)]

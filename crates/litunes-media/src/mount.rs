@@ -304,8 +304,67 @@ fn mount_subdir_tree(afc_subdir: &Path, out_subdir: &Path, exts: Option<&[&str]>
     count
 }
 
-/// Unmounts `afc_mount` (`fusermount3`/`fusermount`/`umount`) and removes the virtual symlink tree `out_dir`.
+#[cfg(target_os = "linux")]
+static EMBEDDED_MOUNT: std::sync::OnceLock<std::sync::Mutex<Option<ifuse::MountHandle>>> =
+    std::sync::OnceLock::new();
+
+/// Mounts the USB iPhone AFC filesystem at `afc_mount` using the built-in pure-Rust `ifuse` crate
+/// (no external `ifuse` binary required). Keeps the `MountHandle` alive until [`unmount_media`] is called.
+#[cfg(target_os = "linux")]
+pub fn mount_afc_embedded(udid: Option<&str>, afc_mount: &Path) -> Result<()> {
+    fs::create_dir_all(afc_mount)
+        .with_context(|| format!("Creating AFC mount point {}", afc_mount.display()))?;
+    let builder = match udid.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(u) => ifuse::IfuseBuilder::usb(u),
+        None => ifuse::IfuseBuilder::first_usb(),
+    }
+    .mount_point(afc_mount);
+
+    let mount_res = match tokio::runtime::Handle::try_current() {
+        Ok(rt) => rt.block_on(builder.mount()),
+        Err(_) => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .context("creating tokio runtime for embedded ifuse")?;
+            rt.block_on(builder.mount())
+        }
+    };
+    let handle = mount_res.map_err(|e| anyhow::anyhow!("Embedded ifuse mount failed: {e}"))?;
+    let cell = EMBEDDED_MOUNT.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = cell.lock() {
+        *guard = Some(handle);
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn mount_afc_embedded(_udid: Option<&str>, _afc_mount: &Path) -> Result<()> {
+    anyhow::bail!("Embedded ifuse mount is only supported on Linux")
+}
+
+#[cfg(target_os = "linux")]
+fn stop_embedded_mount() {
+    if let Some(cell) = EMBEDDED_MOUNT.get()
+        && let Ok(mut guard) = cell.lock()
+        && let Some(handle) = guard.take()
+    {
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let _ = rt.block_on(handle.unmount());
+        } else if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            let _ = rt.block_on(handle.unmount());
+        }
+    }
+}
+
+/// Unmounts `afc_mount` (stopping the embedded ifuse handle if active, plus `fusermount3`/`umount`)
+/// and removes the virtual symlink tree `out_dir`.
 pub fn unmount_media(afc_mount: &Path, out_dir: &Path) -> Result<MountReport> {
+    #[cfg(target_os = "linux")]
+    stop_embedded_mount();
     let _ = fs::remove_dir_all(out_dir);
     #[cfg(not(windows))]
     for (bin, args) in [
@@ -380,15 +439,11 @@ pub fn mount_media(
         let db_path = afc_mount.join("iTunes_Control/iTunes/MediaLibrary.sqlitedb");
 
         if !db_path.is_file() {
-            let mut cmd = Command::new("ifuse");
-            if let Some(u) = udid {
-                cmd.args(["-u", u]);
-            }
-            cmd.arg(afc_mount);
-            let st = cmd.status().context("Running ifuse")?;
+            mount_afc_embedded(udid, afc_mount)?;
             ensure!(
-                st.success() && db_path.is_file(),
-                "Failed to mount iPhone with ifuse (is the phone connected, unlocked, and trusted?)"
+                db_path.is_file(),
+                "Embedded ifuse mounted {} but MediaLibrary.sqlitedb was not found (is the phone unlocked and trusted?)",
+                afc_mount.display()
             );
         }
 

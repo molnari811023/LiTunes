@@ -25,3 +25,6 @@ sha1 = "=0.10.6"
 sha2 = "=0.10.9"
 tokio.workspace = true
 uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ifuse = { path = "../../vendor/ifuse", default-features = false, features = ["ring"] }

@@ -95,7 +95,14 @@ impl Section {
             SidebarItem::new("findmy", "Find My / Locator"),
             SidebarItem::new("drive", "iCloud Drive"),
             SidebarItem::new("photos", "iCloud Photos"),
-            SidebarItem::new("pim", "Contacts / Calendar / Reminders"),
+            SidebarItem::new("mail", "iCloud Mail"),
+            SidebarItem::new("notes", "iCloud Notes"),
+            SidebarItem::new("contacts", "Contacts"),
+            SidebarItem::new("calendar", "Calendar"),
+            SidebarItem::new("reminders", "Reminders"),
+            SidebarItem::new("hidemyemail", "Hide My Email"),
+            SidebarItem::new("invites", "Apple Invites"),
+            SidebarItem::new("doctor", "Doctor & Session"),
         ];
         match self {
             Self::Home => HOME,

@@ -21,8 +21,8 @@ use tokio::sync::oneshot;
 /// Video player backend for AirPlay Screen Mirroring.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum AirPlayPlayer {
-    #[default]
     Mpv,
+    #[default]
     Ffplay,
 }
 
@@ -57,7 +57,7 @@ impl Default for AirPlayConfig {
         Self {
             name: "LiTunes-AirPlay".to_string(),
             port: 7000,
-            player: AirPlayPlayer::Mpv,
+            player: AirPlayPlayer::Ffplay,
         }
     }
 }
