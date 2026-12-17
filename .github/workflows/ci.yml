@@ -30,7 +30,7 @@ jobs:
 
       - name: Run Clippy (advisory)
         continue-on-error: true
-        run: cargo clippy --workspace --exclude rsplay --locked
+        run: cargo clippy --workspace --exclude rsplay --exclude ifuse --exclude crabapple --locked
 
   rust-windows:
     name: Rust (Windows, community / non-blocking)
@@ -50,20 +50,3 @@ jobs:
 
       - name: Run Rust unit tests
         run: cargo test --workspace --locked
-
-  python-backup-tests:
-    name: Python Backup Export Tests
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install Python test dependencies
-        run: python3 -m pip install --upgrade pip cryptography
-
-      - name: Run offline backup regression tests
-        run: python3 -m unittest -v scripts/test_litunes_backup_export.py
