@@ -133,7 +133,7 @@ fn sync_options_for_extension(ext: &str) -> Vec<SmartSendOption> {
                 note: None,
             });
         }
-        "epub" | "pdf" => {
+        "epub" | "pdf" | "mobi" | "azw" | "azw3" | "fb2" | "cbz" => {
             opts.push(SmartSendOption {
                 target_id: "sync:book".to_string(),
                 label: "Könyvek (Apple Books)".to_string(),
@@ -151,13 +151,23 @@ fn sync_options_for_extension(ext: &str) -> Vec<SmartSendOption> {
                 note: None,
             });
         }
-        "jpg" | "jpeg" | "png" | "heic" => {
+        "mkv" | "mov" | "avi" | "webm" | "flv" | "wmv" | "ts" | "mts" | "m2ts" => {
+            opts.push(SmartSendOption {
+                target_id: "sync:movie".to_string(),
+                label: "Filmek (Apple TV — MP4 konverzió)".to_string(),
+                target_type: "sync".to_string(),
+                requires_conversion: true,
+                note: Some("ffmpeg iOS Apple TV MP4 konverzió".to_string()),
+            });
+        }
+        "jpg" | "jpeg" | "png" | "heic" | "webp" | "bmp" | "gif" | "tiff" | "tif" => {
+            let needs_conv = !matches!(ext, "jpg" | "jpeg" | "png");
             opts.push(SmartSendOption {
                 target_id: "sync:photo".to_string(),
                 label: "Szinkronizált Fotók (Album)".to_string(),
                 target_type: "sync".to_string(),
-                requires_conversion: false,
-                note: None,
+                requires_conversion: needs_conv,
+                note: needs_conv.then(|| "pure-Rust JPEG konverzió".to_string()),
             });
         }
         _ => {}

@@ -98,7 +98,8 @@ pub fn select_cover(pictures: &[Picture]) -> CoverSelection {
 ///
 /// - A JPEG already within `max_px` is passed through unchanged.
 /// - Everything else (or an oversized JPEG) is converted to a white-flattened
-///   JPEG via ffmpeg, then via the pure-Rust `image` crate as a fallback.
+///   JPEG via the pure-Rust `image` crate first, falling back to `ffmpeg` only
+///   for formats not compiled into `image` (e.g. WebP).
 pub fn normalize_for_device(raw: &[u8], max_px: u16) -> Result<NormalizedCover> {
     if raw.is_empty() {
         bail!("cover image is empty");
@@ -122,14 +123,16 @@ pub fn normalize_for_device(raw: &[u8], max_px: u16) -> Result<NormalizedCover> 
         });
     }
 
-    if let Some(normalized) = normalize_with_ffmpeg(raw, max_px)? {
-        return Ok(normalized);
+    // Pure-Rust primary path (zero external process spawn).
+    match normalize_with_image(raw, max_px, source) {
+        Ok(normalized) => Ok(normalized),
+        Err(img_err) => {
+            if let Ok(Some(normalized)) = normalize_with_ffmpeg(raw, max_px) {
+                return Ok(normalized);
+            }
+            Err(img_err)
+        }
     }
-
-    // ffmpeg missing or failed: pure-Rust fallback.
-    normalize_with_image(raw, max_px, source).inspect_err(|_| {
-        // caller decides to skip; nothing to do here
-    })
 }
 
 /// Normalize a cover for embedding into an audio container. The Apple

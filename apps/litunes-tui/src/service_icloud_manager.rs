@@ -5,9 +5,10 @@
 use litunes_core::Section;
 use litunes_icloud::{
     DriveEntry, DriveListing, IcloudFetchReport, IcloudPhotoEntry, IcloudStorageInfo,
-    drive_delete, drive_download, drive_list, drive_push_paths, fetch_icloud, photo_delete,
-    photo_download, photos_list, photos_push_paths, play_findmy_sound, run_subcommand,
-    status as icloud_status, storage_info,
+    PendingIcloud2fa, TuiIcloudLoginOutcome, drive_delete, drive_download, drive_list,
+    drive_push_paths, fetch_icloud, photo_delete, photo_download, photos_list, photos_push_paths,
+    play_findmy_sound, run_subcommand, status as icloud_status, storage_info,
+    tui_login_request_sms, tui_login_start, tui_login_verify_2fa, tui_logout,
 };
 use litunes_service::{
     AirPlayConfig, AirPlayEvent, AirPlayHandle, AirPlayPlayer, CableInfo, GallerySummary,
@@ -15,9 +16,10 @@ use litunes_service::{
     backup_encryption, capture_syslog, check_jailbreak, crashlogs,
     download_ipsw_url_cancellable, erase_device_factory_reset, export_backup_data, extract_backup, firmware_status,
     get_wifi_connections, inspect_backup_dir, list_ipsw_firmwares, pair_check, pair_device,
-    preview_wallpaper,
+    parse_backup_categories, preview_wallpaper,
     read_cable_info, read_gallery_summary, read_icon_layout, reveal_developer_mode_menu,
-    run_backup_restore_streaming, run_backup_streaming, run_idevicerestore_streaming, run_test_all,
+    run_backup_restore_streaming, run_backup_streaming, run_backup_streaming_filtered,
+    run_idevicerestore_streaming, run_test_all,
     search_ipsw_device_catalog, set_wifi_connections, start_airplay_receiver, udev_rule,
 };
 use ratatui::{
@@ -62,8 +64,9 @@ pub enum ServiceAsyncMsg {
     WifiSync(Result<bool, String>),
 }
 
-pub const BACKUP_MENU_ITEMS: [(&str, Option<&str>, Option<&str>); 18] = [
+pub const BACKUP_MENU_ITEMS: [(&str, Option<&str>, Option<&str>); 19] = [
     ("💾 Start Incremental Backup (XDG_DOCUMENTS_DIR/iPhone_Backup)", None, None),
+    ("🎯 Selective Streaming Backup (--only sms,contacts,calls,notes...)", None, None),
     ("👤 Contacts (Contacts → VCF + CSV) — Extract + Export", Some("contacts"), Some("contacts")),
     ("💬 Messages (Messages → JSON + TXT) — Extract + Export", Some("messages"), Some("messages")),
     ("📞 Call History (Calls → CSV/JSON) — Extract + Export", Some("calls"), Some("calls")),
@@ -121,6 +124,7 @@ pub struct ServiceUiState {
     pub backup_password: Option<String>,
     pub backup_password_checked: bool,
     pub backup_password_prompt: Option<String>,
+    pub backup_selective_prompt: Option<String>,
     pub pending_backup_export: Option<(&'static str, &'static str, Option<&'static str>)>,
     pub firmware_model: String,
     pub firmware_status_text: Option<String>,
@@ -160,6 +164,7 @@ impl ServiceUiState {
             backup_password: None,
             backup_password_checked: false,
             backup_password_prompt: None,
+            backup_selective_prompt: None,
             pending_backup_export: None,
             firmware_model: "iPhone16,2".into(),
             firmware_status_text: None,
@@ -172,7 +177,7 @@ impl ServiceUiState {
             last_action_note: None,
             airplay_handle: None,
             airplay_running: false,
-            airplay_player: AirPlayPlayer::Mpv,
+            airplay_player: AirPlayPlayer::Gstreamer,
             airplay_logs: Vec::new(),
             jailbreak: None,
             wifi_sync_enabled: None,
@@ -633,6 +638,43 @@ pub fn spawn_backup_action(udid: Option<String>, tx: mpsc::UnboundedSender<Servi
     });
 }
 
+pub fn spawn_selective_backup_action(
+    udid: Option<String>,
+    only_spec: String,
+    tx: mpsc::UnboundedSender<ServiceAsyncMsg>,
+) {
+    tokio::spawn(async move {
+        let dest = documents_dir().join("iPhone_Backup");
+        let cats = match parse_backup_categories(&only_spec) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = tx.send(ServiceAsyncMsg::ActionText(Err(format!("{e:#}"))));
+                return;
+            }
+        };
+        let tx_prog = tx.clone();
+        let res = run_backup_streaming_filtered(
+            udid.as_deref(),
+            &dest,
+            false,
+            Some(&cats),
+            move |line| {
+                let _ = tx_prog.send(ServiceAsyncMsg::BackupProgress(line));
+            },
+        )
+        .await
+        .map(|r| {
+            format!(
+                "Selective backup complete ({}):\n{}",
+                dest.display(),
+                r.output
+            )
+        })
+        .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(ServiceAsyncMsg::ActionText(res));
+    });
+}
+
 fn find_backup_source_dir(base: &std::path::Path, udid: Option<&str>) -> Option<PathBuf> {
     if inspect_backup_dir(base).has_manifest_db {
         return Some(base.to_path_buf());
@@ -1014,6 +1056,33 @@ pub fn render_service_pane(
                 sub_chunks[1],
             );
 
+            if let Some(sel) = &state.backup_selective_prompt {
+                let popup_w = area.width.min(68).max(38);
+                let popup = Rect {
+                    x: area.x + area.width.saturating_sub(popup_w) / 2,
+                    y: area.y + area.height.saturating_sub(9) / 2,
+                    width: popup_w,
+                    height: 9,
+                };
+                f.render_widget(Clear, popup);
+                f.render_widget(
+                    Paragraph::new(format!(
+                        "Selective streaming backup categories (comma-separated):\n\
+                         Options: sms, contacts, calls, notes, calendar, safari, voicemail, whatsapp\n\n\
+                         > {sel}_\n\n\
+                         [Enter: Start]   [Esc: Cancel]"
+                    ))
+                    .wrap(Wrap { trim: false })
+                    .block(
+                        Block::default()
+                            .borders(Borders::ALL)
+                            .border_style(Style::default().fg(Color::Cyan))
+                            .title(" Selective Streaming Backup (--only) "),
+                    ),
+                    popup,
+                );
+            }
+
             if let Some(pw) = &state.backup_password_prompt {
                 let popup_w = area.width.min(54).max(32);
                 let popup = Rect {
@@ -1187,7 +1256,7 @@ pub fn render_service_pane(
         Line::from(vec![
             Span::styled(" b: Sidebar  ", Style::default().fg(Color::Yellow)),
             Span::styled("Enter/s: Start/Stop AirPlay  ", Style::default().fg(Color::Green)),
-            Span::styled("p: Toggle mpv/ffplay  ", Style::default().fg(Color::Cyan)),
+            Span::styled("p: Toggle gstreamer/ffplay  ", Style::default().fg(Color::Cyan)),
             Span::styled("↑↓: Scroll", Style::default().fg(Color::Magenta)),
         ])
     } else if sidebar_idx == 5 {
@@ -1287,6 +1356,25 @@ pub enum IcloudDeleteTarget {
     },
 }
 
+#[derive(Clone, Debug)]
+pub enum IcloudLoginStep {
+    Email,
+    Password,
+    TwoFactorCode {
+        delivery: String,
+        trusted_phones: Vec<String>,
+        sms_sent_to: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct IcloudLoginModal {
+    pub step: IcloudLoginStep,
+    pub email: String,
+    pub password: String,
+    pub code: String,
+}
+
 #[derive(Debug)]
 pub enum IcloudAsyncMsg {
     StorageLoaded(Result<IcloudStorageInfo, String>),
@@ -1306,6 +1394,10 @@ pub enum IcloudAsyncMsg {
         kind: usize,
         res: Result<String, String>,
     },
+    LoginStarted(Result<TuiIcloudLoginOutcome, String>),
+    LoginSmsSent(Result<(String, PendingIcloud2fa), String>),
+    LoginFinished(Result<String, String>),
+    LogoutFinished(Result<String, String>),
     ActionNote(Result<String, String>),
 }
 
@@ -1323,6 +1415,8 @@ pub struct IcloudUiState {
     pub photo_idx: usize,
     pub confirm_delete: Option<IcloudDeleteTarget>,
     pub upload_target_modal: Option<DriveUploadTargetModal>,
+    pub login_modal: Option<IcloudLoginModal>,
+    pub pending_2fa: Option<PendingIcloud2fa>,
     pub pane: IcloudViewPane,
     pub local_dir: PathBuf,
     pub local_entries: Vec<IcloudLocalEntry>,
@@ -1354,6 +1448,8 @@ impl IcloudUiState {
             photo_idx: 0,
             confirm_delete: None,
             upload_target_modal: None,
+            login_modal: None,
+            pending_2fa: None,
             pane: IcloudViewPane::Cloud,
             local_dir: home,
             local_entries: Vec::new(),
@@ -1548,10 +1644,131 @@ impl IcloudUiState {
                 }
                 Err(e) => Some(format!("iCloud error: {e}")),
             },
+            IcloudAsyncMsg::LoginStarted(Ok(TuiIcloudLoginOutcome::Authenticated(st))) => {
+                self.login_modal = None;
+                self.pending_2fa = None;
+                Some(format!(
+                    "Signed in to iCloud as {}",
+                    st.apple_id.as_deref().unwrap_or("-")
+                ))
+            }
+            IcloudAsyncMsg::LoginStarted(Ok(TuiIcloudLoginOutcome::TwoFactorRequired {
+                delivery,
+                trusted_phones,
+                pending,
+            })) => {
+                self.pending_2fa = Some(pending);
+                let (email, password) = self
+                    .login_modal
+                    .as_ref()
+                    .map(|m| (m.email.clone(), m.password.clone()))
+                    .unwrap_or_default();
+                self.login_modal = Some(IcloudLoginModal {
+                    step: IcloudLoginStep::TwoFactorCode {
+                        delivery: delivery.clone(),
+                        trusted_phones,
+                        sms_sent_to: None,
+                    },
+                    email,
+                    password,
+                    code: String::new(),
+                });
+                Some(format!("iCloud 2FA required ({delivery})"))
+            }
+            IcloudAsyncMsg::LoginStarted(Err(e)) => {
+                self.login_modal = None;
+                self.pending_2fa = None;
+                Some(format!("iCloud login failed: {e}"))
+            }
+            IcloudAsyncMsg::LoginSmsSent(Ok((phone, pending))) => {
+                self.pending_2fa = Some(pending);
+                if let Some(ref mut m) = self.login_modal
+                    && let IcloudLoginStep::TwoFactorCode {
+                        ref mut sms_sent_to,
+                        ..
+                    } = m.step
+                {
+                    *sms_sent_to = Some(phone.clone());
+                    m.code.clear();
+                }
+                Some(format!("SMS 2FA code requested for {phone}"))
+            }
+            IcloudAsyncMsg::LoginSmsSent(Err(e)) => Some(format!("SMS 2FA request failed: {e}")),
+            IcloudAsyncMsg::LoginFinished(Ok(s)) => {
+                self.login_modal = None;
+                self.pending_2fa = None;
+                Some(s)
+            }
+            IcloudAsyncMsg::LoginFinished(Err(e)) => {
+                self.login_modal = None;
+                self.pending_2fa = None;
+                Some(format!("iCloud 2FA failed: {e}"))
+            }
+            IcloudAsyncMsg::LogoutFinished(Ok(s)) => {
+                self.storage = None;
+                self.fetch_report = None;
+                self.drive_entries.clear();
+                self.photos.clear();
+                self.text_panels.clear();
+                Some(s)
+            }
+            IcloudAsyncMsg::LogoutFinished(Err(e)) => Some(format!("iCloud logout failed: {e}")),
             IcloudAsyncMsg::ActionNote(Ok(s)) => Some(s),
             IcloudAsyncMsg::ActionNote(Err(e)) => Some(format!("iCloud error: {e}")),
         }
     }
+}
+
+pub fn spawn_icloud_login_start(
+    email: String,
+    password: String,
+    tx: mpsc::UnboundedSender<IcloudAsyncMsg>,
+) {
+    tokio::spawn(async move {
+        let res = tui_login_start(&email, &password)
+            .await
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(IcloudAsyncMsg::LoginStarted(res));
+    });
+}
+
+pub fn spawn_icloud_login_sms(
+    pending: PendingIcloud2fa,
+    one_based_index: usize,
+    tx: mpsc::UnboundedSender<IcloudAsyncMsg>,
+) {
+    tokio::spawn(async move {
+        let res = tui_login_request_sms(pending, one_based_index)
+            .await
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(IcloudAsyncMsg::LoginSmsSent(res));
+    });
+}
+
+pub fn spawn_icloud_login_verify(
+    pending: PendingIcloud2fa,
+    code: String,
+    tx: mpsc::UnboundedSender<IcloudAsyncMsg>,
+) {
+    tokio::spawn(async move {
+        let res = tui_login_verify_2fa(pending, &code)
+            .await
+            .map(|st| {
+                format!(
+                    "iCloud 2FA verified — signed in as {}",
+                    st.apple_id.as_deref().unwrap_or("-")
+                )
+            })
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(IcloudAsyncMsg::LoginFinished(res));
+    });
+}
+
+pub fn spawn_icloud_logout(tx: mpsc::UnboundedSender<IcloudAsyncMsg>) {
+    tokio::spawn(async move {
+        let res = tui_logout().await.map_err(|e| format!("{e:#}"));
+        let _ = tx.send(IcloudAsyncMsg::LogoutFinished(res));
+    });
 }
 
 pub fn spawn_drive_ls(path: String, tx: mpsc::UnboundedSender<IcloudAsyncMsg>) {
@@ -1569,8 +1786,8 @@ pub fn spawn_drive_ls(path: String, tx: mpsc::UnboundedSender<IcloudAsyncMsg>) {
 
 fn open_with_xdg(path: &std::path::Path) -> String {
     #[cfg(windows)]
-    let res = std::process::Command::new("cmd")
-        .args(["/C", "start", "", &path.to_string_lossy()])
+    let res = std::process::Command::new("explorer.exe")
+        .arg(path)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -2094,7 +2311,9 @@ pub fn render_icloud_pane(f: &mut Frame, area: Rect, sidebar_idx: usize, state: 
                     st.session_dir
                 );
                 if !st.signed_in {
-                    s.push_str("\n\nTo sign in from terminal:\n  litunes icloud login\n  (or: icloud-rs -u you@icloud.com auth login)");
+                    s.push_str("\n\nPress 'L' to sign in to iCloud right here in TUI (or 'O' to sign out).");
+                } else {
+                    s.push_str("\n\nPress 'L' to switch account / re-login, or 'O' to sign out.");
                 }
                 if let Some(sto) = &state.storage {
                     const GIB: f64 = 1_073_741_824.0;
@@ -2127,13 +2346,17 @@ pub fn render_icloud_pane(f: &mut Frame, area: Rect, sidebar_idx: usize, state: 
     } else if state.focus_sidebar {
         Line::from(vec![
             Span::styled(" ↑↓/jk: Left sidebar  ", Style::default().fg(Color::Cyan)),
-            Span::styled("Enter: Enter / Load", Style::default().fg(Color::Green)),
+            Span::styled("Enter: Enter / Load  ", Style::default().fg(Color::Green)),
+            Span::styled("L: Login  ", Style::default().fg(Color::Green)),
+            Span::styled("O: Logout", Style::default().fg(Color::Red)),
         ])
     } else {
         let mut spans = vec![
             Span::styled(" b: Sidebar  ", Style::default().fg(Color::Yellow)),
             Span::styled("↑↓: List/Scroll  ", Style::default().fg(Color::Cyan)),
             Span::styled("r: Refresh  ", Style::default().fg(Color::Green)),
+            Span::styled("L: Login  ", Style::default().fg(Color::Green)),
+            Span::styled("O: Logout  ", Style::default().fg(Color::Red)),
         ];
         if sidebar_idx == 1 {
             spans.push(Span::styled("p: Play Sound (Find My)", Style::default().fg(Color::Red)));
@@ -2165,6 +2388,61 @@ pub fn render_icloud_pane(f: &mut Frame, area: Rect, sidebar_idx: usize, state: 
         Paragraph::new(bar).block(Block::default().borders(Borders::ALL).title(" Actions ")),
         chunks[1],
     );
+
+    if let Some(modal) = &state.login_modal {
+        let popup_w = area.width.min(68).max(40);
+        let popup_h = 11u16;
+        let popup = Rect {
+            x: area.x + area.width.saturating_sub(popup_w) / 2,
+            y: area.y + area.height.saturating_sub(popup_h) / 2,
+            width: popup_w,
+            height: popup_h,
+        };
+        let (title, hint, display_val) = match &modal.step {
+            IcloudLoginStep::Email => (
+                " iCloud Login (1/2: Apple ID) ",
+                "Enter your Apple ID email:".to_string(),
+                modal.email.clone(),
+            ),
+            IcloudLoginStep::Password => (
+                " iCloud Login (2/2: Password) ",
+                format!("Enter password for {} (masked):", modal.email),
+                "*".repeat(modal.password.chars().count()),
+            ),
+            IcloudLoginStep::TwoFactorCode {
+                delivery,
+                trusted_phones,
+                sms_sent_to,
+            } => {
+                let mut h = if let Some(phone) = sms_sent_to {
+                    format!("SMS 2FA sent to {phone}. Enter 6-digit SMS code:")
+                } else {
+                    format!("2FA prompt sent ({delivery}). Enter 6-digit code:")
+                };
+                if !trusted_phones.is_empty() && sms_sent_to.is_none() {
+                    h.push_str(&format!(
+                        "\n(Or type 'sms' / 'sms 1..{}' for SMS fallback)",
+                        trusted_phones.len()
+                    ));
+                }
+                (" iCloud 2FA Verification ", h, modal.code.clone())
+            }
+        };
+        f.render_widget(Clear, popup);
+        f.render_widget(
+            Paragraph::new(format!(
+                "{hint}\n\n> {display_val}_\n\n[Enter: Next / Submit]   [Esc: Cancel]"
+            ))
+            .wrap(Wrap { trim: false })
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Green))
+                    .title(title),
+            ),
+            popup,
+        );
+    }
 
     if let Some(modal) = &state.upload_target_modal {
         let popup_w = area.width.min(64).max(38);

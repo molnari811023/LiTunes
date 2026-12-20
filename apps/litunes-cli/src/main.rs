@@ -455,6 +455,9 @@ enum ServiceCommand {
         dir: std::path::PathBuf,
         #[arg(long)]
         full: bool,
+        /// Selective streaming backup: keep only comma-separated categories (sms,contacts,calls,notes,calendar,safari,voicemail,whatsapp) and discard other files in-flight.
+        #[arg(long)]
+        only: Option<String>,
     },
     /// Extract files/databases from a local backup (supports encrypted backups).
     BackupExtract {
@@ -523,7 +526,7 @@ enum ServiceCommand {
     UdevRule,
     /// Discover Wi-Fi (Network) paired Apple devices.
     Network,
-    /// Start AirPlay Screen Mirroring receiver (pipes video to ffplay).
+    /// Start AirPlay Screen Mirroring receiver (pipes video to GStreamer `gst-launch-1.0` or `ffplay`).
     Airplay {
         /// Advertised AirPlay receiver name.
         #[arg(long, default_value = "LiTunes-AirPlay")]
@@ -531,8 +534,8 @@ enum ServiceCommand {
         /// TCP port to listen on.
         #[arg(long, default_value_t = 7000)]
         port: u16,
-        /// Video player binary (`mpv` or `ffplay`).
-        #[arg(long, default_value = "mpv")]
+        /// Video player backend (`gstreamer` or `ffplay`).
+        #[arg(long, default_value = "gstreamer")]
         player: String,
     },
     /// Run 2-step jailbreak check (com.apple.afc2 + root /bin probe).
@@ -873,18 +876,8 @@ fn read_password_from_stdin() -> Result<String> {
 }
 
 fn prompt_password_hidden(prompt: &str) -> Result<String> {
-    use std::io::BufRead;
-    eprint!("{prompt}");
-    let _ = std::io::stderr().flush();
-    #[cfg(unix)]
-    let _ = std::process::Command::new("stty").arg("-echo").status();
-    let mut line = String::new();
-    let res = std::io::stdin().lock().read_line(&mut line);
-    #[cfg(unix)]
-    let _ = std::process::Command::new("stty").arg("echo").status();
-    eprintln!();
-    res?;
-    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+    let pw = rpassword::prompt_password(prompt)?;
+    Ok(pw.trim_end_matches(['\r', '\n']).to_string())
 }
 
 fn resolve_secret(
@@ -1053,12 +1046,25 @@ async fn run_doctor() -> DoctorReport {
         ("ffplay", "-version"),
         ("xdg-open", "--version"),
         ("gphoto2", "--version"),
-        ("idevicerestore", "--version"),
     ];
-    let mut tools = Vec::with_capacity(tool_specs.len());
+    let mut tools = Vec::with_capacity(tool_specs.len() + 1);
     for (name, flag) in tool_specs {
         tools.push(probe_tool(name, flag).await);
     }
+    tools.push(DoctorTool {
+        name: "restore",
+        found: true,
+        version: Some("built-in (idevice::services::restore)".into()),
+    });
+    tools.push(DoctorTool {
+        name: "usbmux",
+        found: true,
+        version: Some(if usbmuxd_socket {
+            "usbmuxd socket + built-in fallback (rusbmux/nusb)".into()
+        } else {
+            "built-in direct USB (rusbmux/nusb)".into()
+        }),
+    });
 
     DoctorReport {
         version: env!("CARGO_PKG_VERSION"),
@@ -1831,8 +1837,8 @@ async fn run(cli: Cli) -> Result<()> {
                 let rep = litunes_service::run_test_all(udid).await;
                 print_out("litunes.service.test_all", &rep, cli.json)?;
             }
-            ServiceCommand::Backup { dir, full } => {
-                let rep = litunes_service::run_backup(udid, &dir, full).await?;
+            ServiceCommand::Backup { dir, full, only } => {
+                let rep = litunes_service::run_backup_filtered(udid, &dir, full, only.as_deref()).await?;
                 print_out("litunes.service.backup", &rep, cli.json)?;
             }
             ServiceCommand::BackupExtract {

@@ -63,12 +63,14 @@ async fn find_db_track(
     let id_owned = id.to_string();
     let sql = format!(
         "SELECT i.item_pid,
+                COALESCE(NULLIF(s.sync_id, 0), i.item_pid),
                 COALESCE(b.path, 'iTunes_Control/Music') || '/' || COALESCE(e.location, ''),
                 COALESCE(e.title, ''),
                 ia.item_artist,
                 al.album
          FROM item i
          JOIN item_extra e USING(item_pid)
+         LEFT JOIN item_store s USING(item_pid)
          LEFT JOIN item_artist ia USING(item_artist_pid)
          LEFT JOIN album al USING(album_pid)
          LEFT JOIN base_location b USING(base_location_id)
@@ -79,19 +81,21 @@ async fn find_db_track(
         let mut stmt = con.prepare(&sql)?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
-            let pid: i64 = row.get(0)?;
-            let raw_path: String = row.get(1)?;
+            let item_pid: i64 = row.get(0)?;
+            let sync_pid: i64 = row.get(1)?;
+            let raw_path: String = row.get(2)?;
             let afc_path = format!("/{}", raw_path.trim_start_matches('/'));
-            let title: String = row.get(2)?;
-            let artist: Option<String> = row.get(3)?;
-            let album: Option<String> = row.get(4)?;
-            let matched = pid_opt == Some(pid)
+            let title: String = row.get(3)?;
+            let artist: Option<String> = row.get(4)?;
+            let album: Option<String> = row.get(5)?;
+            let matched = pid_opt == Some(item_pid)
+                || pid_opt == Some(sync_pid)
                 || afc_path == id_owned
                 || raw_path == id_owned
                 || afc_path.ends_with(&format!("/{id_owned}"));
             if matched {
                 return Ok(Some(DbTrackMatch {
-                    pid,
+                    pid: sync_pid,
                     afc_path,
                     title,
                     artist,
@@ -244,12 +248,130 @@ async fn edit_book_atc(
     })
 }
 
+fn rewrite_audio_with_lofty(
+    src: &Path,
+    dst: &Path,
+    patch: &MediaEditPatch,
+) -> Result<Vec<String>> {
+    use lofty::config::WriteOptions;
+    use lofty::file::{AudioFile, TaggedFileExt};
+    use lofty::picture::{MimeType, Picture, PictureType};
+    use lofty::tag::{Accessor, Tag};
+
+    let mut updated = Vec::new();
+    let normalized_cover = if let Some(cover) = &patch.cover_image {
+        ensure!(
+            cover.is_file(),
+            "Cover image not found: {}",
+            cover.display()
+        );
+        let raw = std::fs::read(cover)
+            .with_context(|| format!("reading cover image {}", cover.display()))?;
+        let normalized = crate::cover::normalize_for_device(&raw, crate::cover::DEFAULT_MAX_PX)
+            .with_context(|| format!("preparing cover image {}", cover.display()))?;
+        updated.push("artwork".to_string());
+        Some(normalized.bytes)
+    } else {
+        None
+    };
+
+    if patch.title.is_some() {
+        updated.push("title".to_string());
+    }
+    if patch.artist.is_some() {
+        updated.push("artist".to_string());
+    }
+    if patch.album.is_some() {
+        updated.push("album".to_string());
+    }
+    if patch.genre.is_some() {
+        updated.push("genre".to_string());
+    }
+    if patch.year.is_some() {
+        updated.push("year".to_string());
+    }
+    if patch.track_number.is_some() {
+        updated.push("track_number".to_string());
+    }
+    ensure!(
+        !updated.is_empty(),
+        "Specify at least one field to update (--title, --artist, --album, --genre, --year, --track, or --cover)"
+    );
+
+    std::fs::copy(src, dst)
+        .with_context(|| format!("copying {} -> {}", src.display(), dst.display()))?;
+
+    let mut tagged = lofty::read_from_path(dst)
+        .with_context(|| format!("reading audio tags from {}", dst.display()))?;
+    let tag_type = tagged.primary_tag_type();
+    if tagged.primary_tag().is_none() {
+        tagged.insert_tag(Tag::new(tag_type));
+    }
+    let tag = tagged
+        .primary_tag_mut()
+        .context("failed to acquire primary audio tag")?;
+
+    if let Some(v) = &patch.title {
+        tag.set_title(v.clone());
+    }
+    if let Some(v) = &patch.artist {
+        tag.set_artist(v.clone());
+    }
+    if let Some(v) = &patch.album {
+        tag.set_album(v.clone());
+    }
+    if let Some(v) = &patch.genre {
+        tag.set_genre(v.clone());
+    }
+    if let Some(v) = patch.year {
+        tag.set_year(v as u32);
+    }
+    if let Some(v) = patch.track_number {
+        tag.set_track(v as u32);
+    }
+    if let Some(jpeg_bytes) = normalized_cover {
+        tag.remove_picture_type(PictureType::CoverFront);
+        tag.push_picture(Picture::new_unchecked(
+            PictureType::CoverFront,
+            Some(MimeType::Jpeg),
+            None,
+            jpeg_bytes,
+        ));
+    }
+
+    tagged
+        .save_to_path(dst, WriteOptions::default())
+        .with_context(|| format!("saving audio tags to {}", dst.display()))?;
+    Ok(updated)
+}
+
 async fn rewrite_media_with_ffmpeg(
     src: &Path,
     dst: &Path,
     patch: &MediaEditPatch,
     is_video: bool,
 ) -> Result<Vec<String>> {
+    // Pure-Rust primary path via `lofty` for audio formats (no ffmpeg required).
+    let ext = dst
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !is_video && matches!(ext.as_str(), "mp3" | "m4a" | "m4b" | "flac" | "ogg") {
+        let src_owned = src.to_path_buf();
+        let dst_owned = dst.to_path_buf();
+        let patch_owned = patch.clone();
+        let lofty_res = tokio::task::spawn_blocking(move || {
+            rewrite_audio_with_lofty(&src_owned, &dst_owned, &patch_owned)
+        })
+        .await
+        .context("lofty tag rewrite task panicked")?;
+        if let Ok(updated) = lofty_res {
+            return Ok(updated);
+        }
+        let _ = tokio::fs::remove_file(dst).await;
+    }
+
     let mut updated = Vec::new();
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-y", "-loglevel", "error", "-i"]).arg(src);

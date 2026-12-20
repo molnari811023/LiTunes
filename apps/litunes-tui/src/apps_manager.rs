@@ -7,8 +7,9 @@
 //! - 3: App Store search (`/` or `s`), auth info (`a`), `.ipa` download (`d`), download+install (`i`)
 
 use litunes_apps::{
-    AppFilter, InstalledApp, PurchasedApp, StoreAppResult, install_ipa, list_installed_apps,
-    store_auth_info, store_download, store_list_purchases, store_search, uninstall_app,
+    AppFilter, InstalledApp, PurchasedApp, StoreAppResult, StoreLoginOutcome, install_ipa,
+    list_installed_apps, store_auth_info, store_auth_login_step, store_auth_revoke,
+    store_download, store_list_purchases, store_search, uninstall_app,
 };
 use litunes_media::{
     PhoneBrowseItem, browse_app_documents, list_app_documents, list_file_sharing_apps,
@@ -33,6 +34,13 @@ pub struct LocalIpaEntry {
     pub size_bytes: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreLoginStep {
+    Email,
+    Password,
+    TwoFactorCode,
+}
+
 #[derive(Clone, Debug)]
 pub enum AppsModal {
     None,
@@ -48,6 +56,12 @@ pub enum AppsModal {
         hint: String,
         value: String,
         kind: InputPromptKind,
+    },
+    StoreLogin {
+        step: StoreLoginStep,
+        email: String,
+        password: String,
+        code: String,
     },
 }
 
@@ -69,6 +83,11 @@ pub enum AppsAsyncMsg {
     StoreSearchDone(Result<Vec<StoreAppResult>, String>),
     PurchasesLoaded(Result<(usize, Vec<PurchasedApp>), String>),
     AuthInfoDone(Result<String, String>),
+    StoreLoginDone {
+        email: String,
+        password: String,
+        res: Result<StoreLoginOutcome, String>,
+    },
     Progress(String),
     ActionDone {
         msg: Result<String, String>,
@@ -300,6 +319,32 @@ impl AppsManagerState {
                 self.auth_summary = format!("Hiba: {e}");
                 Some(format!("Auth hiba: {e}"))
             }
+            AppsAsyncMsg::StoreLoginDone {
+                email,
+                password,
+                res,
+            } => match res {
+                Ok(StoreLoginOutcome::Authenticated(v)) => {
+                    self.modal = AppsModal::None;
+                    let signed = v.get("email").and_then(|x| x.as_str()).unwrap_or(&email);
+                    self.auth_summary = format!("Signed in: {signed}");
+                    Some(format!("App Store signed in as {signed}"))
+                }
+                Ok(StoreLoginOutcome::TwoFactorRequired) => {
+                    self.modal = AppsModal::StoreLogin {
+                        step: StoreLoginStep::TwoFactorCode,
+                        email,
+                        password,
+                        code: String::new(),
+                    };
+                    Some("App Store 2FA required — enter 6-digit code".into())
+                }
+                Err(e) => {
+                    self.modal = AppsModal::None;
+                    self.auth_summary = format!("Login failed: {e}");
+                    Some(format!("App Store login failed: {e}"))
+                }
+            },
             AppsAsyncMsg::Progress(text) => {
                 self.busy_msg = Some(text.clone());
                 Some(text)
@@ -530,6 +575,34 @@ pub fn spawn_store_auth_info(tx: mpsc::UnboundedSender<AppsAsyncMsg>) {
                     format!("Nincs bejelentkezve ({v})")
                 }
             })
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(AppsAsyncMsg::AuthInfoDone(res));
+    });
+}
+
+pub fn spawn_store_login(
+    email: String,
+    password: String,
+    auth_code: Option<String>,
+    tx: mpsc::UnboundedSender<AppsAsyncMsg>,
+) {
+    tokio::spawn(async move {
+        let res = store_auth_login_step(&email, &password, auth_code.as_deref())
+            .await
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(AppsAsyncMsg::StoreLoginDone {
+            email,
+            password,
+            res,
+        });
+    });
+}
+
+pub fn spawn_store_logout(tx: mpsc::UnboundedSender<AppsAsyncMsg>) {
+    tokio::spawn(async move {
+        let res = store_auth_revoke()
+            .await
+            .map(|_| "Signed out of App Store (credentials revoked)".to_string())
             .map_err(|e| format!("{e:#}"));
         let _ = tx.send(AppsAsyncMsg::AuthInfoDone(res));
     });
@@ -794,6 +867,8 @@ pub fn render_apps_pane(f: &mut Frame, area: Rect, sidebar_idx: usize, state: &A
             Span::raw(": Left sidebar  "),
             Span::styled("Enter", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
             Span::raw(": Enter right pane  "),
+            Span::styled("L: Login  ", Style::default().fg(Color::Green)),
+            Span::styled("O: Logout  ", Style::default().fg(Color::Red)),
             Span::styled("0-4/Tab", Style::default().fg(Color::Yellow)),
             Span::raw(": Main tab"),
         ]
@@ -814,12 +889,16 @@ pub fn render_apps_pane(f: &mut Frame, area: Rect, sidebar_idx: usize, state: &A
             2 => vec![
                 Span::styled(" b/Bksp: Sidebar  ", Style::default().fg(Color::Yellow)),
                 Span::styled("/: Search  ", Style::default().fg(Color::Yellow)),
+                Span::styled("L: Login  ", Style::default().fg(Color::Green)),
+                Span::styled("O: Logout  ", Style::default().fg(Color::Red)),
                 Span::styled("a: Auth info  ", Style::default().fg(Color::Cyan)),
                 Span::styled("d: Download .ipa  ", Style::default().fg(Color::Green)),
                 Span::styled("i: Download+Install", Style::default().fg(Color::Green)),
             ],
             _ => vec![
                 Span::styled(" b/Bksp: Sidebar  ", Style::default().fg(Color::Yellow)),
+                Span::styled("L: Login  ", Style::default().fg(Color::Green)),
+                Span::styled("O: Logout  ", Style::default().fg(Color::Red)),
                 Span::styled("d: Download .ipa  ", Style::default().fg(Color::Green)),
                 Span::styled("i: Download+Install  ", Style::default().fg(Color::Green)),
                 Span::styled("r: Refresh", Style::default().fg(Color::Cyan)),
@@ -918,6 +997,58 @@ fn render_apps_modal(f: &mut Frame, area: Rect, state: &AppsManagerState) {
                         .borders(Borders::ALL)
                         .style(Style::default().bg(Color::Black))
                         .title(format!(" {title} ")),
+                ),
+                popup,
+            );
+        }
+        AppsModal::StoreLogin {
+            step,
+            email,
+            password,
+            code,
+        } => {
+            let popup = centered_rect(64, 30, area);
+            f.render_widget(Clear, popup);
+            let (title, prompt, display_val) = match step {
+                StoreLoginStep::Email => (
+                    " App Store Login (1/2: Apple ID) ",
+                    "Enter your Apple ID email:",
+                    email.clone(),
+                ),
+                StoreLoginStep::Password => (
+                    " App Store Login (2/2: Password) ",
+                    "Enter your Apple ID password (masked):",
+                    "*".repeat(password.chars().count()),
+                ),
+                StoreLoginStep::TwoFactorCode => (
+                    " App Store 2FA Verification ",
+                    "Enter the 6-digit 2FA code from your Apple device:",
+                    code.clone(),
+                ),
+            };
+            let lines = vec![
+                Line::from(prompt),
+                Line::from(""),
+                Line::from(vec![
+                    Span::raw("  > "),
+                    Span::styled(
+                        display_val,
+                        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("_", Style::default().fg(Color::White)),
+                ]),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "[Enter: Next / Submit]   [Esc: Cancel]",
+                    Style::default().fg(Color::DarkGray),
+                )),
+            ];
+            f.render_widget(
+                Paragraph::new(lines).block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .style(Style::default().bg(Color::Black).fg(Color::Green))
+                        .title(title),
                 ),
                 popup,
             );

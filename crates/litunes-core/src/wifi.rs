@@ -600,6 +600,12 @@ pub(crate) fn has_active_process_heartbeat(udid: &str) -> bool {
     false
 }
 
+fn heartbeat_locks() -> &'static Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Ensure a single `com.apple.mobile.heartbeat` background session is active in this process
 /// for a Wi-Fi device. iOS drops secondary Wi-Fi services (`afc`, `installation_proxy`, etc.)
 /// unless a heartbeat connection is held open.
@@ -608,6 +614,22 @@ async fn ensure_process_wifi_heartbeat(udid: &str, provider: &TcpProvider) {
         return;
     }
     let key = udid.to_ascii_lowercase();
+
+    // Serialize connect + spawn + insert per UDID so concurrent callers never race.
+    let udid_lock = {
+        let Ok(mut locks) = heartbeat_locks().lock() else {
+            return;
+        };
+        locks
+            .entry(key.clone())
+            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    };
+    let _permit = udid_lock.lock().await;
+
+    if has_active_process_heartbeat(udid) {
+        return;
+    }
 
     // Establish the heartbeat connection before returning so the very next service start sees it.
     let hb_res = tokio::time::timeout(
@@ -636,11 +658,7 @@ async fn ensure_process_wifi_heartbeat(udid: &str, provider: &TcpProvider) {
 
     if let Ok(mut guard) = heartbeat_registry().lock() {
         guard.retain(|_, h| !h.is_finished());
-        if guard.contains_key(&key) {
-            handle.abort();
-        } else {
-            guard.insert(key, handle);
-        }
+        guard.insert(key, handle);
     }
 }
 

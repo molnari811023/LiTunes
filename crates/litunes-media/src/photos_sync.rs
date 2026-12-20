@@ -89,12 +89,26 @@ pub async fn pull_photo(
             break;
         }
     }
-    if found.is_none()
-        && let Some(resolved_path) = resolve_synced_photo_path_via_sqlite(&mut afc, uuid).await?
-        && let Some(bytes) =
-            read_afc_file_if_present(&mut afc, &resolved_path, MAX_PHOTO_BYTES).await?
-    {
-        found = Some((resolved_path, bytes));
+    if found.is_none() {
+        let device_key = provider
+            .get_pairing_file()
+            .await
+            .ok()
+            .and_then(|pf| pf.udid)
+            .map(|u| {
+                u.chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "default".to_string());
+        if let Some(resolved_path) =
+            resolve_synced_photo_path_via_sqlite(&mut afc, &device_key, uuid).await?
+            && let Some(bytes) =
+                read_afc_file_if_present(&mut afc, &resolved_path, MAX_PHOTO_BYTES).await?
+        {
+            found = Some((resolved_path, bytes));
+        }
     }
     let (remote_path, bytes) = found.with_context(|| {
         format!(
@@ -115,9 +129,19 @@ pub async fn pull_photo(
 
 async fn resolve_synced_photo_path_via_sqlite(
     afc: &mut AfcClient,
+    device_key: &str,
     uuid: &str,
 ) -> Result<Option<String>> {
-    let cache_path = std::env::temp_dir().join("litunes_photos_sqlite_cache.db");
+    let cache_dir = std::env::temp_dir()
+        .join(format!("litunes-photos-cache-{}", std::process::id()))
+        .join(device_key);
+    let _ = std::fs::create_dir_all(&cache_dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let cache_path = cache_dir.join("photos_sqlite_cache.db");
     let cache_fresh = std::fs::metadata(&cache_path)
         .ok()
         .and_then(|m| m.modified().ok())
@@ -130,8 +154,8 @@ async fn resolve_synced_photo_path_via_sqlite(
         else {
             return Ok(None);
         };
-        let wal_path = std::env::temp_dir().join("litunes_photos_sqlite_cache.db-wal");
-        let shm_path = std::env::temp_dir().join("litunes_photos_sqlite_cache.db-shm");
+        let wal_path = cache_dir.join("photos_sqlite_cache.db-wal");
+        let shm_path = cache_dir.join("photos_sqlite_cache.db-shm");
         let _ = std::fs::remove_file(&wal_path);
         let _ = std::fs::remove_file(&shm_path);
         std::fs::write(&cache_path, &db_bytes)
@@ -194,15 +218,19 @@ pub async fn add_photos(
 
     let mut pending = Vec::with_capacity(files.len());
     let mut pending_map: HashMap<String, PathBuf> = HashMap::new();
-    for &path in files {
+    let mut temp_converted: Vec<PathBuf> = Vec::new();
+    for (idx, &path) in files.iter().enumerate() {
         let ext = path
             .extension()
             .and_then(|s| s.to_str())
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
         ensure!(
-            matches!(ext.as_str(), "jpg" | "jpeg" | "png"),
-            "unsupported photo format '{}' (expected .jpg, .jpeg, or .png)",
+            matches!(
+                ext.as_str(),
+                "jpg" | "jpeg" | "png" | "webp" | "bmp" | "gif" | "tiff" | "tif"
+            ),
+            "unsupported photo format '{}' (expected .jpg, .jpeg, .png, .webp, .bmp, .gif, or .tiff)",
             path.display()
         );
         let meta = std::fs::metadata(path)
@@ -215,18 +243,46 @@ pub async fn add_photos(
             .map(|d| (d.as_secs() as i64) + MAC_EPOCH_OFFSET_SECS)
             .unwrap_or(mac_now);
         let uuid = new_uppercase_uuid_v4()?;
-        let filename = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("photo.jpg")
-            .to_string();
-        pending_map.insert(uuid.clone(), path.to_path_buf());
+        let (effective_path, filename) = if matches!(ext.as_str(), "jpg" | "jpeg" | "png") {
+            let fname = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("photo.jpg")
+                .to_string();
+            (path.to_path_buf(), fname)
+        } else {
+            let raw = std::fs::read(path)
+                .with_context(|| format!("reading photo {} for JPEG conversion", path.display()))?;
+            let normalized = crate::cover::normalize_for_device(&raw, 4096)
+                .with_context(|| format!("converting {} to JPEG for iOS Photos", path.display()))?;
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("photo");
+            let tmp = std::env::temp_dir().join(format!(
+                "litunes-photo-conv-{}-{idx}.jpg",
+                std::process::id()
+            ));
+            std::fs::write(&tmp, &normalized.bytes)?;
+            temp_converted.push(tmp.clone());
+            (tmp, format!("{stem}.jpg"))
+        };
+        pending_map.insert(uuid.clone(), effective_path);
         pending.push(PendingPhoto {
             uuid,
             filename,
             mac_timestamp,
         });
     }
+    struct TempCleanup(Vec<PathBuf>);
+    impl Drop for TempCleanup {
+        fn drop(&mut self) {
+            for p in &self.0 {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    let _temp_cleanup = TempCleanup(temp_converted);
 
     let mut afc = AfcClient::connect(provider)
         .await

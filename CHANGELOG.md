@@ -2,6 +2,30 @@
 
 All notable changes to **LiTunes** are documented in this file.
 
+## [0.3.0] - 2026-12-20
+
+### Added
+- **Pure-Rust Direct USB Fallback (`rusbmux/nusb`, `crates/litunes-core/src/direct_usb.rs`):** Automatically falls back to built-in direct USB multiplexing (`RusbmuxProvider`) with pairing-record persistence when no `usbmuxd` daemon is running (daemonless Linux / Windows), while continuing to use `usbmuxd.service` without USB conflicts whenever the daemon is active.
+- **Full `idevice` Feature Set & Native IPSW Restore (`idevice = "0.1.68"`, `features = ["full", "ring"]`):** Replaced the external `idevicerestore` binary invocation with built-in pure-Rust `idevice::services::restore` (`Ipsw`, `RestoredClient`, `TSSRequest`, `run_restore`), eliminating the last optional AUR dependency.
+- **Selective Streaming Backup (CLI `--only` & TUI Modal):** Streams `mobilebackup2` backups while discarding non-selected iOS 10+ files in-flight via a zero-disk-space `CountingSink` and an in-memory virtual `DLContentsOfDirectory` directory view (`MBErrorDomain/104` and `205` safe, verified on iOS 27.3), keeping backup metadata (`Info.plist`, `Manifest.plist`, `Status.plist`, `Manifest.db`) and only the requested categories (`sms`, `contacts`, `calls`, `notes`, `calendar`, `safari`, `voicemail`, `whatsapp`).
+- **Multi-Format Ebook Auto-Conversion (`ebook` crate):** Uploading DRM-free `MOBI`, `AZW`, `AZW3`, `FB2`, `CBZ`, or `TXT` files to Apple Books automatically converts them to `EPUB` in pure Rust before catalog sync.
+- **Smart Send Expansions:** Added `MKV`/`MOV`/`AVI`/`WebM` → Apple TV MP4 transcode (`sync:movie`) and `WebP`/`BMP`/`GIF`/`TIFF` → Synced Photos pure-Rust JPEG conversion (`sync:photo`) directly in Smart Send.
+- **More Pure-Rust Replacements:** `image` crate primary cover normalization (`cover.rs`, `ffmpeg` fallback only); `lofty` native audio tag & cover writing (`edit_media.rs`, `mount.rs`) for MP3/M4A/M4B/FLAC/OGG; `arboard` native clipboard in TUI (`wl-copy`/`xclip`/`xsel` fallback); pure-Rust `PATH` lookup replacing `which`.
+- **TUI Account Login/Logout & Auto-Connect:** Added interactive in-TUI Login (`L`) / Logout (`O`) for both **iCloud** (HSA2 push & SMS 2FA) and **App Store** (Apple SAP `X-Apple-ActionSignature` signing + 2FA), automatic device loading when plugging in an iPhone after TUI startup (no `F2` required), and local-timezone log timestamps (`chrono::Local`).
+- **AirPlay GStreamer Default & Pure-Rust mDNS Fallback:** Removed `mpv` dependency; AirPlay now defaults to **GStreamer (`gst-launch-1.0`)** with `ffplay` fallback, and verifies active `avahi-daemon` socket/liveness before using `avahi-publish` so systems without `avahi-daemon` seamlessly fall back to built-in pure-Rust `mdns-sd`.
+- **`litunes doctor` Updates:** Reports built-in `restore` (`idevice::services::restore`) and `usbmux` (`usbmuxd socket + rusbmux/nusb` fallback) directly.
+
+### Fixed
+- **App Store SAP Request Signing (`crates/litunes-apps`):** Wired `ipatool_core::sap::new_default_signer` into both CLI (`store_auth_login`) and TUI (`store_auth_login_step`), fixing Apple's empty HTTP 200/403 rejection on unsigned `MZFinance/authenticate` requests.
+- **Unified `sync_id` + `item_pid` Media Lookup (`edit_media.rs`, `verify.rs`):** Joined `item_store` so `media metadata`, `media artwork`, and post-upload `media verify` match both `sync_id` and `item_pid` cleanly.
+- **Panic-Free Embedded `ifuse` Mount/Unmount (`mount.rs`):** Avoided calling `rt.block_on()` directly inside an active Tokio runtime on TUI exit (`block_in_place` / dedicated thread fallback).
+- **Verified Live on iOS 27.3 (`iPhone16,2`):** Full USB + Wi-Fi CLI & TUI verification covering diagnostics (`10/10`), media upload/verify/edit/artwork/pull/remove, Smart Send, App Store SAP login + purchases, iCloud HSA2 2FA, full + selective streaming backup, 14-category encrypted backup export, and AirPlay mirroring.
+
+### Security & Concurrency Fixes
+- **Path Traversal & Memory Bounds:** Hardened `afc_io.rs::pull_dcim_all` (component validation + 4 MiB streamed chunked reads with per-file and cumulative byte limits), `app_docs.rs::normalize_docs_path` (rejects `..`/absolute escapes), and `litunes-backup/src/util.rs::resolve_attachment_path` (`canonicalize()` + `starts_with()`).
+- **Permissions & Platform Hardening:** Restricted generated `udev` rules from `MODE="0666"` to `MODE="0660", GROUP="plugdev", TAG+="uaccess"`; atomic `0600` creation with symlink check for `~/.config/litunes/icloud.json`; replaced Windows `cmd /C start` with `explorer.exe`; replaced `stty` password prompting in `litunes-cli` with RAII `rpassword`.
+- **Concurrency & HTTP:** Fixed `qr_import.rs` `Content-Disposition` header sanitization, `Notify` lost-wakeup race (`AtomicBool` + `Notify`), and full HTTP header read loop with timeout; serialized Wi-Fi heartbeat startup per UDID (`wifi.rs`); serialized TUI AFC mount/unmount with a generation counter (`apps/litunes-tui`); isolated `Photos.sqlite` cache per process (`photos_sync.rs`); moved blocking `ffmpeg`/`ffprobe` media prep into `spawn_blocking` (`media_sync.rs`).
+
 ## [0.2.1] - 2026-12-17
 
 ### Fixed & Hardened
@@ -18,7 +42,7 @@ All notable changes to **LiTunes** are documented in this file.
 - **Embedded FUSE3 Mount (`vendor/ifuse`):** Vendored `uncor3/ifuse-rs` so USB AFC mounting works without an external `ifuse` binary (requires only `fuse3`).
 - **Built-in App Store Client (`ipatool-core`):** Replaced `ipatool-bin` (AUR) with native Rust App Store auth, search, purchases, and `.ipa` downloads.
 - **iOS Apple TV Smart Video Converter (`anything -> MP4`):** 3-tier `ffprobe`/`ffmpeg` pipeline on movie upload (instant passthrough/remux with `-tag:v hvc1`, audio-only AAC, or full H.264 `yuv420p` transcode).
-- **Pure-Rust OSM Map Tiles (`image` crate) & Linux Sysfs Recovery/DFU Detection:** Replaced `imagemagick`, `libirecovery`, `scripts/litunes_firmware.py`, and `mpv` (AirPlay now defaults to `ffplay`, bundled with `ffmpeg`).
+- **Pure-Rust OSM Map Tiles (`image` crate) & Linux Sysfs Recovery/DFU Detection:** Replaced `imagemagick`, `libirecovery`, `scripts/litunes_firmware.py`, and `mpv` (AirPlay now defaults to `gstreamer` via `gst-launch-1.0`, with `ffplay` fallback).
 - **Wi-Fi Heartbeat Polish:** Skipped redundant TCP 62078 standby probes while connected over USB and cleaned finished heartbeat handles in the registry.
 - **Arch Packaging (`PKGBUILD`):** Reduced runtime dependencies to 4 base OS packages (`usbmuxd`, `fuse3`, `ffmpeg`, `xdg-utils`); removed `python`, `python-pyicloud/`, and `scripts/`.
 

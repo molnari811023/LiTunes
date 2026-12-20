@@ -118,15 +118,59 @@ pub fn session_dir() -> PathBuf {
 
 fn save_apple_id_config(apple_id: &str) {
     let cfg = config_file_path();
-    if let Some(parent) = cfg.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    let Some(parent) = cfg.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
     }
-    let body = serde_json::json!({ "apple_id": apple_id });
-    if let Ok(raw) = serde_json::to_string_pretty(&body)
-        && std::fs::write(&cfg, raw).is_ok()
+    #[cfg(unix)]
+    let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+
+    // Refuse to follow an existing symlink target.
+    if let Ok(meta) = std::fs::symlink_metadata(&cfg)
+        && meta.file_type().is_symlink()
     {
-        #[cfg(unix)]
-        let _ = std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o600));
+        eprintln!(
+            "Warning: refusing to overwrite symlinked iCloud config at {}",
+            cfg.display()
+        );
+        return;
+    }
+
+    let body = serde_json::json!({ "apple_id": apple_id });
+    let Ok(raw) = serde_json::to_string_pretty(&body) else {
+        return;
+    };
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = parent.join(format!(".icloud.json.{}.{nonce}.tmp", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut f) = opts.open(&tmp) {
+        let ok = (|| -> io::Result<()> {
+            #[cfg(unix)]
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            f.write_all(raw.as_bytes())?;
+            f.sync_all()?;
+            Ok(())
+        })()
+        .is_ok();
+        drop(f);
+        if ok {
+            if std::fs::rename(&tmp, &cfg).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 }
 
@@ -146,16 +190,14 @@ fn read_configured_apple_id() -> Option<String> {
 }
 
 fn has_saved_session_file(dir: &Path, apple_id: &str) -> bool {
-    let sanitized: String = apple_id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect::<String>()
-        .to_ascii_lowercase();
-    if sanitized.is_empty() {
-        return false;
+    let stem = icloud_rs::session::sanitize_apple_id(apple_id);
+    if !stem.is_empty()
+        && (dir.join(format!("{stem}.session.json")).is_file()
+            || dir.join(format!("{stem}.cookies.json")).is_file())
+    {
+        return true;
     }
-    dir.join(format!("{sanitized}.session.json")).is_file()
-        || dir.join(format!("{sanitized}.cookies.json")).is_file()
+    false
 }
 
 fn discover_any_session_file(dir: &Path) -> bool {
@@ -290,10 +332,12 @@ pub async fn login_interactive(
     {
         LoginOutcome::Authenticated(_) => {
             save_apple_id_config(&resolved_id);
-            if save_pw {
-                let _ = icloud_rs::session::set_keyring_password(&resolved_id, &password);
+            if save_pw
+                && let Err(e) = icloud_rs::session::set_keyring_password(&resolved_id, &password)
+            {
+                eprintln!("Warning: could not save iCloud password to OS keyring: {e}");
             }
-            println!("Signed in to iCloud as {resolved_id}.");
+            eprintln!("Signed in to iCloud as {resolved_id}.");
         }
         LoginOutcome::TwoFactorRequired {
             delivery,
@@ -301,16 +345,16 @@ pub async fn login_interactive(
             mut bridge,
         } => {
             if bridge.is_some() {
-                println!("2FA prompt sent to your trusted Apple device(s) ({delivery}).");
+                eprintln!("2FA prompt sent to your trusted Apple device(s) ({delivery}).");
             } else {
-                println!("Two-factor authentication required ({delivery}).");
+                eprintln!("Two-factor authentication required ({delivery}).");
             }
 
             let can_sms = !trusted_phones.is_empty();
             if can_sms {
-                println!("Trusted phone numbers for SMS fallback:");
+                eprintln!("Trusted phone numbers for SMS fallback:");
                 for p in &trusted_phones {
-                    println!(
+                    eprintln!(
                         "  [{}] {}",
                         p.id,
                         p.number_with_dial_code.as_deref().unwrap_or("phone")
@@ -348,10 +392,12 @@ pub async fn login_interactive(
             }
 
             save_apple_id_config(&resolved_id);
-            if save_pw {
-                let _ = icloud_rs::session::set_keyring_password(&resolved_id, &password);
+            if save_pw
+                && let Err(e) = icloud_rs::session::set_keyring_password(&resolved_id, &password)
+            {
+                eprintln!("Warning: could not save iCloud password to OS keyring: {e}");
             }
-            println!(
+            eprintln!(
                 "2FA verified and trusted session saved to {}.",
                 session_dir().display()
             );
@@ -359,6 +405,168 @@ pub async fn login_interactive(
     }
 
     Ok(status())
+}
+
+/// Held state between TUI/GUI iCloud password login and 2FA code submission.
+pub struct PendingIcloud2fa {
+    apple_id: String,
+    password: String,
+    client: IcloudClient,
+    bridge: Option<icloud_rs::hsa2_bridge::TrustedDeviceBridge>,
+    trusted_phones: Vec<icloud_rs::auth::TrustedPhone>,
+    sms_phone_idx: Option<usize>,
+}
+
+impl std::fmt::Debug for PendingIcloud2fa {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingIcloud2fa")
+            .field("apple_id", &self.apple_id)
+            .field("trusted_phones_count", &self.trusted_phones.len())
+            .finish()
+    }
+}
+
+#[derive(Debug)]
+pub enum TuiIcloudLoginOutcome {
+    Authenticated(IcloudStatus),
+    TwoFactorRequired {
+        delivery: String,
+        trusted_phones: Vec<String>,
+        pending: PendingIcloud2fa,
+    },
+}
+
+/// Non-interactive iCloud login step 1 (never reads from stdin; safe for TUI/GUI).
+pub async fn tui_login_start(apple_id: &str, password: &str) -> Result<TuiIcloudLoginOutcome> {
+    let resolved_id = apple_id.trim().to_string();
+    ensure!(!resolved_id.is_empty(), "Apple ID cannot be empty");
+    ensure!(!password.is_empty(), "Password cannot be empty");
+
+    let cfg = ClientConfig {
+        apple_id: resolved_id.clone(),
+        session_dir: Some(session_dir()),
+        china_mainland: std::env::var("ICLOUD_CHINA")
+            .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"))
+            .unwrap_or(false),
+    };
+    let mut client = IcloudClient::new(cfg).map_err(|e| anyhow!("{e}"))?;
+
+    match client
+        .authenticate(Some(password), true)
+        .await
+        .map_err(|e| anyhow!("{e}"))?
+    {
+        LoginOutcome::Authenticated(_) => {
+            save_apple_id_config(&resolved_id);
+            let _ = icloud_rs::session::set_keyring_password(&resolved_id, password);
+            Ok(TuiIcloudLoginOutcome::Authenticated(status()))
+        }
+        LoginOutcome::TwoFactorRequired {
+            delivery,
+            trusted_phones,
+            bridge,
+        } => {
+            let phone_labels = trusted_phones
+                .iter()
+                .map(|p| {
+                    p.number_with_dial_code
+                        .clone()
+                        .unwrap_or_else(|| p.id.to_string())
+                })
+                .collect();
+            Ok(TuiIcloudLoginOutcome::TwoFactorRequired {
+                delivery,
+                trusted_phones: phone_labels,
+                pending: PendingIcloud2fa {
+                    apple_id: resolved_id,
+                    password: password.to_string(),
+                    client,
+                    bridge,
+                    trusted_phones,
+                    sms_phone_idx: None,
+                },
+            })
+        }
+    }
+}
+
+/// Request an SMS 2FA code for a pending TUI iCloud login (1-based index, defaults to 1).
+pub async fn tui_login_request_sms(
+    mut pending: PendingIcloud2fa,
+    one_based_index: usize,
+) -> Result<(String, PendingIcloud2fa)> {
+    ensure!(
+        !pending.trusted_phones.is_empty(),
+        "No trusted phone numbers available for SMS 2FA"
+    );
+    let idx = one_based_index
+        .saturating_sub(1)
+        .min(pending.trusted_phones.len() - 1);
+    let phone = pending.trusted_phones[idx].clone();
+    pending
+        .client
+        .request_sms_2fa(&phone)
+        .await
+        .map_err(|e| anyhow!("{e}"))?;
+    pending.sms_phone_idx = Some(idx);
+    let label = phone
+        .number_with_dial_code
+        .unwrap_or_else(|| phone.id.to_string());
+    Ok((label, pending))
+}
+
+/// Complete a pending TUI iCloud login with the 6-digit 2FA code.
+pub async fn tui_login_verify_2fa(
+    mut pending: PendingIcloud2fa,
+    code: &str,
+) -> Result<IcloudStatus> {
+    let trimmed = code.trim();
+    ensure!(
+        trimmed.len() == 6 && trimmed.chars().all(|c| c.is_ascii_digit()),
+        "Please enter a 6-digit numeric 2FA code"
+    );
+    if let Some(idx) = pending.sms_phone_idx {
+        let phone = pending.trusted_phones[idx].clone();
+        pending
+            .client
+            .verify_sms_2fa(&phone, trimmed)
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+    } else if let Some(ref mut bridge) = pending.bridge {
+        pending
+            .client
+            .verify_bridge_2fa(bridge, trimmed)
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+    } else {
+        pending
+            .client
+            .verify_trusted_device_2fa(trimmed)
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+    }
+    save_apple_id_config(&pending.apple_id);
+    let _ = icloud_rs::session::set_keyring_password(&pending.apple_id, &pending.password);
+    Ok(status())
+}
+
+/// Sign out of iCloud and clear saved session + OS keyring password.
+pub async fn tui_logout() -> Result<String> {
+    let Some(apple_id) = read_configured_apple_id() else {
+        return Ok("Not signed in to iCloud.".to_string());
+    };
+    let cfg = ClientConfig::new(&apple_id).with_session_dir(Some(session_dir()));
+    let mut client = IcloudClient::new(cfg).map_err(|e| anyhow!("{e}"))?;
+    let _ = client.auth_status().await;
+    let outcome = client
+        .logout(false, false)
+        .await
+        .map_err(|e| anyhow!("{e}"))?;
+    let _ = icloud_rs::session::delete_keyring_password(&apple_id);
+    Ok(format!(
+        "Signed out of iCloud ({apple_id}, remote_confirmed={}).",
+        outcome.remote_confirmed
+    ))
 }
 
 /// Query typed iCloud storage breakdown (`IcloudStorageInfo`).

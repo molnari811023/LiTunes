@@ -104,6 +104,7 @@ pub struct QrImportServer {
     pub file_count: usize,
     cancel: Arc<Notify>,
     download_done: Arc<Notify>,
+    download_done_flag: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl QrImportServer {
@@ -114,8 +115,30 @@ impl QrImportServer {
 
     /// Wait until at least one file download (`/raw/<idx>` or `/download/<idx>`) completes.
     pub async fn wait_for_download(&self) {
-        self.download_done.notified().await;
+        use std::sync::atomic::Ordering;
+        loop {
+            let notified = self.download_done.notified();
+            if self.download_done_flag.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+            if self.download_done_flag.load(Ordering::Acquire) {
+                return;
+            }
+        }
     }
+}
+
+fn sanitize_header_filename(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '"' | '\\' | ';' | '\r' | '\n') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 fn query_has_valid_token(path: &str, expected: &str) -> bool {
@@ -146,17 +169,39 @@ async fn handle_http_client(
     base_url: &str,
     token: &str,
     download_done: &Notify,
+    download_done_flag: &std::sync::atomic::AtomicBool,
 ) {
     let peer = socket.peer_addr().ok();
-    let mut buf = [0u8; 2048];
-    let Ok(n) = socket.read(&mut buf).await else {
+    const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+    let mut raw_buf = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 2048];
+    let read_res = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let n = socket.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            raw_buf.extend_from_slice(&chunk[..n]);
+            if raw_buf[0] == 0x16 {
+                break;
+            }
+            if raw_buf.windows(4).any(|w| w == b"\r\n\r\n")
+                || raw_buf.len() >= MAX_HTTP_HEADER_BYTES
+            {
+                break;
+            }
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await;
+    if read_res.is_err() || raw_buf.is_empty() {
         return;
-    };
-    if n > 0 && buf[0] == 0x16 {
+    }
+    if raw_buf[0] == 0x16 {
         eprintln!("[qr-import] TLS ClientHello received from {peer:?} (Safari tried HTTPS on HTTP port)");
         return;
     }
-    let req = String::from_utf8_lossy(&buf[..n]);
+    let req = String::from_utf8_lossy(&raw_buf);
     let path = req
         .lines()
         .next()
@@ -208,15 +253,17 @@ async fn handle_http_client(
             && let Some(file_path) = files.get(idx)
             && let Ok(bytes) = tokio::fs::read(file_path).await
         {
-            let filename = file_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("media.bin");
+            let filename = sanitize_header_filename(
+                file_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("media.bin"),
+            );
             let mime = mime_for_path(file_path);
             let disp = if is_download {
-                format!("attachment; filename=\"{}\"", filename.replace('"', "_"))
+                format!("attachment; filename=\"{filename}\"")
             } else {
-                format!("inline; filename=\"{}\"", filename.replace('"', "_"))
+                format!("inline; filename=\"{filename}\"")
             };
             let header = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nCache-Control: no-store, no-cache, must-revalidate, max-age=0\r\nPragma: no-cache\r\nContent-Disposition: {disp}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -226,6 +273,7 @@ async fn handle_http_client(
             let _ = socket.write_all(&bytes).await;
             let _ = socket.flush().await;
             if is_download {
+                download_done_flag.store(true, std::sync::atomic::Ordering::Release);
                 download_done.notify_waiters();
             }
             return;
@@ -311,6 +359,8 @@ pub async fn start_qr_import_server(
     let cancel_bg = cancel.clone();
     let download_done = Arc::new(Notify::new());
     let download_bg = download_done.clone();
+    let download_done_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let download_flag_bg = download_done_flag.clone();
     let files_arc = Arc::new(files);
     let file_count = files_arc.len();
     let token_bg = token.clone();
@@ -325,8 +375,9 @@ pub async fn start_qr_import_server(
                     let url_req = base_url.clone();
                     let tok_req = token_bg.clone();
                     let done_req = download_bg.clone();
+                    let flag_req = download_flag_bg.clone();
                     tokio::spawn(async move {
-                        handle_http_client(socket, &files_req, &url_req, &tok_req, &done_req).await;
+                        handle_http_client(socket, &files_req, &url_req, &tok_req, &done_req, &flag_req).await;
                     });
                 }
             }
@@ -342,6 +393,7 @@ pub async fn start_qr_import_server(
         file_count,
         cancel,
         download_done,
+        download_done_flag,
     })
 }
 

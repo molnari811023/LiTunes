@@ -16,7 +16,7 @@ default-members = ["apps/litunes-cli"]
 resolver = "3"
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 
@@ -25,7 +25,7 @@ anyhow = "1"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
-idevice = { version = "=0.1.68", default-features = false, features = ["usbmuxd", "tcp", "ring", "pair", "location_simulation", "syslog_relay", "afc", "heartbeat", "mdns", "installation_proxy", "house_arrest", "springboardservices", "mobilebackup2", "notification_proxy", "diagnostics_relay", "crashreportcopymobile", "misagent", "screenshotr"] }
+idevice = { version = "=0.1.68", default-features = false, features = ["full", "ring"] }
 mdns-sd = "0.13"
 plist = "1.8"
 qrcode = { version = "0.14", default-features = false }

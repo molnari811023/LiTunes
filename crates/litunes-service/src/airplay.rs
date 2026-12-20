@@ -21,24 +21,26 @@ use tokio::sync::oneshot;
 /// Video player backend for AirPlay Screen Mirroring.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum AirPlayPlayer {
-    Mpv,
     #[default]
+    Gstreamer,
     Ffplay,
 }
 
 impl AirPlayPlayer {
-    /// Parse player name (`mpv` or `ffplay`).
+    /// Parse player name (`gstreamer`/`gst` or `ffplay`).
     pub fn parse(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "" | "mpv" => Ok(Self::Mpv),
+            "" | "gstreamer" | "gst" => Ok(Self::Gstreamer),
             "ffplay" => Ok(Self::Ffplay),
-            other => anyhow::bail!("unsupported AirPlay player '{other}' (expected 'mpv' or 'ffplay')"),
+            other => anyhow::bail!(
+                "unsupported AirPlay player '{other}' (expected 'gstreamer' or 'ffplay')"
+            ),
         }
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Mpv => "mpv",
+            Self::Gstreamer => "gstreamer",
             Self::Ffplay => "ffplay",
         }
     }
@@ -57,7 +59,7 @@ impl Default for AirPlayConfig {
         Self {
             name: "LiTunes-AirPlay".to_string(),
             port: 7000,
-            player: AirPlayPlayer::Ffplay,
+            player: AirPlayPlayer::Gstreamer,
         }
     }
 }
@@ -177,6 +179,24 @@ impl PipeVideoSession {
                 let _ = child.wait();
                 return;
             };
+            let stderr_handle = child.stderr.take().map(|stderr| {
+                let cb = event_cb.clone();
+                let pname = player.as_str();
+                std::thread::spawn(move || {
+                    use std::io::{BufRead, BufReader};
+                    let mut lines_sent = 0usize;
+                    for line in BufReader::new(stderr).lines().map_while(std::result::Result::ok) {
+                        let t = line.trim();
+                        if t.is_empty() {
+                            continue;
+                        }
+                        if lines_sent < 8 {
+                            (cb)(AirPlayEvent::Error(format!("{pname}: {t}")));
+                            lines_sent += 1;
+                        }
+                    }
+                })
+            });
 
             while let Ok(chunk) = rx.recv() {
                 if stdin.write_all(&chunk).is_err() {
@@ -187,6 +207,9 @@ impl PipeVideoSession {
             drop(stdin);
             let _ = child.kill();
             let _ = child.wait();
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
         });
 
         Self {
@@ -276,7 +299,7 @@ impl PipeAudioSession {
     }
 
     /// AAC-ELD (iOS Screen Mirroring) and ALAC access units are wrapped into a streaming
-    /// Matroska container (one cluster per packet) and piped to `mpv` / `ffplay`, whose
+    /// Matroska container (one cluster per packet) and piped to `gstreamer` / `ffplay`, whose
     /// built-in FFmpeg decoders handle both codecs natively.
     fn spawn_encoded(player: AirPlayPlayer, format: AudioFormat) -> Self {
         let (codec_id, codec_private, frames_per_packet): (&'static str, Vec<u8>, u64) =
@@ -428,17 +451,22 @@ fn alac_magic_cookie(format: AudioFormat) -> Vec<u8> {
 
 fn spawn_encoded_audio_player(player: AirPlayPlayer) -> std::io::Result<Child> {
     match player {
-        AirPlayPlayer::Mpv => Command::new("mpv")
+        AirPlayPlayer::Gstreamer => Command::new("gst-launch-1.0")
             .args([
-                "--no-video",
-                "--no-cache",
-                "--untimed",
-                "--demuxer=lavf",
-                "--demuxer-lavf-format=matroska",
-                "--demuxer-lavf-probesize=32",
-                "--demuxer-lavf-analyzeduration=0",
-                "--title=LiTunes AirPlay Audio",
-                "-",
+                "-q",
+                "fdsrc",
+                "fd=0",
+                "!",
+                "matroskademux",
+                "!",
+                "decodebin",
+                "!",
+                "audioconvert",
+                "!",
+                "audioresample",
+                "!",
+                "autoaudiosink",
+                "sync=false",
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -501,16 +529,22 @@ fn spawn_audio_player(player: AirPlayPlayer, format: AudioFormat) -> std::io::Re
     let rate = format.sample_rate.to_string();
     let ch = format.channels.to_string();
     match player {
-        AirPlayPlayer::Mpv => Command::new("mpv")
+        AirPlayPlayer::Gstreamer => Command::new("gst-launch-1.0")
             .args([
-                "--no-video",
-                "--no-cache",
-                "--untimed",
-                "--demuxer=rawaudio",
-                &format!("--demuxer-rawaudio-rate={rate}"),
-                &format!("--demuxer-rawaudio-channels={ch}"),
-                "--demuxer-rawaudio-format=float",
-                "-",
+                "-q",
+                "fdsrc",
+                "fd=0",
+                "!",
+                &format!(
+                    "audio/x-raw,format=F32LE,rate={rate},channels={ch},layout=interleaved"
+                ),
+                "!",
+                "audioconvert",
+                "!",
+                "audioresample",
+                "!",
+                "autoaudiosink",
+                "sync=false",
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -574,31 +608,51 @@ impl AudioHandler for ReceiverAudioHandler {
 
 fn spawn_player(player: AirPlayPlayer) -> std::io::Result<Child> {
     match player {
-        AirPlayPlayer::Mpv => Command::new("mpv")
+        AirPlayPlayer::Gstreamer => Command::new("gst-launch-1.0")
             .args([
-                "--no-cache",
-                "--profile=low-latency",
-                "--untimed",
-                "--title=LiTunes AirPlay Mirror",
-                "--demuxer=lavf",
-                "--demuxer-lavf-format=h264",
-                "-",
+                "-q",
+                "fdsrc",
+                "fd=0",
+                "!",
+                "h264parse",
+                "!",
+                "avdec_h264",
+                "max-threads=1",
+                "!",
+                "queue",
+                "max-size-buffers=2",
+                "leaky=downstream",
+                "!",
+                "videoconvert",
+                "!",
+                "videoscale",
+                "!",
+                "autovideosink",
+                "sync=false",
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn(),
         AirPlayPlayer::Ffplay => Command::new("ffplay")
             .args([
-                "-fflags",
-                "nobuffer",
-                "-flags",
-                "low_delay",
-                "-framedrop",
-                "-window_title",
-                "LiTunes AirPlay Mirror",
                 "-f",
                 "h264",
+                "-fflags",
+                "nobuffer+fastseek+discardcorrupt",
+                "-flags",
+                "low_delay",
+                "-probesize",
+                "32",
+                "-analyzeduration",
+                "0",
+                "-framedrop",
+                "-threads",
+                "1",
+                "-vf",
+                "setpts=N/60/TB",
+                "-window_title",
+                "LiTunes AirPlay Mirror",
                 "-i",
                 "pipe:0",
             ])
@@ -636,6 +690,11 @@ impl MdnsPublisher {
     }
 }
 
+fn avahi_daemon_reachable() -> bool {
+    std::path::Path::new("/run/avahi-daemon/socket").exists()
+        || std::path::Path::new("/var/run/avahi-daemon/socket").exists()
+}
+
 fn spawn_cli_mdns(
     program: &str,
     extra_domain: Option<&str>,
@@ -644,6 +703,9 @@ fn spawn_cli_mdns(
     port: u16,
     txt: &BTreeMap<String, String>,
 ) -> std::result::Result<Option<Child>, std::io::Error> {
+    if program == "avahi-publish" && !avahi_daemon_reachable() {
+        return Ok(None);
+    }
     let mut cmd = Command::new(program);
     cmd.arg(if program == "avahi-publish" { "-s" } else { "-R" })
         .arg(name)
@@ -657,14 +719,21 @@ fn spawn_cli_mdns(
     }
     cmd.stdout(Stdio::null()).stderr(Stdio::null());
     match cmd.spawn() {
-        Ok(child) => Ok(Some(child)),
+        Ok(mut child) => {
+            // Verify the CLI publisher did not immediately exit (e.g. daemon not running).
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            if let Ok(Some(_status)) = child.try_wait() {
+                return Ok(None);
+            }
+            Ok(Some(child))
+        }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),
     }
 }
 
 fn start_mdns_advertisement(info: &rsplay::ServiceInfo) -> Result<(&'static str, MdnsPublisher)> {
-    if let Some(airplay) = spawn_cli_mdns(
+    if let Some(mut airplay) = spawn_cli_mdns(
         "avahi-publish",
         None,
         &info.airplay_name,
@@ -672,16 +741,18 @@ fn start_mdns_advertisement(info: &rsplay::ServiceInfo) -> Result<(&'static str,
         info.port,
         &info.airplay_txt,
     )? {
-        let raop = spawn_cli_mdns(
+        if let Some(raop) = spawn_cli_mdns(
             "avahi-publish",
             None,
             &info.raop_name,
             "_raop._tcp",
             info.port,
             &info.raop_txt,
-        )?
-        .context("spawning avahi-publish for _raop._tcp")?;
-        return Ok(("avahi-publish", MdnsPublisher::ChildPair { airplay, raop }));
+        )? {
+            return Ok(("avahi-publish", MdnsPublisher::ChildPair { airplay, raop }));
+        }
+        let _ = airplay.kill();
+        let _ = airplay.wait();
     }
 
     if let Some(airplay) = spawn_cli_mdns(

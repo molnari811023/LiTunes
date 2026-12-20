@@ -119,6 +119,7 @@ async fn read_catalogue(
     let types = media_types_sql(kind)?;
     let sql = format!(
         "SELECT i.item_pid,
+                COALESCE(NULLIF(s.sync_id, 0), i.item_pid),
                 COALESCE(e.title, ''),
                 COALESCE(b.path, ''),
                 COALESCE(e.location, ''),
@@ -130,30 +131,42 @@ async fn read_catalogue(
                   LIMIT 1)
            FROM item i
            JOIN item_extra e USING(item_pid)
+           LEFT JOIN item_store s USING(item_pid)
            LEFT JOIN base_location b ON i.base_location_id = b.base_location_id
           WHERE i.media_type IN ({types})"
     );
     let rows = with_media_db_ro(afc, |conn| {
         let mut statement = conn.prepare(&sql)?;
         let mapped = statement.query_map([], |row| {
-            let pid: i64 = row.get(0)?;
-            let base: String = row.get(2)?;
-            let leaf: String = row.get(3)?;
+            let item_pid: i64 = row.get(0)?;
+            let sync_pid: i64 = row.get(1)?;
+            let base: String = row.get(3)?;
+            let leaf: String = row.get(4)?;
             Ok((
-                pid,
+                item_pid,
+                sync_pid,
                 CatalogueRow {
-                    title: row.get(1)?,
+                    title: row.get(2)?,
                     location: location_path(&base, &leaf),
-                    db_size: row.get::<_, i64>(4)?.max(0) as u64,
-                    cover_relative: row.get::<_, Option<String>>(5)?.filter(|s| !s.is_empty()),
+                    db_size: row.get::<_, i64>(5)?.max(0) as u64,
+                    cover_relative: row.get::<_, Option<String>>(6)?.filter(|s| !s.is_empty()),
                 },
             ))
         })?;
         let mut out = HashMap::new();
         for row in mapped {
-            let (pid, catalogue) = row?;
-            if wanted.is_none_or(|wanted| wanted.contains(&pid)) {
-                out.insert(pid, catalogue);
+            let (item_pid, sync_pid, catalogue) = row?;
+            match wanted {
+                None => {
+                    out.insert(sync_pid, catalogue);
+                }
+                Some(w) if w.contains(&sync_pid) => {
+                    out.insert(sync_pid, catalogue);
+                }
+                Some(w) if w.contains(&item_pid) => {
+                    out.insert(item_pid, catalogue);
+                }
+                _ => {}
             }
         }
         Ok(out)

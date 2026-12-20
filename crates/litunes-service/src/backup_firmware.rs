@@ -45,8 +45,10 @@ pub struct ServiceCommandResult {
     pub report: Option<serde_json::Value>,
 }
 
+#[allow(dead_code)]
 const DEFAULT_STREAM_IDLE_TIMEOUT_SECS: u64 = 600;
 
+#[allow(dead_code)]
 fn configured_timeout(default_secs: u64) -> std::time::Duration {
     std::env::var("LITUNES_CMD_TIMEOUT_SECS")
         .ok()
@@ -223,6 +225,7 @@ pub async fn run_backup(
     run_backup_streaming(udid, backup_dir, full, |_| {}).await
 }
 
+#[allow(dead_code)]
 async fn run_streaming_cmd<F>(
     program: &str,
     args: &[String],
@@ -242,6 +245,7 @@ where
     .await
 }
 
+#[allow(dead_code)]
 async fn run_streaming_cmd_with_idle_timeout<F>(
     program: &str,
     args: &[String],
@@ -392,16 +396,171 @@ fn check_mb2_reply(reply: Option<plist::Dictionary>, action: &str) -> Result<()>
     Ok(())
 }
 
+/// Categories supported by selective streaming `mobilebackup2` (`--only`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BackupCategory {
+    Sms,
+    Contacts,
+    Calls,
+    Notes,
+    Calendar,
+    Safari,
+    Voicemail,
+    Whatsapp,
+}
+
+/// Compute the 40-char lowercase SHA-1 fileID used by iOS 10+ `mobilebackup2` (`SHA1("Domain-RelativePath")`).
+pub fn backup_file_id(domain: &str, rel_path: &str) -> String {
+    use sha1::{Digest, Sha1};
+    let mut h = Sha1::new();
+    h.update(domain.as_bytes());
+    h.update(b"-");
+    h.update(rel_path.as_bytes());
+    let digest = h.finalize();
+    let mut hex = String::with_capacity(40);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+impl BackupCategory {
+    fn db_specs(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::Sms => &[("HomeDomain", "Library/SMS/sms.db")],
+            Self::Contacts => &[
+                ("HomeDomain", "Library/AddressBook/AddressBook.sqlitedb"),
+                ("HomeDomain", "Library/AddressBook/AddressBookImages.sqlitedb"),
+            ],
+            Self::Calls => &[("HomeDomain", "Library/CallHistoryDB/CallHistory.storedata")],
+            Self::Notes => &[("AppDomainGroup-group.com.apple.notes", "NoteStore.sqlite")],
+            Self::Calendar => &[("HomeDomain", "Library/Calendar/Calendar.sqlitedb")],
+            Self::Safari => &[
+                ("HomeDomain", "Library/Safari/Bookmarks.db"),
+                ("HomeDomain", "Library/Safari/History.db"),
+            ],
+            Self::Voicemail => &[("HomeDomain", "Library/Voicemail/voicemail.db")],
+            Self::Whatsapp => &[(
+                "AppDomainGroup-group.net.whatsapp.WhatsApp.shared",
+                "ChatStorage.sqlite",
+            )],
+        }
+    }
+
+    pub fn file_ids(self) -> Vec<String> {
+        let mut ids = Vec::new();
+        for &(domain, rel) in self.db_specs() {
+            ids.push(backup_file_id(domain, rel));
+            ids.push(backup_file_id(domain, &format!("{rel}-wal")));
+            ids.push(backup_file_id(domain, &format!("{rel}-shm")));
+        }
+        ids
+    }
+}
+
+/// Parse a comma-separated `--only` category list (e.g. `"sms,contacts,calls,notes"`).
+pub fn parse_backup_categories(spec: &str) -> Result<Vec<BackupCategory>> {
+    let mut out = Vec::new();
+    for raw in spec.split(',') {
+        let token = raw.trim().to_ascii_lowercase();
+        if token.is_empty() {
+            continue;
+        }
+        let cat = match token.as_str() {
+            "sms" | "messages" | "imessage" => BackupCategory::Sms,
+            "contacts" | "addressbook" => BackupCategory::Contacts,
+            "calls" | "callhistory" => BackupCategory::Calls,
+            "notes" => BackupCategory::Notes,
+            "calendar" | "calendars" => BackupCategory::Calendar,
+            "safari" => BackupCategory::Safari,
+            "voicemail" => BackupCategory::Voicemail,
+            "whatsapp" => BackupCategory::Whatsapp,
+            other => anyhow::bail!(
+                "unknown backup category '{other}' (supported: sms, contacts, calls, notes, calendar, safari, voicemail, whatsapp)"
+            ),
+        };
+        if !out.contains(&cat) {
+            out.push(cat);
+        }
+    }
+    ensure!(
+        !out.is_empty(),
+        "empty --only category list (supported: sms, contacts, calls, notes, calendar, safari, voicemail, whatsapp)"
+    );
+    Ok(out)
+}
+
+fn is_backup_metadata_file(name: &str) -> bool {
+    matches!(
+        name,
+        "Info.plist"
+            | "Manifest.plist"
+            | "Status.plist"
+            | "Manifest.db"
+            | "Manifest.db-wal"
+            | "Manifest.db-shm"
+    )
+}
+
+fn is_two_hex_bucket(name: &str) -> bool {
+    name.len() == 2 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Zero-disk-space sink that counts written bytes so selective streaming
+/// backups can report accurate `DLFileSize` metadata in `DLContentsOfDirectory`
+/// without writing discarded payloads to disk.
+struct CountingSink {
+    bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl std::io::Write for CountingSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.bytes
+            .fetch_add(buf.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// `FsBackupDelegate` wrapper that streams throttled percentage/byte progress
-/// lines to a channel so CLI and TUI show live progress during built-in
-/// `mobilebackup2` runs (especially over Wi-Fi).
+/// lines to a channel and optionally discards non-selected files to a
+/// zero-disk-space `CountingSink` during selective streaming `mobilebackup2`
+/// runs (`--only`), while maintaining an in-memory virtual directory view so
+/// iOS's end-of-backup `DLContentsOfDirectory` integrity check succeeds without
+/// `MBErrorDomain/205`.
 struct ProgressFsBackupDelegate {
     tx: tokio::sync::mpsc::UnboundedSender<String>,
     last_emit: std::sync::Mutex<std::time::Instant>,
+    allowed_file_ids: Option<std::collections::HashSet<String>>,
+    allowed_buckets: Option<std::collections::HashSet<String>>,
+    kept_files: std::sync::atomic::AtomicU64,
+    skipped_files: std::sync::atomic::AtomicU64,
+    virtual_files: std::sync::Mutex<
+        std::collections::HashMap<
+            std::path::PathBuf,
+            (
+                std::sync::Arc<std::sync::atomic::AtomicU64>,
+                std::time::SystemTime,
+            ),
+        >,
+    >,
+    virtual_dirs: std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
 }
 
 impl ProgressFsBackupDelegate {
-    fn new(tx: tokio::sync::mpsc::UnboundedSender<String>) -> Self {
+    fn new(
+        tx: tokio::sync::mpsc::UnboundedSender<String>,
+        allowed_file_ids: Option<std::collections::HashSet<String>>,
+    ) -> Self {
+        let allowed_buckets = allowed_file_ids.as_ref().map(|ids| {
+            ids.iter()
+                .filter_map(|id| id.get(..2).map(|p| p.to_ascii_lowercase()))
+                .collect()
+        });
         Self {
             tx,
             last_emit: std::sync::Mutex::new(
@@ -409,7 +568,42 @@ impl ProgressFsBackupDelegate {
                     .checked_sub(std::time::Duration::from_secs(5))
                     .unwrap_or_else(std::time::Instant::now),
             ),
+            allowed_file_ids,
+            allowed_buckets,
+            kept_files: std::sync::atomic::AtomicU64::new(0),
+            skipped_files: std::sync::atomic::AtomicU64::new(0),
+            virtual_files: std::sync::Mutex::new(std::collections::HashMap::new()),
+            virtual_dirs: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
+    }
+
+    fn should_keep_file(&self, path: &Path) -> bool {
+        let Some(ref allowed) = self.allowed_file_ids else {
+            return true;
+        };
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            return true;
+        };
+        if is_backup_metadata_file(name) {
+            return true;
+        }
+        allowed.contains(&name.to_ascii_lowercase())
+    }
+
+    fn record_virtual_parents(&self, path: &Path) {
+        if let Some(parent) = path.parent()
+            && let Ok(mut dirs) = self.virtual_dirs.lock()
+        {
+            dirs.insert(parent.to_path_buf());
+        }
+    }
+
+    fn counts(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering;
+        (
+            self.kept_files.load(Ordering::Relaxed),
+            self.skipped_files.load(Ordering::Relaxed),
+        )
     }
 }
 
@@ -444,7 +638,22 @@ impl idevice::services::mobilebackup2::BackupDelegate for ProgressFsBackupDelega
                 + 'a,
         >,
     > {
-        idevice::services::mobilebackup2::FsBackupDelegate.create_file_write(path)
+        use std::sync::atomic::Ordering;
+        if self.should_keep_file(path) {
+            self.kept_files.fetch_add(1, Ordering::Relaxed);
+            idevice::services::mobilebackup2::FsBackupDelegate.create_file_write(path)
+        } else {
+            self.skipped_files.fetch_add(1, Ordering::Relaxed);
+            let bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let now = std::time::SystemTime::now();
+            if let Ok(mut files) = self.virtual_files.lock() {
+                files.insert(path.to_path_buf(), (std::sync::Arc::clone(&bytes), now));
+            }
+            self.record_virtual_parents(path);
+            Box::pin(async move {
+                Ok(Box::new(CountingSink { bytes }) as Box<dyn std::io::Write + Send>)
+            })
+        }
     }
     fn create_dir_all<'a>(
         &'a self,
@@ -452,6 +661,16 @@ impl idevice::services::mobilebackup2::BackupDelegate for ProgressFsBackupDelega
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = std::result::Result<(), idevice::IdeviceError>> + Send + 'a>,
     > {
+        if let Some(ref buckets) = self.allowed_buckets
+            && let Some(name) = path.file_name().and_then(|s| s.to_str())
+            && is_two_hex_bucket(name)
+            && !buckets.contains(&name.to_ascii_lowercase())
+        {
+            if let Ok(mut dirs) = self.virtual_dirs.lock() {
+                dirs.insert(path.to_path_buf());
+            }
+            return Box::pin(async { Ok(()) });
+        }
         idevice::services::mobilebackup2::FsBackupDelegate.create_dir_all(path)
     }
     fn remove<'a>(
@@ -460,6 +679,17 @@ impl idevice::services::mobilebackup2::BackupDelegate for ProgressFsBackupDelega
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = std::result::Result<(), idevice::IdeviceError>> + Send + 'a>,
     > {
+        if self.allowed_file_ids.is_some() {
+            if let Ok(mut files) = self.virtual_files.lock() {
+                files.retain(|k, _| k != path && !k.starts_with(path));
+            }
+            if let Ok(mut dirs) = self.virtual_dirs.lock() {
+                dirs.retain(|k| k != path && !k.starts_with(path));
+            }
+            if !path.exists() {
+                return Box::pin(async { Ok(()) });
+            }
+        }
         idevice::services::mobilebackup2::FsBackupDelegate.remove(path)
     }
     fn rename<'a>(
@@ -469,6 +699,51 @@ impl idevice::services::mobilebackup2::BackupDelegate for ProgressFsBackupDelega
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = std::result::Result<(), idevice::IdeviceError>> + Send + 'a>,
     > {
+        if self.allowed_file_ids.is_some() {
+            let mut moved_virtual = false;
+            if let Ok(mut files) = self.virtual_files.lock() {
+                if let Some(entry) = files.remove(from) {
+                    files.insert(to.to_path_buf(), entry);
+                    moved_virtual = true;
+                } else {
+                    let matching: Vec<_> = files
+                        .keys()
+                        .filter(|k| k.starts_with(from))
+                        .cloned()
+                        .collect();
+                    for old_k in matching {
+                        if let Some(entry) = files.remove(&old_k)
+                            && let Ok(rel) = old_k.strip_prefix(from)
+                        {
+                            files.insert(to.join(rel), entry);
+                            moved_virtual = true;
+                        }
+                    }
+                }
+            }
+            if let Ok(mut dirs) = self.virtual_dirs.lock() {
+                let matching: Vec<_> = dirs
+                    .iter()
+                    .filter(|k| k.as_path() == from || k.starts_with(from))
+                    .cloned()
+                    .collect();
+                for old_d in matching {
+                    dirs.remove(&old_d);
+                    if let Ok(rel) = old_d.strip_prefix(from) {
+                        dirs.insert(to.join(rel));
+                    }
+                }
+            }
+            if moved_virtual {
+                self.record_virtual_parents(to);
+            }
+            if !from.exists() {
+                return Box::pin(async { Ok(()) });
+            }
+            if !self.should_keep_file(from) || !self.should_keep_file(to) {
+                return Box::pin(async { Ok(()) });
+            }
+        }
         idevice::services::mobilebackup2::FsBackupDelegate.rename(from, to)
     }
     fn copy<'a>(
@@ -478,18 +753,66 @@ impl idevice::services::mobilebackup2::BackupDelegate for ProgressFsBackupDelega
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = std::result::Result<(), idevice::IdeviceError>> + Send + 'a>,
     > {
+        if self.allowed_file_ids.is_some() {
+            if let Ok(mut files) = self.virtual_files.lock()
+                && let Some((counter, mtime)) = files.get(src).cloned()
+            {
+                let sz = counter.load(std::sync::atomic::Ordering::Relaxed);
+                files.insert(
+                    dst.to_path_buf(),
+                    (
+                        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(sz)),
+                        mtime,
+                    ),
+                );
+                drop(files);
+                self.record_virtual_parents(dst);
+                return Box::pin(async { Ok(()) });
+            }
+            if !src.exists() || !self.should_keep_file(src) || !self.should_keep_file(dst) {
+                return Box::pin(async { Ok(()) });
+            }
+        }
         idevice::services::mobilebackup2::FsBackupDelegate.copy(src, dst)
     }
     fn exists<'a>(
         &'a self,
         path: &'a Path,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        if self.allowed_file_ids.is_some() {
+            let in_files = self
+                .virtual_files
+                .lock()
+                .map(|f| f.contains_key(path))
+                .unwrap_or(false);
+            if in_files {
+                return Box::pin(async { true });
+            }
+            let in_dirs = self
+                .virtual_dirs
+                .lock()
+                .map(|d| d.contains(path))
+                .unwrap_or(false);
+            if in_dirs {
+                return Box::pin(async { true });
+            }
+        }
         idevice::services::mobilebackup2::FsBackupDelegate.exists(path)
     }
     fn is_dir<'a>(
         &'a self,
         path: &'a Path,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        if self.allowed_file_ids.is_some() {
+            let in_dirs = self
+                .virtual_dirs
+                .lock()
+                .map(|d| d.contains(path))
+                .unwrap_or(false);
+            if in_dirs {
+                return Box::pin(async { true });
+            }
+        }
         idevice::services::mobilebackup2::FsBackupDelegate.is_dir(path)
     }
     fn list_dir<'a>(
@@ -506,7 +829,78 @@ impl idevice::services::mobilebackup2::BackupDelegate for ProgressFsBackupDelega
                 + 'a,
         >,
     > {
-        idevice::services::mobilebackup2::FsBackupDelegate.list_dir(path)
+        if self.allowed_file_ids.is_none() {
+            return idevice::services::mobilebackup2::FsBackupDelegate.list_dir(path);
+        }
+        let target = path.to_path_buf();
+        let virt_dirs: Vec<String> = self
+            .virtual_dirs
+            .lock()
+            .map(|dirs| {
+                dirs.iter()
+                    .filter(|d| d.parent() == Some(target.as_path()))
+                    .filter_map(|d| d.file_name().and_then(|s| s.to_str()).map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let virt_files: Vec<(String, u64, std::time::SystemTime)> = self
+            .virtual_files
+            .lock()
+            .map(|files| {
+                files
+                    .iter()
+                    .filter(|(p, _)| p.parent() == Some(target.as_path()))
+                    .filter_map(|(p, (cnt, mtime))| {
+                        let name = p.file_name()?.to_str()?.to_string();
+                        Some((
+                            name,
+                            cnt.load(std::sync::atomic::Ordering::Relaxed),
+                            *mtime,
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Box::pin(async move {
+            let mut merged: std::collections::BTreeMap<
+                String,
+                idevice::services::mobilebackup2::DirEntryInfo,
+            > = std::collections::BTreeMap::new();
+            if let Ok(real_entries) =
+                idevice::services::mobilebackup2::FsBackupDelegate
+                    .list_dir(&target)
+                    .await
+            {
+                for entry in real_entries {
+                    merged.insert(entry.name.clone(), entry);
+                }
+            }
+            for name in virt_dirs {
+                merged
+                    .entry(name.clone())
+                    .or_insert(idevice::services::mobilebackup2::DirEntryInfo {
+                        name,
+                        is_dir: true,
+                        is_file: false,
+                        size: 0,
+                        modified: None,
+                    });
+            }
+            for (name, size, modified) in virt_files {
+                merged.insert(
+                    name.clone(),
+                    idevice::services::mobilebackup2::DirEntryInfo {
+                        name,
+                        is_dir: false,
+                        is_file: true,
+                        size,
+                        modified: Some(modified),
+                    },
+                );
+            }
+            Ok(merged.into_values().collect())
+        })
     }
     fn on_progress(&self, p: idevice::services::mobilebackup2::BackupProgress) {
         let should_emit = self
@@ -525,10 +919,19 @@ impl idevice::services::mobilebackup2::BackupDelegate for ProgressFsBackupDelega
             return;
         }
         let mb = p.session_bytes_done as f64 / (1024.0 * 1024.0);
-        let msg = if p.overall_progress >= 0.0 {
-            format!("Backup progress: {:.0}% ({mb:.1} MB)", p.overall_progress.clamp(0.0, 100.0))
+        let filter_suffix = if self.allowed_file_ids.is_some() {
+            let (kept, skipped) = self.counts();
+            format!(" [kept {kept}, discarded {skipped}]")
         } else {
-            format!("Backup transferring... ({mb:.1} MB)")
+            String::new()
+        };
+        let msg = if p.overall_progress >= 0.0 {
+            format!(
+                "Backup progress: {:.0}% ({mb:.1} MB){filter_suffix}",
+                p.overall_progress.clamp(0.0, 100.0)
+            )
+        } else {
+            format!("Backup transferring... ({mb:.1} MB){filter_suffix}")
         };
         let _ = self.tx.send(msg);
     }
@@ -735,11 +1138,38 @@ pub async fn run_backup_streaming<F>(
     udid: Option<&str>,
     backup_dir: &Path,
     full: bool,
+    on_progress: F,
+) -> Result<ServiceCommandResult>
+where
+    F: FnMut(String) + Send,
+{
+    run_backup_streaming_filtered(udid, backup_dir, full, None, on_progress).await
+}
+
+/// Run a full or selective (`only`) streaming `mobilebackup2` backup.
+/// When `only` is `Some`, non-matching files are discarded in-flight via `std::io::sink()`
+/// so only the selected databases and backup metadata are written to disk.
+pub async fn run_backup_streaming_filtered<F>(
+    udid: Option<&str>,
+    backup_dir: &Path,
+    full: bool,
+    only: Option<&[BackupCategory]>,
     mut on_progress: F,
 ) -> Result<ServiceCommandResult>
 where
     F: FnMut(String) + Send,
 {
+    let allowed_file_ids: Option<std::collections::HashSet<String>> = only.map(|cats| {
+        cats.iter()
+            .flat_map(|c| c.file_ids())
+            .collect()
+    });
+    if let Some(cats) = only {
+        on_progress(format!(
+            "Selective streaming backup enabled for categories: {:?} (unmatched files discarded in-flight)",
+            cats
+        ));
+    }
     let (dev, provider) = litunes_core::connect_provider(udid).await?;
     let transport_label = match dev.transport {
         litunes_core::TransportKind::Usb => "USB",
@@ -808,7 +1238,7 @@ where
     // Everything that touches the sync lock runs in this block so the lock is
     // always released and the AFC fd always closed (dropping an AFC fd
     // unclosed panics), even when the backup fails.
-    let outcome: Result<Option<plist::Dictionary>> = async {
+    let outcome: Result<(Option<plist::Dictionary>, (u64, u64))> = async {
         for attempt in 0..50u32 {
             match lockfile.lock(AfcLockOp::ExclusiveLock).await {
                 Ok(()) => break,
@@ -863,7 +1293,7 @@ where
                 }
             });
         }
-        let delegate = ProgressFsBackupDelegate::new(prog_tx);
+        let delegate = ProgressFsBackupDelegate::new(prog_tx, allowed_file_ids);
         let backup = mb2.backup_from_path(backup_dir, Some(&dev.udid), options, &delegate);
         tokio::pin!(backup);
         let mut prog_open = true;
@@ -891,7 +1321,8 @@ where
                 },
             }
         };
-        Ok(reply)
+        let counts = delegate.counts();
+        Ok((reply, counts))
     }
     .await;
 
@@ -904,7 +1335,7 @@ where
     drop(afc);
     post_sync_notification(&*provider, NP_SYNC_DID_FINISH).await;
 
-    let reply = outcome?;
+    let (reply, (kept, skipped)) = outcome?;
     if passcode_prompted {
         on_progress("Device passcode accepted, finishing backup...".into());
     }
@@ -912,16 +1343,39 @@ where
     verify_backup_status_plist(backup_dir, &dev.udid)?;
     on_progress("Backup completed.".into());
 
+    let summary = if only.is_some() {
+        format!(
+            "Selective backup completed for {} at {} (kept {kept} files, discarded {skipped} files)",
+            dev.udid,
+            backup_dir.join(&dev.udid).display()
+        )
+    } else {
+        format!(
+            "Backup completed for {} at {}",
+            dev.udid,
+            backup_dir.join(&dev.udid).display()
+        )
+    };
+
     Ok(ServiceCommandResult {
         report: None,
         command: "backup".into(),
         ok: true,
-        output: format!(
-            "Backup completed for {} at {}",
-            dev.udid,
-            backup_dir.join(&dev.udid).display()
-        ),
+        output: summary,
     })
+}
+
+pub async fn run_backup_filtered(
+    udid: Option<&str>,
+    backup_dir: &Path,
+    full: bool,
+    only_spec: Option<&str>,
+) -> Result<ServiceCommandResult> {
+    let cats = match only_spec {
+        Some(spec) => Some(parse_backup_categories(spec)?),
+        None => None,
+    };
+    run_backup_streaming_filtered(udid, backup_dir, full, cats.as_deref(), |_| {}).await
 }
 
 /// Restore a backup from `backup_dir` onto the connected device using pure-Rust `mobilebackup2`.
@@ -988,37 +1442,217 @@ where
     })
 }
 
-/// Update or clean-restore iOS using a local `.ipsw` file via `idevicerestore`.
+/// Update or clean-restore iOS using a local `.ipsw` file via pure-Rust `idevice::services::restore`.
 pub async fn run_idevicerestore_streaming<F>(
     udid: Option<&str>,
     ipsw_path: &Path,
     erase: bool,
-    on_progress: F,
+    mut on_progress: F,
 ) -> Result<ServiceCommandResult>
 where
     F: FnMut(String) + Send,
 {
+    use idevice::services::restore::{
+        ProviderDataPorts, RestoreContext, RestoreOptions, RestoreProgressEvent, RestoredClient,
+        ipsw::{Ipsw, component_path},
+        progress_channel, run_restore,
+    };
+    use idevice::tss::{TSSRequest, extract_img4_ticket, select_build_identity};
+
     ensure!(
         ipsw_path.is_file(),
         "IPSW file not found: {}",
         ipsw_path.display()
     );
-    let mut args = Vec::new();
-    if let Some(u) = udid {
-        args.push("--udid".into());
-        args.push(u.into());
-    }
-    if erase {
-        args.push("--erase".into());
-    }
-    args.push("--no-input".into());
-    args.push(ipsw_path.display().to_string());
     let label = if erase {
         "ipsw-erase-restore"
     } else {
         "ipsw-update"
     };
-    run_streaming_cmd("idevicerestore", &args, label, on_progress).await
+    let behavior = if erase { "Erase" } else { "Update" };
+
+    on_progress(format!(
+        "Opening IPSW {} ({behavior} mode via native idevice restore)...",
+        ipsw_path.display()
+    ));
+    let ipsw_file = tokio::fs::File::open(ipsw_path)
+        .await
+        .with_context(|| format!("opening IPSW {}", ipsw_path.display()))?;
+    let mut ipsw = Ipsw::new(tokio::io::BufReader::new(ipsw_file))
+        .await
+        .context("parsing IPSW archive")?;
+    let build_manifest = ipsw
+        .build_manifest()
+        .await
+        .context("reading BuildManifest.plist from IPSW")?;
+
+    on_progress("Connecting to restore-mode device (com.apple.mobile.restored)...".into());
+    let (_dev, provider) = litunes_core::connect_provider(udid)
+        .await
+        .context("connecting to device for restore")?;
+    let idev = provider
+        .connect(RestoredClient::SERVICE_PORT)
+        .await
+        .context("connecting to restore port 62078")?;
+    let mut restored = RestoredClient::connect(idev).await.context(
+        "connecting to com.apple.mobile.restored (device must be in Restore/Recovery mode)",
+    )?;
+
+    let hw_info = restored
+        .hardware_info()
+        .await
+        .context("querying restored HardwareInfo")?;
+    let board_id = hw_info
+        .get("BoardID")
+        .and_then(|v| v.as_unsigned_integer())
+        .context("HardwareInfo missing BoardID")?;
+    let chip_id = hw_info
+        .get("ChipID")
+        .and_then(|v| v.as_unsigned_integer())
+        .context("HardwareInfo missing ChipID")?;
+    let ecid = restored.ecid().await.context("querying device ECID")?;
+    on_progress(format!(
+        "Restore device identified: ChipID=0x{chip_id:X}, BoardID=0x{board_id:X}, ECID=0x{ecid:X}"
+    ));
+
+    let build_identity = select_build_identity(&build_manifest, board_id, chip_id, Some(behavior))
+        .or_else(|_| select_build_identity(&build_manifest, board_id, chip_id, None))
+        .context("matching BuildIdentity not found in IPSW BuildManifest.plist")?;
+
+    on_progress("Requesting personalized ApImg4Ticket from Apple TSS...".into());
+    let mut tss_params = plist::Dictionary::new();
+    tss_params.insert("ApBoardID".into(), board_id.into());
+    tss_params.insert("ApChipID".into(), chip_id.into());
+    tss_params.insert("ApECID".into(), ecid.into());
+    let mut ap_nonce_bytes: Option<Vec<u8>> = None;
+    if let Ok(nonce) = restored.query_value("ApNonce").await {
+        if let Some(d) = nonce.as_data() {
+            ap_nonce_bytes = Some(d.to_vec());
+        }
+        tss_params.insert("ApNonce".into(), nonce);
+    }
+    let mut sep_nonce_bytes: Option<Vec<u8>> = None;
+    if let Ok(sep_nonce) = restored.query_value("SEPNonce").await {
+        if let Some(d) = sep_nonce.as_data() {
+            sep_nonce_bytes = Some(d.to_vec());
+        }
+        tss_params.insert("ApSepNonce".into(), sep_nonce);
+    }
+    if let Ok(prod) = restored.query_value("ProductionMode").await {
+        tss_params.insert("ApProductionMode".into(), prod);
+    }
+    if let Ok(sec) = restored.query_value("SecurityMode").await {
+        tss_params.insert("ApSecurityMode".into(), sec);
+    }
+    if let Ok(dom) = restored.query_value("SecurityDomain").await {
+        tss_params.insert("ApSecurityDomain".into(), dom);
+    }
+
+    let mut tss_req = TSSRequest::new();
+    tss_req.set_ap_img4_ticket(true);
+    tss_req.add_common_tags(board_id, chip_id, ecid, ap_nonce_bytes, sep_nonce_bytes);
+    tss_req.add_ap_tags(build_identity);
+    tss_req
+        .populate_from_manifest(build_identity, &tss_params, None)
+        .context("populating TSS request from BuildManifest")?;
+    let tss_resp = tss_req
+        .send()
+        .await
+        .context("sending TSS personalization request")?;
+    let tss_dict = tss_resp
+        .as_dictionary()
+        .context("TSS response was not a plist dictionary")?;
+    let tss_ticket = extract_img4_ticket(tss_dict).context("extracting ApImg4Ticket")?;
+
+    // Extract root filesystem DMG to a temporary file so ASR can seek/stream it.
+    let tmp_os_path = std::env::temp_dir().join(format!(
+        "litunes-restore-os-{}.dmg",
+        std::process::id()
+    ));
+    let mut os_file_opt: Option<tokio::fs::File> = None;
+    if let Ok(os_entry) = component_path(build_identity, "OS") {
+        on_progress(format!("Extracting filesystem image ({os_entry})..."));
+        let mut out_file = tokio::fs::File::create(&tmp_os_path)
+            .await
+            .with_context(|| format!("creating temp DMG {}", tmp_os_path.display()))?;
+        ipsw.extract_to_writer(&os_entry, &mut out_file)
+            .await
+            .with_context(|| format!("extracting {os_entry} from IPSW"))?;
+        drop(out_file);
+        os_file_opt = Some(tokio::fs::File::open(&tmp_os_path).await?);
+    }
+
+    let mut restore_opts = RestoreOptions::new();
+    restore_opts.update_baseband = false;
+    let mut opts_dict = restore_opts.build();
+    if !erase {
+        opts_dict.insert("UpdateInstall".into(), true.into());
+    }
+
+    let (prog_tx, mut prog_rx) = progress_channel();
+    let mut data_ports = ProviderDataPorts {
+        provider: &*provider,
+    };
+
+    let restore_res = {
+        let ctx = RestoreContext {
+            restored: &mut restored,
+            build_identity,
+            board_id,
+            chip_id,
+            ecid,
+            tss_ticket: &tss_ticket,
+            components: &mut ipsw,
+            filesystem: os_file_opt
+                .as_mut()
+                .map(|f| f as &mut dyn idevice::services::restore::FilesystemImage),
+            data_ports: &mut data_ports,
+            progress: Some(prog_tx),
+            cancel: None,
+        };
+
+        let restore_fut = run_restore(ctx, opts_dict);
+        tokio::pin!(restore_fut);
+
+        loop {
+            tokio::select! {
+                res = &mut restore_fut => break res,
+                ev = prog_rx.recv() => {
+                    if let Some(event) = ev {
+                        match event {
+                            RestoreProgressEvent::Operation { operation, progress } => {
+                                on_progress(format!("Restore operation {operation}: {progress}%"));
+                            }
+                            RestoreProgressEvent::Step(step) => {
+                                on_progress(format!("Restore step: {step}"));
+                            }
+                            RestoreProgressEvent::Transfer { component, sent, total } => {
+                                if let Some(tot) = total {
+                                    on_progress(format!("Streaming {component}: {sent}/{tot} bytes"));
+                                } else {
+                                    on_progress(format!("Streaming {component}: {sent} bytes"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    let _ = tokio::fs::remove_file(&tmp_os_path).await;
+    restore_res.context("native idevice restore failed")?;
+    on_progress("Restore completed.".into());
+
+    Ok(ServiceCommandResult {
+        report: None,
+        command: label.into(),
+        ok: true,
+        output: format!(
+            "Native IPSW {behavior} restore completed ({})",
+            ipsw_path.display()
+        ),
+    })
 }
 
 /// Factory reset (Erase All Content & Settings) over `com.apple.mobilebackup2` (`confirm_erase` must be true).
@@ -1487,11 +2121,11 @@ pub struct UdevRuleReport {
 /// Returns udev rules allowing non-root USB access to Apple Normal, Recovery, and DFU devices.
 pub fn udev_rule() -> UdevRuleReport {
     const RULES: &str = r#"# Apple iPhone/iPad (Normal, Recovery, DFU, WTF) non-root USB access
-SUBSYSTEM=="usb", ATTR{idVendor}=="05ac", ATTR{idProduct}=="12a8", MODE="0666", TAG+="uaccess"
-SUBSYSTEM=="usb", ATTR{idVendor}=="05ac", ATTR{idProduct}=="1281", MODE="0666", TAG+="uaccess"
-SUBSYSTEM=="usb", ATTR{idVendor}=="05ac", ATTR{idProduct}=="1227", MODE="0666", TAG+="uaccess"
-SUBSYSTEM=="usb", ATTR{idVendor}=="05ac", ATTR{idProduct}=="1222", MODE="0666", TAG+="uaccess"
-SUBSYSTEM=="usb", ATTR{idVendor}=="05ac", MODE="0666", TAG+="uaccess""#;
+SUBSYSTEM=="usb", ATTR{idVendor}=="05ac", ATTR{idProduct}=="12a8", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="05ac", ATTR{idProduct}=="1281", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="05ac", ATTR{idProduct}=="1227", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="05ac", ATTR{idProduct}=="1222", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTR{idVendor}=="05ac", MODE="0660", GROUP="plugdev", TAG+="uaccess""#;
     UdevRuleReport {
         target_file: "/etc/udev/rules.d/39-apple-mobile-device.rules",
         rules: RULES,
@@ -1619,5 +2253,72 @@ mod tests {
             "unexpected err: {err}"
         );
         assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn backup_file_id_matches_known_ios_hashes() {
+        assert_eq!(
+            backup_file_id("HomeDomain", "Library/SMS/sms.db"),
+            "3d0d7e5fb2ce288813306e4d4636395e047a3d28"
+        );
+        assert_eq!(
+            backup_file_id("HomeDomain", "Library/AddressBook/AddressBook.sqlitedb"),
+            "31bb7ba8914766d4ba40d6dfb6113c8b614be442"
+        );
+        assert_eq!(
+            backup_file_id("HomeDomain", "Library/CallHistoryDB/CallHistory.storedata"),
+            "5a4935c78a5255723f707230a451d79c540d2741"
+        );
+        assert_eq!(
+            backup_file_id("AppDomainGroup-group.com.apple.notes", "NoteStore.sqlite"),
+            "4f98687d8ab0d6d1a371110e6b7300f6e465bef2"
+        );
+        let cats = parse_backup_categories("sms, contacts, notes").unwrap();
+        assert_eq!(
+            cats,
+            vec![BackupCategory::Sms, BackupCategory::Contacts, BackupCategory::Notes]
+        );
+        assert!(parse_backup_categories("unknown_cat").is_err());
+    }
+
+    #[tokio::test]
+    async fn selective_backup_delegate_discards_unmatched_files_in_flight() {
+        use idevice::services::mobilebackup2::BackupDelegate;
+        let tmp = std::env::temp_dir().join(format!("litunes-selective-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let allowed: std::collections::HashSet<String> = BackupCategory::Sms
+            .file_ids()
+            .into_iter()
+            .collect();
+        let delegate = ProgressFsBackupDelegate::new(tx, Some(allowed));
+
+        // Allowed SMS DB is written to disk.
+        let sms_path = tmp.join("3d").join("3d0d7e5fb2ce288813306e4d4636395e047a3d28");
+        delegate.create_dir_all(sms_path.parent().unwrap()).await.unwrap();
+        let mut w = delegate.create_file_write(&sms_path).await.unwrap();
+        w.write_all(b"sms-data").unwrap();
+        drop(w);
+        assert_eq!(std::fs::read(&sms_path).unwrap(), b"sms-data");
+
+        // Root metadata file is always written to disk.
+        let manifest = tmp.join("Manifest.plist");
+        let mut mw = delegate.create_file_write(&manifest).await.unwrap();
+        mw.write_all(b"plist").unwrap();
+        drop(mw);
+        assert_eq!(std::fs::read(&manifest).unwrap(), b"plist");
+
+        // Unrelated file is discarded to sink() and never created on disk.
+        let other_dir = tmp.join("aa");
+        delegate.create_dir_all(&other_dir).await.unwrap();
+        assert!(!other_dir.exists());
+        let other_file = other_dir.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let mut ow = delegate.create_file_write(&other_file).await.unwrap();
+        ow.write_all(b"huge-unwanted-payload").unwrap();
+        drop(ow);
+        assert!(!other_file.exists());
+        assert_eq!(delegate.counts(), (2, 1));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

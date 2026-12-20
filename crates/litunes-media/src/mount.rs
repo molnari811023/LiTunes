@@ -82,11 +82,53 @@ fn detect_image_ext(path: &Path) -> &'static str {
 }
 
 fn has_bin(name: &str) -> bool {
-    Command::new("which")
-        .arg(name)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(name);
+        if !cand.is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = fs::metadata(&cand)
+                && meta.permissions().mode() & 0o111 != 0
+            {
+                return true;
+            }
+        }
+        #[cfg(not(unix))]
+        return true;
+    }
+    false
+}
+
+fn embed_cover_with_lofty(dst_audio: &Path, jpeg_bytes: Vec<u8>) -> bool {
+    use lofty::config::WriteOptions;
+    use lofty::file::{AudioFile, TaggedFileExt};
+    use lofty::picture::{MimeType, Picture, PictureType};
+    use lofty::tag::Tag;
+
+    let Ok(mut tagged) = lofty::read_from_path(dst_audio) else {
+        return false;
+    };
+    let tag_type = tagged.primary_tag_type();
+    if tagged.primary_tag().is_none() {
+        tagged.insert_tag(Tag::new(tag_type));
+    }
+    let Some(tag) = tagged.primary_tag_mut() else {
+        return false;
+    };
+    tag.remove_picture_type(PictureType::CoverFront);
+    tag.push_picture(Picture::new_unchecked(
+        PictureType::CoverFront,
+        Some(MimeType::Jpeg),
+        None,
+        jpeg_bytes,
+    ));
+    tagged.save_to_path(dst_audio, WriteOptions::default()).is_ok()
 }
 
 fn embed_cover_and_copy(
@@ -97,20 +139,30 @@ fn embed_cover_and_copy(
     if let Some(parent) = dst_audio.parent() {
         fs::create_dir_all(parent)?;
     }
-    if let Some(cover) = cover_path {
-        if cover.is_file() && has_bin("ffmpeg") {
-            let ext = dst_audio
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| format!(".{}", e.to_ascii_lowercase()))
-                .unwrap_or_default();
-            if matches!(ext.as_str(), ".mp3" | ".m4a" | ".m4b" | ".mp4" | ".flac") {
-                // Normalize TIFF/GIF/BMP/WebP/PNG to a white-flattened JPEG;
-                // M4A/M4B reject TIFF outright and Apple expects JPEG.
-                let normalized = fs::read(cover).ok().and_then(|raw| {
-                    crate::cover::normalize_for_device(&raw, crate::cover::DEFAULT_MAX_PX).ok()
-                });
-                if let Some(cover_jpeg) = normalized {
+    if let Some(cover) = cover_path
+        && cover.is_file()
+    {
+        let ext = dst_audio
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{}", e.to_ascii_lowercase()))
+            .unwrap_or_default();
+        if matches!(ext.as_str(), ".mp3" | ".m4a" | ".m4b" | ".mp4" | ".flac" | ".ogg") {
+            // Normalize TIFF/GIF/BMP/WebP/PNG to a white-flattened JPEG;
+            // M4A/M4B reject TIFF outright and Apple expects JPEG.
+            let normalized = fs::read(cover).ok().and_then(|raw| {
+                crate::cover::normalize_for_device(&raw, crate::cover::DEFAULT_MAX_PX).ok()
+            });
+            if let Some(cover_jpeg) = normalized {
+                // Pure-Rust primary path via `lofty` for audio containers (no ffmpeg needed).
+                if matches!(ext.as_str(), ".mp3" | ".m4a" | ".m4b" | ".flac" | ".ogg") {
+                    fs::copy(src_audio, dst_audio)?;
+                    if embed_cover_with_lofty(dst_audio, cover_jpeg.bytes.clone()) {
+                        return Ok(());
+                    }
+                }
+                // Fallback to ffmpeg (e.g. .mp4 video or if lofty couldn't write this file).
+                if has_bin("ffmpeg") {
                     let tmp_cover = PathBuf::from(format!("{}.cover.jpg", dst_audio.display()));
                     if fs::write(&tmp_cover, &cover_jpeg.bytes).is_ok() {
                         let tmp_out = PathBuf::from(format!("{}.tmp{ext}", dst_audio.display()));
@@ -320,17 +372,30 @@ pub fn mount_afc_embedded(udid: Option<&str>, afc_mount: &Path) -> Result<()> {
     }
     .mount_point(afc_mount);
 
-    let mount_res = match tokio::runtime::Handle::try_current() {
-        Ok(rt) => rt.block_on(builder.mount()),
+    let handle = match tokio::runtime::Handle::try_current() {
+        Ok(rt) if rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| rt.block_on(builder.mount()))
+                .map_err(|e| anyhow::anyhow!("Embedded ifuse mount failed: {e}"))?
+        }
+        Ok(_) => std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| anyhow::anyhow!("creating tokio runtime for embedded ifuse: {e}"))?;
+            rt.block_on(builder.mount())
+                .map_err(|e| anyhow::anyhow!("Embedded ifuse mount failed: {e}"))
+        })
+        .join()
+        .map_err(|_| anyhow::anyhow!("Embedded ifuse mount thread panicked"))??,
         Err(_) => {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .context("creating tokio runtime for embedded ifuse")?;
             rt.block_on(builder.mount())
+                .map_err(|e| anyhow::anyhow!("Embedded ifuse mount failed: {e}"))?
         }
     };
-    let handle = mount_res.map_err(|e| anyhow::anyhow!("Embedded ifuse mount failed: {e}"))?;
     let cell = EMBEDDED_MOUNT.get_or_init(|| std::sync::Mutex::new(None));
     if let Ok(mut guard) = cell.lock() {
         *guard = Some(handle);
@@ -349,13 +414,21 @@ fn stop_embedded_mount() {
         && let Ok(mut guard) = cell.lock()
         && let Some(handle) = guard.take()
     {
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            let _ = rt.block_on(handle.unmount());
-        } else if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            let _ = rt.block_on(handle.unmount());
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) if rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                let _ = tokio::task::block_in_place(|| rt.block_on(handle.unmount()));
+            }
+            _ => {
+                let _ = std::thread::spawn(move || {
+                    if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        let _ = rt.block_on(handle.unmount());
+                    }
+                })
+                .join();
+            }
         }
     }
 }

@@ -2,14 +2,14 @@
 
 Complete feature inventory derived from the `Litunes-rust` workspace (`crates/*` and `apps/*`).
 
-> **Updated (2026-12-17, v0.2.0):** LiTunes is now **100% native Rust** with **zero Python** and **zero required AUR dependencies**. Built-in Rust crates replace `python-pyicloud` (`icloud-rs`), `libimobiledevice` (`idevice`), `ifuse` (`vendor/ifuse`), `ipatool-bin` (`ipatool-core`), `imagemagick` (`image`), `mpv` (`ffplay` default), `libirecovery` (Linux sysfs), and `scripts/litunes_backup*.py` (`vendor/crabapple` + `crates/litunes-backup`).
+> **Updated (2026-12-20, Unreleased / post-v0.2.1):** LiTunes is **100% native Rust** with **zero Python** and **zero AUR dependencies**. Built-in Rust crates replace `python-pyicloud` (`icloud-rs`), `libimobiledevice` & `idevicerestore` (`idevice` with `full` features), `usbmuxd` (automatic built-in `rusbmux/nusb` direct USB fallback when no daemon is running), `ifuse` (`vendor/ifuse`), `ipatool-bin` (`ipatool-core`), `imagemagick` (`image`), `mpv` (`gstreamer` default), `libirecovery` (Linux sysfs), and `scripts/litunes_backup*.py` (`vendor/crabapple` + `crates/litunes-backup`).
 
 ---
 
 ## 1. Core Device Discovery, Transport & Dashboard (`litunes-core`)
 
-- **Multi-Device Discovery (`list_devices`)**: Enumerates all USB and Wi-Fi connected iOS devices via `usbmuxd`, reporting UDID, connection type, and basic device identity.
-- **USB-Priority Transport & Direct Wi-Fi (`connect_provider`)**: Prefers USB over Wi-Fi when the same device is reachable on both transports; falls back to Wi-Fi TCP (`62078`) with TLS (`EnableServiceSSL: true`) and `com.apple.mobile.heartbeat` (`run_wifi_heartbeat`).
+- **Multi-Device Discovery (`list_devices`)**: Enumerates all USB and Wi-Fi connected iOS devices via `usbmuxd` (or built-in `rusbmux/nusb` direct USB fallback when no daemon is running) + mDNS, reporting UDID, connection type, and basic device identity.
+- **USB-Priority Transport, Direct USB (`rusbmux`) & Direct Wi-Fi (`connect_provider`)**: Prefers `usbmuxd` USB over Network when the daemon is active; falls back automatically to pure-Rust direct USB (`direct_usb.rs` / `RusbmuxProvider` with pairing-record persistence) when no `usbmuxd` daemon is running; falls back to Wi-Fi TCP (`62078`) with TLS (`EnableServiceSSL: true`) and per-UDID serialized `com.apple.mobile.heartbeat`.
 - **Device Overview (`read_device_summary`)**:
   - Model identifier to marketing name mapping for **iPhone, iPad and iPod touch** (through iPhone 18 / iPad Pro M5), with Wi-Fi / Cellular variants.
   - `DeviceClass`, `ActivationState`, `HardwarePlatform` → Apple Silicon CPU name mapping (legacy `s5l*` SoCs and current `t81xx` chips; e.g. `t8160` → `Apple A20 Pro`), `CPUArchitecture`, iOS version, build version, serial number, capacity, and battery level.
@@ -39,8 +39,8 @@ Complete feature inventory derived from the `Litunes-rust` workspace (`crates/*`
 - **Native AirTraffic / ATC Sync (`atc.rs`, `signing.rs`, `media_sync.rs`)**:
   - Pure-Rust ATC plist framing and Grappa `.cig` signing (`GrappaSigner`) for `Media` and `Ringtone` dataclasses.
   - Upload (`add_media_items`) and remove (`remove_media_items`) for Music, Audiobooks (`.m4b`, `.mp3` with `ffmpeg` conversion), Movies (`.mp4`, `.m4v` — with 3-tier `anything -> MP4` iOS Apple TV smart converter: passthrough/remux `-c copy -movflags +faststart` + `-tag:v hvc1`, audio-only AAC, or full H.264 `yuv420p` transcode), Podcasts, and Ringtones (`.m4r`).
-  - Uploads select/normalize cover art through `cover.rs`, reuse one cover ID for identical images, and report per item whether a cover was present, converted, or skipped (with the reason).
-  - Metadata tag inspection (`inspect_local_media_tags`), metadata editing (`edit_media_item`), cover artwork updates, and category clearing (`clear_media_category`).
+  - Uploads select/normalize cover art natively in Rust via the `image` crate (`cover.rs`, `ffmpeg` fallback only), reuse one cover ID for identical images, and report per item whether a cover was present, converted, or skipped (with the reason).
+  - Metadata tag inspection (`inspect_local_media_tags`), native Rust audio metadata & cover writing (`lofty` for MP3/M4A/M4B/FLAC/OGG, `ffmpeg` for video) with unified `item_store.sync_id` + `item.item_pid` lookup (`edit_media_item`), cover artwork updates, and category clearing (`clear_media_category`).
   - Progress callbacks (`add_media_items_with_progress`, `MediaAddProgress`) and an optional read-back verification (`add_media_items_with_options`) keep the CLI/TUI informed and honest about what the phone actually stored.
 - **Read-Back Verification (`verify.rs`)**:
   - `verify_written_items` polls `MediaLibrary.sqlitedb` after `SyncFinished` (the phone may still be committing) and checks catalogue-row presence, AFC file presence, byte size and cover registration for each PID just sent; `audit_media_category` audits every item of an existing category once.
@@ -49,10 +49,10 @@ Complete feature inventory derived from the `Litunes-rust` workspace (`crates/*`
   - List playlists and their ordered tracks (`list_playlists`) from `MediaLibrary.sqlitedb`.
   - Metadata-only ATC sync (`insert_playlist`, `update_playlist`, `delete_playlist`) to create, rename/reorder, or delete Music playlists without re-transferring audio files.
 - **Apple Books (`books/`, `books_photos.rs`)**:
-  - EPUB & PDF parsing (`epub.rs`, `pdf.rs`), `/Books/Books.plist` catalog management (`plist_catalog.rs`).
+  - EPUB & PDF parsing (`epub.rs`, `pdf.rs`), automatic pure-Rust `ebook` conversion of DRM-free `MOBI`/`AZW`/`AZW3`/`FB2`/`CBZ`/`TXT` → `EPUB` on upload, and `/Books/Books.plist` catalog management (`plist_catalog.rs`).
   - List, upload (`add_books` / `add_books_with_overrides`), export (`pull_book` — re-packs unpacked `/Books/<UUID>.epub/` directories with `mimetype` stored first), remove (`remove_books`), and clear (`clear_books`).
 - **Synced Photos (`photos_sync.rs`, `books_photos.rs`)**:
-  - List synced albums and assets (`list_photos`), pull photos (`pull_photo`), upload JPG/PNG into albums with `PhotoLibrary.plist` + `imth` v2 `.mthmb` (`+65 B` footer) wrapping (`add_photos`, `wrap_imth_v2`), remove (`remove_photos`), and clear (`clear_photos`).
+  - List synced albums and assets (`list_photos`), pull photos (`pull_photo`), upload JPG/PNG (plus automatic pure-Rust JPEG conversion for `WebP`/`BMP`/`GIF`/`TIFF`) into albums with `PhotoLibrary.plist` + `imth` v2 `.mthmb` (`+65 B` footer) wrapping (`add_photos`, `wrap_imth_v2`), remove (`remove_photos`), and clear (`clear_photos`).
 - **Camera Roll (`/DCIM`) (`afc_io.rs`)**:
   - List `/DCIM` files (`list_dcim`), pull individual files (`pull_afc_file`) or bulk-download all Camera Roll / Synced Photos (`pull_dcim_all`), and delete Camera Roll items via `gphoto2` PTP (`remove_dcim_gphoto2`, Linux/macOS).
 - **Camera Roll Wi-Fi QR Import (`qr_import.rs`)**:
@@ -94,12 +94,12 @@ Complete feature inventory derived from the `Litunes-rust` workspace (`crates/*`
   - Export lockscreen/homescreen wallpaper preview PNG (`preview_wallpaper` via `com.apple.springboardservices` — works without Developer Mode).
   - Export app icon PNG (`export_app_icon`) and read SpringBoard home screen pages/icon layout (`read_icon_layout`).
   - Live lock/unlock event watcher (`lockwatch` via `com.apple.mobile.notification_proxy`).
-- **Pure-Rust Backup, Decryption & 14-Category Export (`backup_firmware.rs`, `litunes-backup`, `vendor/crabapple`)**:
-  - Pure-Rust streaming incremental/full backup (`run_backup_streaming`, `run_backup`) over both USB and Wi-Fi via `MobileBackup2Client` (`com.apple.mobilebackup2`), generating iTunes-compatible `Info.plist` (`LockdownClient` + `InstallationProxyClient`), handling `syncCancelRequest`, and verifying `Status.plist` (`SnapshotState == "finished"`).
+- **Pure-Rust Backup, Selective Streaming Backup, Decryption & 14-Category Export (`backup_firmware.rs`, `litunes-backup`, `vendor/crabapple`)**:
+  - Pure-Rust streaming incremental/full backup (`run_backup_streaming`, `run_backup`) and **selective streaming backup (`run_backup_streaming_filtered`, `--only sms,contacts,calls,notes,calendar,safari,voicemail,whatsapp`)** over both USB and Wi-Fi via `MobileBackup2Client` (`com.apple.mobilebackup2`), generating iTunes-compatible `Info.plist` (`LockdownClient` + `InstallationProxyClient`), discarding unmatched files in-flight via a zero-disk-space `CountingSink` with an in-memory virtual `DLContentsOfDirectory` directory view (verified on iOS 27.3 with zero `MBErrorDomain/104` or `205` errors), handling `syncCancelRequest`, and verifying `Status.plist` (`SnapshotState == "finished"`).
   - Pure-Rust backup encryption toggle (`backup_encryption` on/off/changepw via `MobileBackup2Client::change_password_from_path`, verified against lockdown `WillEncrypt`); backup directory inspection (`inspect_backup_dir`) and factory reset (`erase_device_factory_reset` / `EraseDevice`).
   - Pure-Rust encrypted & plain backup extraction (`litunes_backup::extract_backup`, powered by `vendor/crabapple` — PBKDF2-HMAC-SHA256/SHA1 + RFC 3394 AES Key Wrap + AES-256-CBC) with structured `--json` manifest (`categories[]` → `present`, `files[]` with size/SHA-256, `warnings`) and 14-category offline exporter (`litunes_backup::export_backup`): SMS/iMessage (attachments, read/unread state, `attributedBody` decoding with `\u{FFFC}`/`\u{FFFD}` cleanup), Contacts + photos, Call History, Notes (`ZICNOTEDATA.ZDATA` gzip+protobuf + image/audio attachments), Voice Memos, WhatsApp + media, Safari bookmarks/history/open tabs, Calendar (`.ics` + `events.json/csv`, `RRULE`, `VALARM`, `EXDATE`, attendees & attachments), Health (CSV + Apple Health XML), Journal (RTF decoding, photos, GPS/place locations, reflections), Books annotations, and Preview Documents.
 - **Firmware / IPSW / DFU (`backup_firmware.rs`)**:
-  - Pure-Rust Linux `/sys/bus/usb/devices` Apple Recovery/DFU/WTF detection (`05ac:1281/1227/1222/1280`), `api.ipsw.me` device catalog search (`search_ipsw_device_catalog`), signed/all firmware listing (`list_ipsw_firmwares`), resumable cancellable IPSW download with SHA-1 verification (`download_ipsw_url_cancellable`, `firmware_download`), and optional `idevicerestore` Update / Clean Restore (`run_idevicerestore_streaming`, `firmware_apply`).
+  - Pure-Rust Linux `/sys/bus/usb/devices` Apple Recovery/DFU/WTF detection (`05ac:1281/1227/1222/1280`), `api.ipsw.me` device catalog search (`search_ipsw_device_catalog`), signed/all firmware listing (`list_ipsw_firmwares`), resumable cancellable IPSW download with SHA-1 verification (`download_ipsw_url_cancellable`, `firmware_download`), and **built-in pure-Rust IPSW Update / Clean Restore** (`run_idevicerestore_streaming`, `firmware_apply` via `idevice::services::restore` — `Ipsw`, `RestoredClient`, `TSSRequest`, `run_restore`, no external `idevicerestore` binary required).
 - **Provisioning, Developer Tools & Pairing (`backup_firmware.rs`)**:
   - Provisioning profiles listing via pure-Rust `MisagentClient` (`list_profiles`).
   - Developer Mode screenshot via pure-Rust `ScreenshotService` (`dev_screenshot`).
@@ -107,8 +107,8 @@ Complete feature inventory derived from the `Litunes-rust` workspace (`crates/*`
   - Pure-Rust Lockdown `pair` / `unpair` via `LockdownClient` + `UsbmuxdConnection` (`pair_device`) and Linux `udev` rules generator (`udev_rule`).
 - **AirPlay Screen Mirroring (`airplay.rs`, vendored `rsplay`)**:
   - Pure-Rust `rsplay` AirPlay receiver (`start_airplay_receiver`, `run_airplay_until_ctrl_c`) on TCP `7000`, built from `vendor/rsplay`.
-  - Pipes live H.264 video (including dynamic portrait/landscape rotation) and live audio (PCM / AAC-ELD / ALAC via built-in streaming Matroska muxer) to `ffplay` by default (bundled with `ffmpeg`, zero extra player dependency).
-  - Advertises `_airplay._tcp` and `_raop._tcp` via `avahi-publish` (Linux), `dns-sd` (macOS/Bonjour), or built-in pure-Rust `mdns-sd`.
+  - Pipes live H.264 video (including dynamic portrait/landscape rotation) and live audio (PCM / AAC-ELD / ALAC via built-in streaming Matroska muxer) to **GStreamer (`gst-launch-1.0`, default)** with `ffplay` fallback.
+  - Advertises `_airplay._tcp` and `_raop._tcp` via `avahi-publish` (when `avahi-daemon` is active on Linux), `dns-sd` (macOS/Bonjour), or automatic built-in pure-Rust `mdns-sd` fallback.
 
 ---
 
@@ -118,7 +118,7 @@ Complete feature inventory derived from the `Litunes-rust` workspace (`crates/*`
   - List installed apps (`list_installed_apps`: `User`, `System`, `Removable`, `All`) with sizes and `UIFileSharingEnabled` flags.
   - Install/upgrade local `.ipa` files (`install_ipa`) and uninstall apps by bundle ID (`uninstall_app`).
 - **Built-in App Store Integration (`ipatool-core`)**:
-  - Pure-Rust App Store search (`store_search`), authentication check/login/revoke (`store_auth_info`, `store_auth_login`, `store_auth_revoke`), purchased apps list (`store_list_purchases`), and `.ipa` download + sinf patching (`store_download`) via `ipatool-core` — no external `ipatool` binary required.
+  - Pure-Rust App Store search (`store_search`), authentication check/login/revoke with Apple SAP (`X-Apple-ActionSignature`) signing + 2FA (`store_auth_info`, `store_auth_login`, `store_auth_login_step`, `store_auth_revoke`), purchased apps list (`store_list_purchases`), and `.ipa` download + sinf patching (`store_download`) via `ipatool-core` — no external `ipatool` binary required.
 
 ---
 
@@ -146,7 +146,7 @@ Global flags: `--udid <UDID>`, `--json` (machine-readable JSON envelope on stdou
 - `report` (`--note`, `--logs N`, `--out`, `--stdout` — privacy-redacted diagnostic bundle)
 - `device`: `list`, `info`
 - `media`: `categories`, `stats [kind]`, `init` (`--dry-run` / `--yes`, prepare a never-synced phone), `verify [category]` (read-back catalogue/file/size/cover audit), `list`, `pull`, `add` (verifies by default; `--no-verify` skips), `remove`, `app-docs` (`apps`, `ls`, `push`, `pull`, `rm`, `trash-scan`, `clean-trash`), `mount`, `pull-camera`, `metadata`, `artwork`, `clear`, `smart-plan`, `smart-send`, `browse`, `playlist` (`list`, `create`, `update`, `delete`), `qr-import`
-- `service`: `battery`, `storage`, `full-info`, `date`, `springboard-preview`, `springboard-icon`, `springboard-layout`, `crashlogs`, `syslog`, `speedtest`, `power`, `firmware-list`, `backup-info`, `pair-check`, `cable`, `gallery`, `lockwatch`, `test-all`, `backup` (USB `idevicebackup2` + Wi-Fi pure-Rust `mobilebackup2` with live `%` + `MB` progress), `backup-extract` (16 concrete categories including `whatsapp` media attachments and `preview-documents` + `all`), `backup-export` (`-k/--kind <KIND>`, default `all`), `firmware-status`, `firmware-download`, `firmware-apply`, `profiles`, `screenshot`, `set-location`, `pair`, `unpair`, `backup-encryption`, `udev-rule`, `network` (mDNS + `avahi-browse` + TCP 62078 probe), `airplay`, `jailbreak-check`, `reveal-devmode`, `wifi-sync`
+- `service`: `battery`, `storage`, `full-info`, `date`, `springboard-preview`, `springboard-icon`, `springboard-layout`, `crashlogs`, `syslog`, `speedtest`, `power`, `firmware-list`, `backup-info`, `pair-check`, `cable`, `gallery`, `lockwatch`, `test-all`, `backup` (pure-Rust USB/Wi-Fi `mobilebackup2` with live `%` + `MB` progress and `--only <categories>` selective streaming filter), `backup-extract` (16 concrete categories including `whatsapp` media attachments and `preview-documents` + `all`), `backup-export` (`-k/--kind <KIND>`, default `all`), `firmware-status`, `firmware-download`, `firmware-apply` (built-in pure-Rust `idevice::services::restore`), `profiles`, `screenshot`, `set-location`, `pair`, `unpair`, `backup-encryption`, `udev-rule`, `network` (mDNS + `avahi-browse` + TCP 62078 probe), `airplay`, `jailbreak-check`, `reveal-devmode`, `wifi-sync`
 - `apps`: `list`, `install`, `uninstall`, `store-search`, `store-auth-info`, `store-auth-login`, `store-auth-revoke`, `store-download`, `store-purchases`
 - `icloud`: `status`, `login`, `logout`, `storage`, `devices`, `drive-ls`, `drive-pull`, `drive-push`, `photos`, `photos-pull`, `contacts`, `calendar`, `reminders`, `reverse-geocode`, `map`, `fetch`, `play-sound`, `run`
 
@@ -156,7 +156,7 @@ Global flags: `--udid <UDID>`, `--json` (machine-readable JSON envelope on stdou
 
 - **5-Tab Interactive Ratatui Workspace**: `0. Home`, `1. Media`, `2. Service`, `3. IPA / Apps`, `4. iCloud`.
 - **Multi-Device & Direct Wi-Fi Sync (`litunes-core/src/wifi.rs`)**:
-  - `F2` modal to switch active USB/Wi-Fi device live; 6-second periodic poll automatically switches USB ↔ Wi-Fi on cable plug/unplug.
+  - `F2` modal to switch active USB/Wi-Fi device live; automatic device loading when plugging in a phone after TUI startup (no `F2` needed) and 6-second periodic poll automatically switches USB ↔ Wi-Fi on cable plug/unplug.
   - Pure-Rust mDNS discovery (`_apple-mobdev2._tcp` via `mdns-sd` + Linux `avahi-browse` fallback), TCP `62078` `TcpProvider` with `/var/lib/lockdown` MAC/UDID matching and `InvalidHostID` fallback, and single-session process-wide `com.apple.mobile.heartbeat`.
 - **Media Dual-Pane Manager (`media_manager.rs`)**:
   - Local filesystem browser (with **1 Hz auto-refresh**, 2 s copy-settle window, path-preserving cursor, and deleted-selection pruning) + device category browser, Smart Send routing with live overall progress (`SmartSendProgress`), metadata/artwork editor, bulk Camera Roll pull, and automatic USB `ifuse` mount (`/tmp/iphone-afc`) on start with lazy-unmount (`fusermount3 -uz`) on USB disconnect/exit.
@@ -167,16 +167,16 @@ Global flags: `--udid <UDID>`, `--json` (machine-readable JSON envelope on stdou
   - App Documents `.Trash` size display and `t` / `T` clean actions.
 - **Service, Backup, Firmware & AirPlay Manager (`service_icloud_manager.rs`)**:
   - Live `test-all`, `speedtest`, `cable`, `gallery`, `syslog`, `crashlogs`, `jailbreak-check`, `reveal-devmode`, `wifi-sync` toggle, `lockwatch`, wallpaper/icon preview, virtual GPS modal.
-  - 18-row backup menu: Messages, Contacts (with photos), Call History, Notes, Voice Memos, WhatsApp (with media attachments), Safari bookmarks/history/open tabs, Calendar, Health, Journal, Books highlights, **Preview Documents** (PDF/PNG/Files), plus All Categories, restore and factory reset. Auto-prompts for backup password on first category export in a session.
-  - Streaming backup & restore (USB `idevicebackup2` + Wi-Fi pure-Rust `mobilebackup2` with live `%` + `MB` progress) with `RESTORE` / `ERASE` / `UPDATE` safety confirmation modals and an `e` / `E` backup encryption toggle that surfaces the verified device/`Manifest.plist` result.
-  - Live AirPlay Mirror tab (`s` start/stop, `p` switch `mpv` / `ffplay`).
+  - 19-row backup menu including **🎯 Selective Streaming Backup** modal (`sms,contacts,calls,notes,calendar,safari,voicemail,whatsapp`), Messages, Contacts (with photos), Call History, Notes, Voice Memos, WhatsApp (with media attachments), Safari bookmarks/history/open tabs, Calendar, Health, Journal, Books highlights, **Preview Documents** (PDF/PNG/Files), plus All Categories, restore and factory reset. Auto-prompts for backup password on first category export in a session.
+  - Streaming backup & restore (pure-Rust USB & Wi-Fi `mobilebackup2` with live `%` + `MB` progress) with `RESTORE` / `ERASE` / `UPDATE` safety confirmation modals and an `e` / `E` backup encryption toggle that surfaces the verified device/`Manifest.plist` result.
+  - Live AirPlay Mirror tab (`s` start/stop, `p` switch `gstreamer` / `ffplay`).
 - **Persistent Session Log, Wrapped Viewer & Clipboard Copy (`log.rs`, `report.rs`)**:
   - Bounded ring buffer (2000 lines) mirrored to rotated private (`0600`) files in `~/.local/share/litunes/logs/` (last 30 runs), with `Debug` / `Info` / `Warn` / `Error` levels and source-tagged, timestamped lines.
-  - `F12` / `Ctrl+L` opens the pre-wrapped full-screen log viewer (`f` follow, `l` level filter, `y` copy, `c` clear, `PgUp`/`PgDn`/`j`/`k`/`Home`/`End` scroll); global `Ctrl+Y` copies the entire log to clipboard (`wl-copy` / `xclip` / `xsel`).
+  - `F12` / `Ctrl+L` opens the pre-wrapped full-screen log viewer (`f` follow, `l` level filter, `y` copy, `c` clear, `PgUp`/`PgDn`/`j`/`k`/`Home`/`End` scroll) with local-timezone timestamps; global `Ctrl+Y` copies the entire log to clipboard via pure-Rust `arboard` (`wl-copy` / `xclip` / `xsel` fallback).
 - **Apps Manager (`apps_manager.rs`)**:
-  - Installed apps filter, local `.ipa` browser & installer, App Store search/auth/download/install, purchased apps list.
+  - Installed apps filter, local `.ipa` browser & installer, in-TUI App Store Login (`L`, SAP + 2FA) / Logout (`O`), App Store search/download/install, and purchased apps list.
 - **iCloud Manager (`service_icloud_manager.rs`)**:
-  - 2FA login flow, Find My locator + Play Sound + OSM map preview, iCloud Drive & Photos open (`Enter` via `tmpfs` cache), direct download (`d` → `~/Documents/iCloud_Drive/` & `~/Documents/iCloud_Photos/`), upload (with 1 Hz local folder auto-refresh), and Trash deletion, plus Contacts / Calendar / Reminders viewer.
+  - In-TUI Login (`L`, SRP-6a + HSA2 push & SMS 2FA) / Logout (`O`), Find My locator + Play Sound + OSM map preview, iCloud Drive & Photos open (`Enter` via `tmpfs` cache), direct download (`d` → `~/Documents/iCloud_Drive/` & `~/Documents/iCloud_Photos/`), upload (with 1 Hz local folder auto-refresh), and Trash deletion, plus Contacts / Calendar / Reminders viewer.
 
 ---
 

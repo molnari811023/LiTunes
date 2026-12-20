@@ -11,7 +11,7 @@
 
 use std::collections::VecDeque;
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use ratatui::{
     style::{Color, Style},
@@ -159,14 +159,10 @@ impl LogLine {
     }
 }
 
-/// `HH:MM:SS` in UTC (no `chrono` dependency).
+/// `HH:MM:SS` in local system timezone.
 pub fn format_hms(at: SystemTime) -> String {
-    let secs = at
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        % 86_400;
-    format!("{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+    let dt: chrono::DateTime<chrono::Local> = at.into();
+    dt.format("%H:%M:%S").to_string()
 }
 
 #[derive(Debug)]
@@ -546,7 +542,10 @@ mod tests {
 
     #[test]
     fn timestamps_are_formatted() {
-        let at = UNIX_EPOCH + std::time::Duration::from_secs(3661);
-        assert_eq!(format_hms(at), "01:01:01");
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(3661);
+        let expected = chrono::DateTime::<chrono::Local>::from(at)
+            .format("%H:%M:%S")
+            .to_string();
+        assert_eq!(format_hms(at), expected);
     }
 }

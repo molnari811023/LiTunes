@@ -12,13 +12,14 @@ pub use airplay::{
 };
 
 pub use backup_firmware::{
-    BackupDirInfo, FirmwareCatalog, IpswDeviceMatch, IpswRelease, ServiceCommandResult,
-    UdevRuleReport, backup_encryption, dev_screenshot, dev_set_location,
-    discover_network_devices, download_ipsw_url_cancellable, erase_device_factory_reset,
-    export_backup_data, extract_backup, firmware_apply, firmware_download, firmware_status,
-    inspect_backup_dir, list_ipsw_firmwares, list_profiles, pair_device, run_backup,
-    run_backup_restore_streaming, run_backup_streaming, run_idevicerestore_streaming,
-    search_ipsw_device_catalog, udev_rule,
+    BackupCategory, BackupDirInfo, FirmwareCatalog, IpswDeviceMatch, IpswRelease,
+    ServiceCommandResult, UdevRuleReport, backup_encryption, backup_file_id, dev_screenshot,
+    dev_set_location, discover_network_devices, download_ipsw_url_cancellable,
+    erase_device_factory_reset, export_backup_data, extract_backup, firmware_apply,
+    firmware_download, firmware_status, inspect_backup_dir, list_ipsw_firmwares, list_profiles,
+    pair_device, parse_backup_categories, run_backup, run_backup_filtered,
+    run_backup_restore_streaming, run_backup_streaming, run_backup_streaming_filtered,
+    run_idevicerestore_streaming, search_ipsw_device_catalog, udev_rule,
 };
 pub use diagnostics::{
     CrashlogsReport, DeviceDateInfo, PowerAction, PowerActionReport, SpeedtestReport,

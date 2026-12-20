@@ -8,21 +8,24 @@ mod service_icloud_manager;
 
 use anyhow::Result;
 use service_icloud_manager::{
-    BACKUP_MENU_ITEMS, DriveUploadTargetModal, IcloudAsyncMsg, IcloudDeleteTarget, IcloudUiState,
-    IcloudViewPane, ServiceAsyncMsg, ServiceDangerKind, ServiceDangerModal, ServiceUiState,
-    local_ipsw_path_for_url, render_icloud_pane, render_service_pane, spawn_backup_action,
-    spawn_backup_category_export, spawn_backup_encryption, spawn_backup_restore_action,
-    spawn_drive_delete, spawn_drive_download, spawn_drive_ls,
-    spawn_drive_open, spawn_drive_upload, spawn_erase_device_action, spawn_icloud_load,
-    spawn_icloud_sound, spawn_ipsw_download, spawn_ipsw_flash_action, spawn_ipsw_search,
-    spawn_photo_delete, spawn_photo_download, spawn_photo_open, spawn_photos_upload,
-    spawn_airplay_start, spawn_pair_action,
-    spawn_reveal_devmode, spawn_service_load, spawn_speedtest_action, spawn_wifi_sync_toggle,
+    BACKUP_MENU_ITEMS, DriveUploadTargetModal, IcloudAsyncMsg, IcloudDeleteTarget,
+    IcloudLoginModal, IcloudLoginStep, IcloudUiState, IcloudViewPane, ServiceAsyncMsg,
+    ServiceDangerKind, ServiceDangerModal, ServiceUiState, local_ipsw_path_for_url,
+    render_icloud_pane, render_service_pane, spawn_backup_action, spawn_backup_category_export,
+    spawn_backup_encryption, spawn_backup_restore_action, spawn_drive_delete,
+    spawn_drive_download, spawn_drive_ls, spawn_drive_open, spawn_drive_upload,
+    spawn_erase_device_action, spawn_icloud_load, spawn_icloud_login_sms,
+    spawn_icloud_login_start, spawn_icloud_login_verify, spawn_icloud_logout, spawn_icloud_sound,
+    spawn_ipsw_download, spawn_ipsw_flash_action, spawn_ipsw_search, spawn_photo_delete,
+    spawn_photo_download, spawn_photo_open, spawn_photos_upload, spawn_selective_backup_action,
+    spawn_airplay_start, spawn_pair_action, spawn_reveal_devmode, spawn_service_load,
+    spawn_speedtest_action, spawn_wifi_sync_toggle,
 };
 use apps_manager::{
-    AppsAsyncMsg, AppsManagerState, AppsModal, InputPromptKind, render_apps_pane, spawn_doc_delete,
-    spawn_doc_upload, spawn_install_ipa, spawn_load_installed, spawn_load_purchases,
-    spawn_store_auth_info, spawn_store_download, spawn_store_search, spawn_uninstall,
+    AppsAsyncMsg, AppsManagerState, AppsModal, InputPromptKind, StoreLoginStep, render_apps_pane,
+    spawn_doc_delete, spawn_doc_upload, spawn_install_ipa, spawn_load_installed,
+    spawn_load_purchases, spawn_store_auth_info, spawn_store_download, spawn_store_login,
+    spawn_store_logout, spawn_store_search, spawn_uninstall,
 };
 use media_manager::{
     MediaAsyncMsg, MediaManagerState, MediaModal, MediaViewPane, PhoneLevel, render_media_pane,
@@ -235,10 +238,15 @@ impl AppState {
     fn text_input_active(&self) -> bool {
         if self.service_mgr.danger_modal.is_some()
             || self.service_mgr.backup_password_prompt.is_some()
+            || self.service_mgr.backup_selective_prompt.is_some()
             || self.service_mgr.firmware_model_prompt.is_some()
             || self.icloud_mgr.upload_target_modal.is_some()
             || matches!(self.media_mgr.modal, MediaModal::PlaylistEdit { .. })
-            || matches!(self.apps_mgr.modal, AppsModal::InputPrompt { .. })
+            || self.icloud_mgr.login_modal.is_some()
+            || matches!(
+                self.apps_mgr.modal,
+                AppsModal::InputPrompt { .. } | AppsModal::StoreLogin { .. }
+            )
         {
             return true;
         }
@@ -1116,6 +1124,12 @@ fn copy_log_to_clipboard(text: &str, count: usize) -> String {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
+    if let Ok(mut clipboard) = arboard::Clipboard::new()
+        && clipboard.set_text(text.to_owned()).is_ok()
+    {
+        return format!("Copied {count} log line(s) to clipboard (arboard)");
+    }
+
     let candidates: &[(&str, &[&str])] = &[
         ("wl-copy", &[]),
         ("xclip", &["-selection", "clipboard"]),
@@ -1142,7 +1156,7 @@ fn copy_log_to_clipboard(text: &str, count: usize) -> String {
     let fallback = std::env::temp_dir().join("litunes-tui.log");
     match std::fs::write(&fallback, text) {
         Ok(()) => format!(
-            "No clipboard tool (wl-copy/xclip/xsel); saved {count} line(s) to {}",
+            "Clipboard unavailable; saved {count} line(s) to {}",
             fallback.display()
         ),
         Err(e) => format!("Failed to copy or save log: {e}"),
@@ -1291,15 +1305,15 @@ async fn main() -> Result<()> {
         let _ = litunes_media::unmount_media(&tmp.join("iphone-afc"), &tmp.join("iphone_media"));
     }
     litunes_core::openroot::cleanup_session_open_dir();
-    let _ = std::fs::remove_file(tmp.join("litunes_photos_sqlite_cache.db"));
-    let _ = std::fs::remove_file(tmp.join("litunes_photos_sqlite_cache.db-wal"));
-    let _ = std::fs::remove_file(tmp.join("litunes_photos_sqlite_cache.db-shm"));
+    let _ = std::fs::remove_dir_all(tmp.join(format!("litunes-photos-cache-{}", std::process::id())));
     res
 }
 
 static AFC_MOUNTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static AFC_MOUNT_IN_FLIGHT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static AFC_MOUNT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static AFC_MOUNT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn sync_usb_afc_mount(usb_udid: Option<String>) {
     use std::sync::atomic::Ordering;
@@ -1316,6 +1330,7 @@ fn sync_usb_afc_mount(usb_udid: Option<String>) {
             {
                 return;
             }
+            let my_gen = AFC_MOUNT_GEN.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
             tokio::task::spawn_blocking(move || {
                 struct ResetFlag;
                 impl Drop for ResetFlag {
@@ -1324,6 +1339,10 @@ fn sync_usb_afc_mount(usb_udid: Option<String>) {
                     }
                 }
                 let _reset = ResetFlag;
+                let _guard = AFC_MOUNT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                if AFC_MOUNT_GEN.load(Ordering::SeqCst) != my_gen {
+                    return;
+                }
                 if afc_mount.join("DCIM").is_dir() {
                     AFC_MOUNTED.store(true, Ordering::SeqCst);
                     return;
@@ -1336,6 +1355,10 @@ fn sync_usb_afc_mount(usb_udid: Option<String>) {
                     return;
                 }
                 if litunes_media::mount_afc_embedded(Some(&udid), &afc_mount).is_ok() {
+                    if AFC_MOUNT_GEN.load(Ordering::SeqCst) != my_gen {
+                        let _ = litunes_media::unmount_media(&afc_mount, &out_dir);
+                        return;
+                    }
                     AFC_MOUNTED.store(true, Ordering::SeqCst);
                     log::info(
                         "mount",
@@ -1350,8 +1373,12 @@ fn sync_usb_afc_mount(usb_udid: Option<String>) {
             });
         }
         None => {
-            if AFC_MOUNTED.swap(false, Ordering::SeqCst) {
+            let was_mounted = AFC_MOUNTED.swap(false, Ordering::SeqCst);
+            let was_in_flight = AFC_MOUNT_IN_FLIGHT.load(Ordering::SeqCst);
+            if was_mounted || was_in_flight {
+                AFC_MOUNT_GEN.fetch_add(1, Ordering::SeqCst);
                 tokio::task::spawn_blocking(move || {
+                    let _guard = AFC_MOUNT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                     let _ = litunes_media::unmount_media(&afc_mount, &out_dir);
                     log::info("mount", "Unmounted /tmp/iphone-afc (USB disconnected)");
                 });
@@ -1439,8 +1466,11 @@ async fn run_loop(
             match msg {
                 BackendMsg::DevicesList(Ok(devs)) => {
                     let prev_transport = app.device.as_ref().map(|d| d.transport);
+                    let prev_udid = app.udid.clone();
                     app.devices = devs;
-                    if app.udid.is_none()
+                    if app.devices.is_empty() {
+                        app.udid = None;
+                    } else if app.udid.is_none()
                         && let Some(first) = app
                             .devices
                             .iter()
@@ -1462,7 +1492,20 @@ async fn run_loop(
                         })
                         .map(|d| d.udid.clone());
                     sync_usb_afc_mount(usb_udid);
-                    if let (Some(sel_udid), Some(old_t)) = (app.udid.as_deref(), prev_transport)
+                    let device_present = app.udid.as_deref().is_some_and(|u| {
+                        app.devices.iter().any(|d| d.udid.eq_ignore_ascii_case(u))
+                    });
+                    if prev_udid.is_none() && device_present {
+                        log::info(
+                            "device",
+                            format!(
+                                "Device connected ({}) — loading automatically",
+                                app.udid.as_deref().unwrap_or("unknown")
+                            ),
+                        );
+                        app.loading = true;
+                        spawn_refresh(app.udid.clone(), tx.clone());
+                    } else if let (Some(sel_udid), Some(old_t)) = (app.udid.as_deref(), prev_transport)
                         && let Some(cur_dev) = app
                             .devices
                             .iter()
@@ -2753,6 +2796,33 @@ fn handle_service_pane_key(
         return true;
     }
 
+    if let Some(ref mut sel) = app.service_mgr.backup_selective_prompt {
+        match code {
+            KeyCode::Esc => {
+                app.service_mgr.backup_selective_prompt = None;
+            }
+            KeyCode::Enter => {
+                let spec = sel.trim().to_string();
+                app.service_mgr.backup_selective_prompt = None;
+                if spec.is_empty() {
+                    app.status = "Selective backup cancelled (empty category list).".into();
+                } else {
+                    app.service_mgr.busy_msg =
+                        Some(format!("Running selective backup (--only {spec})..."));
+                    spawn_selective_backup_action(app.udid.clone(), spec, svc_tx.clone());
+                }
+            }
+            KeyCode::Backspace => {
+                sel.pop();
+            }
+            KeyCode::Char(c) => {
+                sel.push(c);
+            }
+            _ => {}
+        }
+        return true;
+    }
+
     if let Some(ref mut pw) = app.service_mgr.backup_password_prompt {
         match code {
             KeyCode::Esc => {
@@ -2904,6 +2974,9 @@ fn handle_service_pane_key(
                         app.service_mgr.backup_password.clone(),
                         svc_tx.clone(),
                     );
+                } else if label.starts_with("🎯") {
+                    app.service_mgr.backup_selective_prompt =
+                        Some("sms,contacts,calls,notes".to_string());
                 } else {
                     app.service_mgr.busy_msg = Some(format!("Running: {label}..."));
                     spawn_backup_action(app.udid.clone(), svc_tx.clone());
@@ -2914,8 +2987,8 @@ fn handle_service_pane_key(
         KeyCode::Char('p') if app.sidebar_idx == 6 => {
             if !app.service_mgr.airplay_running {
                 app.service_mgr.airplay_player = match app.service_mgr.airplay_player {
-                    litunes_service::AirPlayPlayer::Mpv => litunes_service::AirPlayPlayer::Ffplay,
-                    litunes_service::AirPlayPlayer::Ffplay => litunes_service::AirPlayPlayer::Mpv,
+                    litunes_service::AirPlayPlayer::Gstreamer => litunes_service::AirPlayPlayer::Ffplay,
+                    litunes_service::AirPlayPlayer::Ffplay => litunes_service::AirPlayPlayer::Gstreamer,
                 };
             } else {
                 app.status = "Stop AirPlay first before switching player.".into();
@@ -2976,12 +3049,12 @@ fn handle_service_pane_key(
                         typed: String::new(),
                         warning: if erase {
                             format!(
-                                "WARNING! Clean reinstall (idevicerestore --erase) with iOS {} — ALL data on the iPhone will be erased!",
+                                "WARNING! Clean reinstall (native idevice restore --erase) with iOS {} — ALL data on the iPhone will be erased!",
                                 rel.version
                             )
                         } else {
                             format!(
-                                "iOS {} update (idevicerestore, preserving data). Make sure you have a recent backup!",
+                                "iOS {} update (native idevice restore, preserving data). Make sure you have a recent backup!",
                                 rel.version
                             )
                         },
@@ -3053,6 +3126,68 @@ fn handle_icloud_pane_key(
     app: &mut AppState,
     ic_tx: &mpsc::UnboundedSender<IcloudAsyncMsg>,
 ) -> bool {
+    if let Some(ref mut modal) = app.icloud_mgr.login_modal {
+        match code {
+            KeyCode::Esc => {
+                app.icloud_mgr.login_modal = None;
+                app.icloud_mgr.pending_2fa = None;
+            }
+            KeyCode::Enter => match modal.step.clone() {
+                IcloudLoginStep::Email => {
+                    if !modal.email.trim().is_empty() {
+                        modal.step = IcloudLoginStep::Password;
+                    }
+                }
+                IcloudLoginStep::Password => {
+                    if !modal.password.is_empty() {
+                        let email = modal.email.trim().to_string();
+                        let password = modal.password.clone();
+                        app.icloud_mgr.busy_msg = Some(format!("Signing in to iCloud ({email})..."));
+                        spawn_icloud_login_start(email, password, ic_tx.clone());
+                    }
+                }
+                IcloudLoginStep::TwoFactorCode { .. } => {
+                    let entered = modal.code.trim().to_string();
+                    if entered.is_empty() {
+                        return true;
+                    }
+                    if let Some(pending) = app.icloud_mgr.pending_2fa.take() {
+                        let lower = entered.to_ascii_lowercase();
+                        if lower == "sms" || lower.starts_with("sms ") {
+                            let idx = lower
+                                .strip_prefix("sms")
+                                .and_then(|s| s.trim().parse::<usize>().ok())
+                                .unwrap_or(1);
+                            app.icloud_mgr.busy_msg = Some("Requesting SMS 2FA code...".into());
+                            spawn_icloud_login_sms(pending, idx, ic_tx.clone());
+                        } else {
+                            app.icloud_mgr.busy_msg = Some("Verifying iCloud 2FA code...".into());
+                            spawn_icloud_login_verify(pending, entered, ic_tx.clone());
+                        }
+                    }
+                }
+            },
+            KeyCode::Backspace => match modal.step {
+                IcloudLoginStep::Email => {
+                    modal.email.pop();
+                }
+                IcloudLoginStep::Password => {
+                    modal.password.pop();
+                }
+                IcloudLoginStep::TwoFactorCode { .. } => {
+                    modal.code.pop();
+                }
+            },
+            KeyCode::Char(c) => match modal.step {
+                IcloudLoginStep::Email => modal.email.push(c),
+                IcloudLoginStep::Password => modal.password.push(c),
+                IcloudLoginStep::TwoFactorCode { .. } => modal.code.push(c),
+            },
+            _ => {}
+        }
+        return true;
+    }
+
     if app.icloud_mgr.focus_sidebar {
         match code {
             KeyCode::Down | KeyCode::Char('j') => {
@@ -3069,6 +3204,21 @@ fn handle_icloud_pane_key(
                 app.icloud_mgr.focus_sidebar = false;
                 app.icloud_mgr.busy_msg = Some("Fetching iCloud data...".into());
                 spawn_icloud_load(app.sidebar_idx, false, ic_tx.clone());
+                return true;
+            }
+            KeyCode::Char('l') | KeyCode::Char('L') => {
+                let prefill = litunes_icloud::status().apple_id.unwrap_or_default();
+                app.icloud_mgr.login_modal = Some(IcloudLoginModal {
+                    step: IcloudLoginStep::Email,
+                    email: prefill,
+                    password: String::new(),
+                    code: String::new(),
+                });
+                return true;
+            }
+            KeyCode::Char('o') | KeyCode::Char('O') => {
+                app.icloud_mgr.busy_msg = Some("Signing out of iCloud...".into());
+                spawn_icloud_logout(ic_tx.clone());
                 return true;
             }
             _ => return false,
@@ -3425,6 +3575,21 @@ fn handle_icloud_pane_key(
             }
             true
         }
+        KeyCode::Char('l') | KeyCode::Char('L') => {
+            let prefill = litunes_icloud::status().apple_id.unwrap_or_default();
+            app.icloud_mgr.login_modal = Some(IcloudLoginModal {
+                step: IcloudLoginStep::Email,
+                email: prefill,
+                password: String::new(),
+                code: String::new(),
+            });
+            true
+        }
+        KeyCode::Char('o') | KeyCode::Char('O') => {
+            app.icloud_mgr.busy_msg = Some("Signing out of iCloud...".into());
+            spawn_icloud_logout(ic_tx.clone());
+            true
+        }
         KeyCode::Char('d') if app.sidebar_idx == 2 => {
             let has_parent = app.icloud_mgr.drive_path != "/";
             if !(has_parent && app.icloud_mgr.drive_idx == 0) {
@@ -3598,6 +3763,58 @@ fn handle_apps_modal_key(
             }
             true
         }
+        AppsModal::StoreLogin {
+            step,
+            email,
+            password,
+            code: auth_code,
+        } => {
+            match code {
+                KeyCode::Esc => app.apps_mgr.modal = AppsModal::None,
+                KeyCode::Enter => match step {
+                    StoreLoginStep::Email => {
+                        if !email.trim().is_empty() {
+                            *step = StoreLoginStep::Password;
+                        }
+                    }
+                    StoreLoginStep::Password => {
+                        if !password.is_empty() {
+                            let e = email.trim().to_string();
+                            let p = password.clone();
+                            app.apps_mgr.busy_msg = Some(format!("Signing in to App Store ({e})..."));
+                            spawn_store_login(e, p, None, apps_tx.clone());
+                        }
+                    }
+                    StoreLoginStep::TwoFactorCode => {
+                        let c = auth_code.trim().to_string();
+                        if !c.is_empty() {
+                            let e = email.trim().to_string();
+                            let p = password.clone();
+                            app.apps_mgr.busy_msg = Some("Verifying App Store 2FA code...".into());
+                            spawn_store_login(e, p, Some(c), apps_tx.clone());
+                        }
+                    }
+                },
+                KeyCode::Backspace => match step {
+                    StoreLoginStep::Email => {
+                        email.pop();
+                    }
+                    StoreLoginStep::Password => {
+                        password.pop();
+                    }
+                    StoreLoginStep::TwoFactorCode => {
+                        auth_code.pop();
+                    }
+                },
+                KeyCode::Char(c) => match step {
+                    StoreLoginStep::Email => email.push(c),
+                    StoreLoginStep::Password => password.push(c),
+                    StoreLoginStep::TwoFactorCode => auth_code.push(c),
+                },
+                _ => {}
+            }
+            true
+        }
     }
 }
 
@@ -3621,6 +3838,21 @@ fn handle_apps_pane_key(
             KeyCode::Enter => {
                 app.apps_mgr.focus_sidebar = false;
                 ensure_apps_submenu_loaded(app, apps_tx);
+                return true;
+            }
+            KeyCode::Char('l') | KeyCode::Char('L') => {
+                let prefill = litunes_icloud::status().apple_id.unwrap_or_default();
+                app.apps_mgr.modal = AppsModal::StoreLogin {
+                    step: StoreLoginStep::Email,
+                    email: prefill,
+                    password: String::new(),
+                    code: String::new(),
+                };
+                return true;
+            }
+            KeyCode::Char('o') | KeyCode::Char('O') => {
+                app.apps_mgr.busy_msg = Some("Signing out of App Store...".into());
+                spawn_store_logout(apps_tx.clone());
                 return true;
             }
             _ => return false,
@@ -3719,6 +3951,21 @@ fn handle_apps_pane_key(
         KeyCode::Char('a') if app.sidebar_idx == 2 => {
             app.apps_mgr.busy_msg = Some("Checking ipatool auth...".into());
             spawn_store_auth_info(apps_tx.clone());
+            true
+        }
+        KeyCode::Char('l') | KeyCode::Char('L') if app.sidebar_idx == 2 || app.sidebar_idx == 3 => {
+            let prefill = litunes_icloud::status().apple_id.unwrap_or_default();
+            app.apps_mgr.modal = AppsModal::StoreLogin {
+                step: StoreLoginStep::Email,
+                email: prefill,
+                password: String::new(),
+                code: String::new(),
+            };
+            true
+        }
+        KeyCode::Char('o') | KeyCode::Char('O') if app.sidebar_idx == 2 || app.sidebar_idx == 3 => {
+            app.apps_mgr.busy_msg = Some("Signing out of App Store...".into());
+            spawn_store_logout(apps_tx.clone());
             true
         }
         KeyCode::Char('d') | KeyCode::Char('i') if app.sidebar_idx == 2 => {

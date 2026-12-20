@@ -1,6 +1,7 @@
 //! UI-agnostic core models, navigation layout, JSON response envelopes,
 //! and USB/Wi-Fi iPhone discovery for LiTunes.
 
+pub mod direct_usb;
 pub mod openroot;
 pub mod report;
 pub mod wifi;
@@ -486,6 +487,7 @@ pub async fn list_devices() -> Result<Vec<DiscoveredDevice>> {
     let mut out = Vec::new();
     let mut usbmux_err: Option<anyhow::Error> = None;
 
+    let mut used_direct_usb = false;
     match UsbmuxdConnection::default().await {
         Ok(mut muxer) => match muxer.get_devices().await {
             Ok(devs) => {
@@ -504,7 +506,16 @@ pub async fn list_devices() -> Result<Vec<DiscoveredDevice>> {
             }
             Err(e) => usbmux_err = Some(anyhow::Error::from(e).context("listing usbmuxd devices")),
         },
-        Err(e) => usbmux_err = Some(anyhow::Error::from(e).context("connecting to usbmuxd")),
+        Err(e) => {
+            // No usbmuxd daemon available: fall back to pure-Rust direct USB discovery via rusbmux.
+            used_direct_usb = true;
+            let direct = direct_usb::list_direct_usb_devices().await;
+            if direct.is_empty() {
+                usbmux_err = Some(anyhow::Error::from(e).context("connecting to usbmuxd"));
+            } else {
+                out.extend(direct);
+            }
+        }
     }
 
     if let Ok(wifi_eps) = wifi::browse_wifi_endpoints().await {
@@ -521,6 +532,7 @@ pub async fn list_devices() -> Result<Vec<DiscoveredDevice>> {
 
     let deduped = dedupe_devices(out);
     if deduped.is_empty()
+        && !used_direct_usb
         && let Some(err) = usbmux_err
     {
         return Err(err);
@@ -529,41 +541,43 @@ pub async fn list_devices() -> Result<Vec<DiscoveredDevice>> {
 }
 
 /// Build an `idevice` provider for the specified UDID (or the first connected device):
-/// 1. `usbmuxd` USB
-/// 2. `usbmuxd` Network
+/// 1. `usbmuxd` USB / Network (if daemon is running)
+/// 2. Direct pure-Rust USB via `rusbmux` (if no daemon is running — daemonless Linux / Windows)
 /// 3. Direct Wi-Fi mDNS + `/var/lib/lockdown` + `TcpProvider` (TCP 62078)
 pub async fn connect_provider(udid: Option<&str>) -> Result<(DiscoveredDevice, Box<dyn IdeviceProvider>)> {
-    if let Ok(mut muxer) = UsbmuxdConnection::default().await
-        && let Ok(mut devs) = muxer.get_devices().await
-    {
-        // Prefer USB transport over Network when the same device is reachable on both.
-        devs.sort_by_key(|d| usize::from(!matches!(d.connection_type, Connection::Usb)));
-        let found = match udid {
-            Some(target) => devs
-                .into_iter()
-                .find(|d| d.udid.eq_ignore_ascii_case(target)),
-            None => devs.into_iter().next(),
-        };
-        if let Some(dev) = found {
-            let transport = match dev.connection_type {
-                Connection::Usb => TransportKind::Usb,
-                Connection::Network(_) => TransportKind::Network,
-                _ => TransportKind::Usb,
+    if let Ok(mut muxer) = UsbmuxdConnection::default().await {
+        if let Ok(mut devs) = muxer.get_devices().await {
+            // Prefer USB transport over Network when the same device is reachable on both.
+            devs.sort_by_key(|d| usize::from(!matches!(d.connection_type, Connection::Usb)));
+            let found = match udid {
+                Some(target) => devs
+                    .into_iter()
+                    .find(|d| d.udid.eq_ignore_ascii_case(target)),
+                None => devs.into_iter().next(),
             };
-            let info = DiscoveredDevice {
-                udid: dev.udid.clone(),
-                device_id: dev.device_id,
-                transport,
-            };
-            let provider = dev.to_provider(idevice::usbmuxd::UsbmuxdAddr::default(), "litunes");
-            return Ok((info, Box::new(provider)));
+            if let Some(dev) = found {
+                let transport = match dev.connection_type {
+                    Connection::Usb => TransportKind::Usb,
+                    Connection::Network(_) => TransportKind::Network,
+                    _ => TransportKind::Usb,
+                };
+                let info = DiscoveredDevice {
+                    udid: dev.udid.clone(),
+                    device_id: dev.device_id,
+                    transport,
+                };
+                let provider = dev.to_provider(idevice::usbmuxd::UsbmuxdAddr::default(), "litunes");
+                return Ok((info, Box::new(provider)));
+            }
         }
+    } else if let Ok(direct) = direct_usb::connect_direct_usb_provider(udid).await {
+        return Ok(direct);
     }
 
     // Fallback: direct Wi-Fi TCP 62078 via mDNS + local pairing record.
     wifi::connect_wifi_provider(udid).await.with_context(|| match udid {
-        Some(target) => format!("device '{target}' not found on usbmuxd or Wi-Fi"),
-        None => "no iOS device connected over USB or Wi-Fi".to_string(),
+        Some(target) => format!("device '{target}' not found on usbmuxd, direct USB (rusbmux), or Wi-Fi"),
+        None => "no iOS device connected over USB (usbmuxd/rusbmux) or Wi-Fi".to_string(),
     })
 }
 

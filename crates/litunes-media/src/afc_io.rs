@@ -200,12 +200,47 @@ pub struct CameraPullReport {
     pub files: Vec<String>,
 }
 
+/// Maximum cumulative size allowed during a single bulk DCIM pull (32 GiB).
+const MAX_BULK_AFC_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+/// Streaming chunk size for bulk AFC file downloads (4 MiB).
+const AFC_STREAM_CHUNK: usize = 4 * 1024 * 1024;
+
+/// Safely join a relative remote AFC path under `output_dir`, rejecting traversal attempts.
+fn safe_afc_dest(output_dir: &Path, rel: &str) -> Result<std::path::PathBuf> {
+    use std::path::Component;
+    ensure!(
+        !rel.is_empty() && !rel.contains('\0') && !rel.contains('\\'),
+        "unsafe remote AFC path: {rel:?}"
+    );
+    let mut dst = output_dir.to_path_buf();
+    let mut has_normal = false;
+    for comp in Path::new(rel).components() {
+        match comp {
+            Component::Normal(seg) => {
+                dst.push(seg);
+                has_normal = true;
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) | Component::CurDir => {
+                bail!("refusing path traversal in remote AFC path: {rel:?}");
+            }
+        }
+    }
+    ensure!(has_normal, "empty remote AFC path: {rel:?}");
+    ensure!(
+        dst.starts_with(output_dir),
+        "remote AFC path escaped output_dir: {rel:?}"
+    );
+    Ok(dst)
+}
+
 /// Bulk-download all Camera Roll (`/DCIM`) or Synced Photos (`/PhotoData/Sync`) files over AFC.
 pub async fn pull_dcim_all(
     udid: Option<&str>,
     output_dir: &Path,
     synced: bool,
 ) -> Result<CameraPullReport> {
+    use tokio::io::AsyncWriteExt;
+
     let mut afc = connect_afc(udid).await?;
     let root = if synced { "/PhotoData/Sync" } else { "/DCIM" };
     let mut dirs = vec![root.to_string()];
@@ -216,7 +251,7 @@ pub async fn pull_dcim_all(
             continue;
         };
         for name in entries {
-            if name == "." || name == ".." {
+            if name == "." || name == ".." || name.contains('/') || name.contains('\\') {
                 continue;
             }
             let full = format!("{dir}/{name}");
@@ -238,20 +273,53 @@ pub async fn pull_dcim_all(
     tokio::fs::create_dir_all(output_dir).await?;
     let mut saved = Vec::with_capacity(remote_files.len());
     let mut total_bytes = 0u64;
-    for (remote, _sz) in remote_files {
+    for (remote, advertised_sz) in remote_files {
+        ensure!(
+            advertised_sz <= MAX_AFC_BYTES as u64,
+            "AFC file {remote} ({advertised_sz} bytes) exceeds per-file limit ({MAX_AFC_BYTES})"
+        );
         let rel = remote
             .strip_prefix(root)
             .unwrap_or(&remote)
             .trim_start_matches('/');
-        let dst = output_dir.join(rel);
+        let dst = safe_afc_dest(output_dir, rel)?;
         if let Some(parent) = dst.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
         let mut f = afc.open(&remote, AfcFopenMode::RdOnly).await?;
-        let bytes = f.read_entire().await?;
+        let mut out = tokio::fs::File::create(&dst)
+            .await
+            .with_context(|| format!("creating {}", dst.display()))?;
+        let mut file_written = 0u64;
+        loop {
+            let chunk = match f.read_n(AFC_STREAM_CHUNK).await {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = f.close().await;
+                    let _ = tokio::fs::remove_file(&dst).await;
+                    return Err(e).with_context(|| format!("reading AFC file {remote}"));
+                }
+            };
+            if chunk.is_empty() {
+                break;
+            }
+            file_written = file_written.saturating_add(chunk.len() as u64);
+            if file_written > MAX_AFC_BYTES as u64
+                || total_bytes.saturating_add(file_written) > MAX_BULK_AFC_BYTES
+            {
+                let _ = f.close().await;
+                let _ = tokio::fs::remove_file(&dst).await;
+                bail!("AFC bulk download exceeded safety byte limit at {remote}");
+            }
+            if let Err(e) = out.write_all(&chunk).await {
+                let _ = f.close().await;
+                let _ = tokio::fs::remove_file(&dst).await;
+                return Err(e).with_context(|| format!("writing {}", dst.display()));
+            }
+        }
+        out.flush().await?;
         let _ = f.close().await;
-        total_bytes += bytes.len() as u64;
-        tokio::fs::write(&dst, &bytes).await?;
+        total_bytes = total_bytes.saturating_add(file_written);
         saved.push(dst.display().to_string());
     }
 

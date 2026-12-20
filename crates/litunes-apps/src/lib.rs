@@ -334,13 +334,18 @@ pub async fn store_auth_login(
         .context("fetching Apple Store bag")?;
     client.set_amd_finish_url(bag.amd_finish_url.clone()).await;
 
+    let signer = ipatool_core::sap::new_default_signer(&client, &bag.sap, client.hardware_id())
+        .await
+        .context("establishing App Store SAP signing session")?;
+    let signer_ref: Option<&dyn ipatool_core::sap::ActionSigner> = Some(&signer);
+
     let mut account = match ipatool_core::api::auth::login(
         &client,
         &email,
         &password,
         auth_code,
         &bag.auth_endpoint,
-        None,
+        signer_ref,
     )
     .await
     {
@@ -360,7 +365,7 @@ pub async fn store_auth_login(
                 &password,
                 Some(code),
                 &bag.auth_endpoint,
-                None,
+                signer_ref,
             )
             .await
             .context("App Store login with 2FA code failed")?
@@ -381,6 +386,69 @@ pub async fn store_auth_login(
         "name": outcome.summary.name,
         "storeFront": outcome.summary.store_front,
     }))
+}
+
+/// Non-interactive App Store login result for TUI/GUI callers.
+#[derive(Clone, Debug)]
+pub enum StoreLoginOutcome {
+    Authenticated(serde_json::Value),
+    TwoFactorRequired,
+}
+
+/// Non-interactive App Store login step (never reads from stdin; safe for TUI/GUI).
+pub async fn store_auth_login_step(
+    email: &str,
+    password: &str,
+    auth_code: Option<&str>,
+) -> Result<StoreLoginOutcome> {
+    let email = email.trim();
+    ensure!(!email.is_empty(), "Apple ID cannot be empty");
+    ensure!(!password.is_empty(), "Password cannot be empty");
+
+    let (dir, store) = open_ipatool_store()?;
+    let client = build_ipatool_client(&dir, None)?;
+    let bag = ipatool_core::api::bag::fetch_bag(&client)
+        .await
+        .context("fetching Apple Store bag")?;
+    client.set_amd_finish_url(bag.amd_finish_url.clone()).await;
+
+    let signer = ipatool_core::sap::new_default_signer(&client, &bag.sap, client.hardware_id())
+        .await
+        .context("establishing App Store SAP signing session")?;
+    let signer_ref: Option<&dyn ipatool_core::sap::ActionSigner> = Some(&signer);
+
+    let mut account = match ipatool_core::api::auth::login(
+        &client,
+        email,
+        password,
+        auth_code,
+        &bag.auth_endpoint,
+        signer_ref,
+    )
+    .await
+    {
+        Ok(acc) => acc,
+        Err(ipatool_core::error::ClientError::Store(
+            ipatool_core::error::StoreError::AuthCodeRequired,
+        )) if auth_code.is_none() => {
+            return Ok(StoreLoginOutcome::TwoFactorRequired);
+        }
+        Err(e) => return Err(e).context("App Store login failed"),
+    };
+
+    account.password = Some(password.to_string());
+    let outcome = store
+        .upsert_login(&account, None, true)
+        .context("saving App Store credentials")?;
+    let cookie_path = store.cookie_path_for(&outcome.metadata.id);
+    let _ = client.save_cookies(&cookie_path);
+
+    Ok(StoreLoginOutcome::Authenticated(serde_json::json!({
+        "authenticated": true,
+        "email": outcome.summary.email,
+        "name": outcome.summary.name,
+        "storeFront": outcome.summary.store_front,
+    })))
 }
 
 /// Revoke saved native App Store credentials.

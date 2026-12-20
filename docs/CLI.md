@@ -50,44 +50,32 @@ Examples use `$` for the prompt and `/path/to/...` for placeholders.
 
 ### Requirements
 
-- `usbmuxd` running (USB communication daemon)
-- An iPhone/iPad that has been paired with the computer ("Trust This Computer")
-- Optional helpers, depending on the feature:
-  - `ffmpeg` — audio conversion (`.mp3` → `.m4b` audiobook), artwork, media tags
-  - `ifuse` — mounting device media as a filesystem
-  - `imagemagick` — OSM map tiles in `icloud map`
-  - `gphoto2` — deleting Camera Roll items
-  - `avahi` — mDNS advertisement for AirPlay
-  - `mpv` or `ffplay` — AirPlay video playback
-  - `ipatool` — App Store search, login and `.ipa` download
-  - `idevicerestore` — firmware restore
-  - Python + the bundled `pyicloud` package — iCloud features
+- An iPhone/iPad paired with the computer ("Trust This Computer")
+- Core built-in pure-Rust capabilities (no external binaries required):
+  - **USB transport:** uses `usbmuxd.service` when running, or automatically falls back to built-in direct USB (`rusbmux/nusb`) when no daemon is running
+  - **FUSE mounting:** built-in pure-Rust FUSE3 (`ifuse` library, only needs the `fuse3` system package)
+  - **Firmware restore:** built-in pure-Rust `idevice::services::restore` (no external `idevicerestore` binary needed)
+  - **App Store:** built-in `ipatool-core` (no external `ipatool` binary needed)
+  - **iCloud & Maps:** built-in `icloud-rs` + pure-Rust `image` crate (no Python, no `pyicloud`, no `imagemagick`)
+- System packages / optional helpers:
+  - `fuse3` — kernel FUSE support for built-in `media mount`
+  - `ffmpeg` (`ffmpeg` / `ffprobe` / `ffplay`) — audio/video conversion, artwork, media tags, and AirPlay video playback
+  - `xdg-utils` — open files on PC with default desktop applications
+  - `usbmuxd` — optional shared Linux USB daemon (start with `sudo systemctl start usbmuxd.service`; it is socket/udev-activated and has no `[Install]` section)
+  - `gphoto2` — optional Camera Roll (`/DCIM`) PTP deletion
+  - `avahi` — optional system mDNS advertisement for AirPlay (pure-Rust `mdns-sd` fallback is built-in)
+  - `gstreamer` (`gst-launch-1.0` + `gst-libav` / `gst-plugins-good`) — default AirPlay Screen Mirroring player (`ffplay` fallback also supported)
 
-On Arch Linux the package list is in the project README. In short:
-
-```bash
-sudo pacman -S --needed usbmuxd libimobiledevice libirecovery ifuse ffmpeg \
-  imagemagick gphoto2 xdg-utils python avahi mpv
-sudo systemctl enable --now usbmuxd
-```
-
-### Install LiTunes from the prebuilt package
-
-The repository always ships the latest prebuilt Arch package, so building is
-not required. Install it directly with `pacman`:
+On Arch Linux:
 
 ```bash
-$ sudo pacman -U litunes-<version>-x86_64.pkg.tar.zst
+sudo pacman -S --needed fuse3 ffmpeg xdg-utils usbmuxd
+sudo systemctl start usbmuxd.service   # optional; built-in rusbmux works daemonless too
 ```
 
-The bundled iCloud helper is installed the same way:
+### Install LiTunes
 
-```bash
-$ sudo pacman -U python-pyicloud/python-pyicloud-<version>-any.pkg.tar.zst
-```
-
-If you prefer building from source, run `makepkg -Csi` in the repository root.
-`pacman -U` is the recommended path for most users.
+Install from `molnar-repo` (`sudo pacman -S litunes`), a release package (`sudo pacman -U litunes-<version>-x86_64.pkg.tar.zst`), or build from source (`cargo build --workspace --release` or `makepkg -Csi`). No Python packages or AUR helpers are required.
 
 ### Verify the installation
 
@@ -287,11 +275,11 @@ $ cd "/path/to/books"
 $ litunes media add book *.epub
 ```
 
-This uploads all EPUB files into **Apple Books**. PDF works the same way:
+This uploads all EPUB files into **Apple Books**. PDF works the same way, and DRM-free `MOBI`, `AZW`, `AZW3`, `FB2`, `CBZ`, and `TXT` files are automatically converted to `EPUB` in pure Rust (`ebook` crate) before upload:
 
 ```bash
 $ litunes media add book *.pdf
-$ litunes media add book novel.epub manual.pdf
+$ litunes media add book novel.epub manual.pdf book.fb2 comic.cbz notes.txt
 ```
 
 Optional metadata overrides:
@@ -615,6 +603,10 @@ $ litunes service backup ~/iphone-backup
 # Full backup
 $ litunes service backup ~/iphone-backup --full
 
+# Selective streaming backup (keeps only selected iOS 10+ databases + metadata,
+# discarding other files in-flight with zero wasted disk space)
+$ litunes service backup ~/iphone-backup --only sms,contacts,calls,notes
+
 # Inspect a backup
 $ litunes service backup-info ~/iphone-backup/<UDID>
 
@@ -622,6 +614,10 @@ $ litunes service backup-info ~/iphone-backup/<UDID>
 $ litunes service backup-encryption on "my-password" --yes
 $ litunes service backup-encryption off "my-password" --yes
 ```
+
+`--only` supported categories: `sms` (`messages`/`imessage`), `contacts`
+(`addressbook`), `calls` (`callhistory`), `notes`, `calendar`, `safari`,
+`voicemail`, `whatsapp`.
 
 Extract selected databases from a backup (no device connection needed):
 
@@ -710,7 +706,7 @@ $ litunes service airplay --player ffplay --name "My Receiver" --port 7000
 ```
 
 The receiver advertises itself over mDNS. Choose the receiver in the iPhone's
-Control Center. Video is piped to `mpv` (recommended) or `ffplay`.
+Control Center. Video is piped to `gstreamer` (`gst-launch-1.0`, default) or `ffplay`.
 
 ---
 
@@ -759,15 +755,16 @@ $ litunes apps store-download com.example.app -o ./MyApp.ipa --install
 
 `--purchase` is available for apps that require an explicit purchase step.
 
-> App Store features require `ipatool` on `PATH`.
+> App Store features use the built-in pure-Rust `ipatool-core` engine (no external `ipatool` binary required).
 
 ---
 
 ## iCloud
 
-iCloud commands need the bundled `pyicloud` package and a signed-in session.
-Do **not** use the outdated AUR `pyicloud` package; use the one bundled with
-LiTunes (see the README).
+iCloud commands use the built-in pure-Rust `icloud-rs` engine (SRP-6a + HSA2
+trusted-device push & SMS 2FA, persistent `0600` sessions in
+`~/.local/share/icloud-rs/sessions`, OS keyring integration). No Python or
+`pyicloud` package is needed.
 
 ### Session
 
@@ -780,8 +777,8 @@ $ litunes icloud logout
 
 `login` is interactive and asks for the password and the 2FA code.
 Use `--save` / `--no-save` to control whether the session is stored.
-Sessions live under `~/.local/share/litunes/pyicloud` on Linux
-(or `%LOCALAPPDATA%\LiTunes\pyicloud` on Windows).
+Sessions live under `~/.local/share/icloud-rs/sessions` on Linux
+(or `%LOCALAPPDATA%\icloud-rs\sessions` on Windows).
 
 ### Storage, Find My devices
 
@@ -908,7 +905,7 @@ When `--json` is set and a command fails, `litunes` exits with status `1` and wr
 |---|---|
 | `LITUNES_SCRIPTS_DIR` | Directory containing the bundled Python helper scripts |
 | `LITUNES_ICLOUD_PY` | Explicit path to `litunes_icloud.py` |
-| `PYICLOUD_SESSION_DIR` | Shared iCloud session/cookie directory (default `~/.local/share/pyicloud`) |
+| `ICLOUD_SESSION_DIR` | Shared iCloud session/cookie directory (default `~/.local/share/icloud-rs/sessions`) |
 | `LITUNES_BACKUP_PASSWORD` | Backup encryption/decryption password (alternative to `--password-stdin`) |
 | `LITUNES_STORE_PASSWORD` | App Store login password (alternative to `--password-stdin`) |
 | `LITUNES_CMD_TIMEOUT_SECS` | Override subprocess / streaming inactivity timeout in seconds |
@@ -944,12 +941,13 @@ $ litunes-tui
 | `n` / `e` / `x` | Playlists | Create / rename / delete a playlist |
 | `t` / `T` | App Documents | Scan / empty `.Trash` |
 
-### Service keys
+### Service, Apps & iCloud keys
 
 | Key | Scope | Action |
 |---|---|---|
 | `e` / `E` | Backup | Enable / disable encrypted backups |
-| `s` / `p` | AirPlay | Start/stop mirroring / toggle `mpv` vs `ffplay` |
+| `s` / `p` | AirPlay | Start/stop mirroring / toggle `gstreamer` vs `ffplay` |
+| `L` / `O` | Apps / iCloud | Sign in (App Store SAP + 2FA / iCloud HSA2 push & SMS 2FA) or sign out |
 
 The TUI is intentionally English-only. The CLI and TUI call the same backend
 crates, so behavior and supported formats are identical.
@@ -960,7 +958,7 @@ crates, so behavior and supported formats are identical.
 
 ### "No device found"
 
-1. `sudo systemctl status usbmuxd` — the daemon must be running.
+1. If you use the system daemon, check `sudo systemctl status usbmuxd` (when `usbmuxd` is stopped, LiTunes automatically falls back to its built-in pure-Rust `rusbmux/nusb` direct USB backend — ensure your user has USB permission via the udev rule).
 2. Unlock the iPhone and accept **Trust This Computer**.
 3. Try another cable/port; some cables are charge-only.
 4. `litunes device list` — check whether the device appears at all.
@@ -982,22 +980,25 @@ Pass `--device <UDID>` explicitly. Fetch IDs with `litunes device list --json`.
 
 ### `media mount` fails
 
-`ifuse` must be installed and `usbmuxd` must be running. On Windows mounting is
-disabled by design; use `media pull`, `media browse` or `media app-docs` instead.
+`fuse3` must be installed (`media mount` uses the built-in pure-Rust `ifuse`
+FUSE3 library; no external `ifuse` binary is needed). If `usbmuxd.service` is
+not running, LiTunes falls back to built-in direct USB (`rusbmux/nusb`). On
+Windows mounting is disabled by design; use `media pull`, `media browse` or
+`media app-docs` instead.
 
 ### AirPlay does not show up
 
-- `avahi` must be installed (Linux) or Bonjour (`dns-sd`) on Windows.
+- `avahi` is optional on Linux (Bonjour `dns-sd` on Windows); a pure-Rust `mdns-sd` fallback is built-in.
 - Allow TCP `7000` (AirPlay), UDP `5353` (mDNS) and TCP `8080` (QR import) in the firewall.
 - Try `--name` to give the receiver a unique name.
-- `mpv` gives the best latency; `--player ffplay` is a fallback.
+- `gstreamer` (`gst-launch-1.0`, default) works out of the box on Linux desktops; `--player ffplay` is also supported.
 
 ### iCloud commands fail
 
-- Install the bundled `python-pyicloud` package, not the AUR one.
+- iCloud is built-in (`icloud-rs`, zero Python).
 - Run `litunes icloud status` and log in again if the session expired.
 - 2FA codes expire quickly; rerun `icloud login` if needed.
-- `imagemagick` is required only for `icloud map` / `icloud fetch --map-output`.
+- `icloud map` / `icloud fetch --map-output` renders OSM tiles in pure Rust via the `image` crate (no `imagemagick` needed).
 
 ### Backup is encrypted and I forgot the password
 
@@ -1005,23 +1006,20 @@ There is no recovery. The password is required to decrypt the backup's keybag.
 
 ### Firmware update/restore is stuck
 
-Check the mode with `litunes service firmware-status`. Recovery/DFU operations
-may need `idevicerestore` and the device in the right mode. Never disconnect
-during a restore.
+Check the mode with `litunes service firmware-status`. Firmware update/restore
+uses the built-in pure-Rust `idevice::services::restore` stack (no external
+`idevicerestore` binary needed), and requires the device to be in Restore /
+Recovery mode. Never disconnect during a restore.
 
 ### Windows notes
 
-- LiTunes needs the signed Apple USB driver (`usbaapl64.sys`) and `usbmuxd`
-  on `127.0.0.1:27015`.
+- LiTunes includes a built-in pure-Rust `rusbmux` direct-USB fallback when no
+  `usbmuxd` service is listening on `127.0.0.1:27015`, or works with Apple's
+  signed USB driver (`usbaapl64.sys`) + `usbmuxd`.
 - Do not install both the Microsoft Store "Apple Devices" package and the
   classic iTunes driver package at the same time (port conflict).
 - `ifuse` and `gphoto2` Camera Roll deletion are not available; use AFC
   browsing/download and QR import instead.
-
-### Where are the Python helper scripts?
-
-In the repository under `scripts/`, or installed under
-`/usr/share/litunes/scripts/`. Override with `LITUNES_SCRIPTS_DIR`.
 
 ---
 

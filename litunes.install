@@ -11,11 +11,12 @@ post_install() {
   echo "      protocols. It is provided \"AS IS\", without warranty or liability"
   echo "      of any kind. Always keep a verified backup of important data."
   echo ""
-  echo "==> IMPORTANT: Enable and start the USB iOS daemon before launching LiTunes:"
-  echo "      sudo systemctl enable --now usbmuxd"
+  echo "==> Optional: Start the system USB iOS daemon (usbmuxd is socket/udev-activated):"
+  echo "      sudo systemctl start usbmuxd.service"
+  echo "    (If usbmuxd is not running, LiTunes automatically uses its built-in pure-Rust"
+  echo "     rusbmux direct USB backend.)"
   echo ""
   echo "==> Connect your iPhone/iPad via USB and tap 'Trust' on the device if prompted."
-  echo "==> Optional AUR tools: idevicerestore, ideviceinstaller, ipatool-bin"
   echo ""
 }
 

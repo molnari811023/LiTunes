@@ -392,27 +392,62 @@ pub fn safe_filename(name: &str, fallback: &str) -> String {
     }
 }
 
+fn safe_join_under_base(base: &Path, rel: &str) -> Option<PathBuf> {
+    use std::path::Component;
+    if rel.is_empty() || rel.contains('\0') {
+        return None;
+    }
+    let mut out = base.to_path_buf();
+    let mut has_normal = false;
+    for comp in Path::new(rel).components() {
+        match comp {
+            Component::Normal(seg) => {
+                out.push(seg);
+                has_normal = true;
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+            Component::CurDir => {}
+        }
+    }
+    if has_normal { Some(out) } else { None }
+}
+
 pub fn resolve_attachment_path(raw: &str, base: &Path) -> Option<PathBuf> {
     if raw.is_empty() {
         return None;
     }
+    let canon_base = base.canonicalize().ok()?;
     let normalized = raw.replace('\\', "/");
     let normalized = normalized.trim();
     let mut candidates = Vec::new();
     let marker = "Library/SMS/";
-    if let Some(idx) = normalized.find(marker) {
-        candidates.push(base.join(&normalized[idx + marker.len()..]));
+    if let Some(idx) = normalized.find(marker)
+        && let Some(p) = safe_join_under_base(&canon_base, &normalized[idx + marker.len()..])
+    {
+        candidates.push(p);
     }
-    if let Some(bn) = Path::new(normalized).file_name().and_then(|s| s.to_str()) {
-        if !bn.is_empty() {
-            candidates.push(base.join("Attachments").join(bn));
-            candidates.push(base.join(bn));
+    if let Some(bn) = Path::new(normalized).file_name().and_then(|s| s.to_str())
+        && !bn.is_empty()
+        && bn != "."
+        && bn != ".."
+    {
+        candidates.push(canon_base.join("Attachments").join(bn));
+        candidates.push(canon_base.join(bn));
+    }
+    if !normalized.starts_with('/')
+        && !normalized.starts_with('~')
+        && let Some(p) = safe_join_under_base(&canon_base, normalized)
+    {
+        candidates.push(p);
+    }
+    candidates.into_iter().find_map(|p| {
+        let canon = p.canonicalize().ok()?;
+        if canon.starts_with(&canon_base) && canon.is_file() {
+            Some(canon)
+        } else {
+            None
         }
-    }
-    if !normalized.starts_with('/') && !normalized.starts_with('~') {
-        candidates.push(base.join(normalized));
-    }
-    candidates.into_iter().find(|p| p.is_file())
+    })
 }
 
 /// Extract UTF-8 text from an iOS `message.attributedBody` typedstream blob.

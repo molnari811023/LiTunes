@@ -60,15 +60,34 @@ async fn connect_app_documents(udid: Option<&str>, bundle_id: &str) -> Result<Af
         .with_context(|| format!("opening Documents container for '{bundle_id}'"))
 }
 
-fn normalize_docs_path(rel: &str) -> String {
+fn normalize_docs_path(rel: &str) -> Result<String> {
     let trimmed = rel.trim();
-    if trimmed.is_empty() || trimmed == "/" {
-        return "/Documents".to_string();
+    if trimmed.is_empty() || trimmed == "/" || trimmed == "/Documents" || trimmed == "/Documents/" {
+        return Ok("/Documents".to_string());
     }
-    if trimmed == "/Documents" || trimmed.starts_with("/Documents/") {
-        return trimmed.to_string();
+    anyhow::ensure!(
+        !trimmed.contains('\0') && !trimmed.contains('\\'),
+        "invalid characters in app Documents path: {rel:?}"
+    );
+    let inner = trimmed
+        .strip_prefix("/Documents/")
+        .or_else(|| trimmed.strip_prefix("Documents/"))
+        .unwrap_or_else(|| trimmed.trim_start_matches('/'));
+    let mut segments = Vec::new();
+    for seg in inner.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == "." || seg == ".." {
+            anyhow::bail!("refusing path traversal in app Documents path: {rel:?}");
+        }
+        segments.push(seg);
     }
-    format!("/Documents/{}", trimmed.trim_start_matches('/'))
+    if segments.is_empty() {
+        Ok("/Documents".to_string())
+    } else {
+        Ok(format!("/Documents/{}", segments.join("/")))
+    }
 }
 
 /// List files inside an app's `/Documents` directory.
@@ -78,7 +97,7 @@ pub async fn list_app_documents(
     sub_dir: Option<&str>,
 ) -> Result<AppDocsListing> {
     let mut afc = connect_app_documents(udid, bundle_id).await?;
-    let directory = normalize_docs_path(sub_dir.unwrap_or(""));
+    let directory = normalize_docs_path(sub_dir.unwrap_or(""))?;
     let names = afc
         .list_dir(&directory)
         .await
@@ -179,7 +198,7 @@ async fn push_single_over_afc(
         .file_name()
         .and_then(|s| s.to_str())
         .context("local path has no filename")?;
-    let remote_path = normalize_docs_path(remote_name.unwrap_or(fallback_name));
+    let remote_path = normalize_docs_path(remote_name.unwrap_or(fallback_name))?;
 
     if let Some(parent) = Path::new(&remote_path).parent()
         && let Some(parent_str) = parent.to_str()
@@ -238,7 +257,7 @@ pub async fn pull_app_document(
 ) -> Result<AppDocTransferReport> {
     use tokio::io::AsyncWriteExt;
 
-    let remote = normalize_docs_path(remote_path);
+    let remote = normalize_docs_path(remote_path)?;
     let mut afc = connect_app_documents(udid, bundle_id).await?;
     let mut fd = afc
         .open(&remote, AfcFopenMode::RdOnly)
@@ -291,7 +310,7 @@ pub async fn remove_app_document(
     bundle_id: &str,
     remote_path: &str,
 ) -> Result<String> {
-    let remote = normalize_docs_path(remote_path);
+    let remote = normalize_docs_path(remote_path)?;
     let mut afc = connect_app_documents(udid, bundle_id).await?;
     afc.remove_all(&remote)
         .await

@@ -137,6 +137,76 @@ pub async fn add_books(
     add_books_with_overrides(provider, files, None, None, None, host_name, trace_dir).await
 }
 
+/// Returns true for non-native ebook formats that LiTunes can convert to EPUB on the fly
+/// using the pure-Rust `ebook` crate (Apple Books natively accepts EPUB and PDF).
+pub fn is_convertible_book_extension(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mobi" | "azw" | "azw3" | "fb2" | "cbz" | "txt"
+    )
+}
+
+/// Convert a DRM-free MOBI/AZW/AZW3/FB2/CBZ/TXT file into a temporary EPUB file for Apple Books.
+fn convert_book_to_epub(input_path: &Path, output_epub: &Path) -> Result<()> {
+    use ebook::formats::{EpubHandler, operator_for};
+    use ebook::traits::EbookWriter;
+
+    let ext = input_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let mut reader = operator_for(&ext)
+        .map_err(|e| anyhow::anyhow!("unsupported ebook format '{ext}': {e}"))?;
+    reader
+        .read_from_file(input_path)
+        .map_err(|e| anyhow::anyhow!("reading {} (DRM-free required): {e}", input_path.display()))?;
+
+    let mut metadata = reader.get_metadata().unwrap_or_default();
+    if metadata.title.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        metadata.title = input_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(ToOwned::to_owned);
+    }
+    let content = reader
+        .get_content()
+        .map_err(|e| anyhow::anyhow!("extracting text content from {}: {e}", input_path.display()))?;
+
+    let mut epub_handler = EpubHandler::new();
+    epub_handler
+        .set_metadata(metadata)
+        .map_err(|e| anyhow::anyhow!("setting EPUB metadata: {e}"))?;
+    epub_handler
+        .set_content(&content)
+        .map_err(|e| anyhow::anyhow!("setting EPUB content: {e}"))?;
+
+    let chapters: Vec<&str> = content
+        .split("\n\n---\n\n")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if chapters.is_empty() {
+        epub_handler
+            .add_chapter("Chapter 1", &content)
+            .map_err(|e| anyhow::anyhow!("adding EPUB chapter: {e}"))?;
+    } else {
+        for (idx, chapter) in chapters.iter().enumerate() {
+            epub_handler
+                .add_chapter(&format!("Chapter {}", idx + 1), chapter)
+                .map_err(|e| anyhow::anyhow!("adding EPUB chapter {}: {e}", idx + 1))?;
+        }
+    }
+
+    if let Some(parent) = output_epub.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    epub_handler
+        .write_to_file(output_epub)
+        .map_err(|e| anyhow::anyhow!("writing converted EPUB {}: {e}", output_epub.display()))?;
+    Ok(())
+}
+
 pub async fn add_books_with_overrides(
     provider: &dyn IdeviceProvider,
     files: &[&Path],
@@ -150,20 +220,19 @@ pub async fn add_books_with_overrides(
     validate_host_name(host_name)?;
 
     let mut prepared: Vec<(BookEntry, PendingAsset)> = Vec::with_capacity(files.len());
-    for &path in files {
-        let ext = path
+    for (idx, &path) in files.iter().enumerate() {
+        let ext_raw = path
             .extension()
             .and_then(|s| s.to_str())
-            .and_then(BookFormat::from_extension)
-            .with_context(|| format!("unsupported book extension: {}", path.display()))?;
+            .unwrap_or("");
         let sort_name = path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("book")
             .to_string();
         let uuid = new_uppercase_uuid_v4()?;
-        let (mut entry, asset) = match ext {
-            BookFormat::Epub => {
+        let (mut entry, asset) = match BookFormat::from_extension(ext_raw) {
+            Some(BookFormat::Epub) => {
                 let parsed = epub::read_epub(path)?;
                 let entry = BookEntry::new(
                     uuid,
@@ -174,7 +243,7 @@ pub async fn add_books_with_overrides(
                 );
                 (entry, PendingAsset::Epub(parsed))
             }
-            BookFormat::Pdf => {
+            Some(BookFormat::Pdf) => {
                 let parsed = pdf::read_pdf(path)?;
                 let entry = BookEntry::new(
                     uuid,
@@ -185,6 +254,35 @@ pub async fn add_books_with_overrides(
                 );
                 (entry, PendingAsset::Pdf(parsed))
             }
+            None if is_convertible_book_extension(ext_raw) => {
+                let src_owned = path.to_path_buf();
+                let tmp_epub = std::env::temp_dir().join(format!(
+                    "litunes-book-convert-{}-{idx}.epub",
+                    std::process::id()
+                ));
+                let tmp_out = tmp_epub.clone();
+                let parsed = tokio::task::spawn_blocking(move || -> Result<ParsedEpub> {
+                    convert_book_to_epub(&src_owned, &tmp_out)?;
+                    let parsed = epub::read_epub(&tmp_out);
+                    let _ = std::fs::remove_file(&tmp_out);
+                    parsed
+                })
+                .await
+                .context("ebook conversion task panicked")??;
+                let entry = BookEntry::new(
+                    uuid,
+                    BookFormat::Epub,
+                    parsed.title.clone(),
+                    parsed.author.clone(),
+                    sort_name,
+                );
+                (entry, PendingAsset::Epub(parsed))
+            }
+            None => bail!(
+                "unsupported book extension '{}' for {} (supported: epub, pdf, mobi, azw, azw3, fb2, cbz, txt)",
+                ext_raw,
+                path.display()
+            ),
         };
         entry.apply_metadata_overrides(title_override, artist_override, genre_override);
         prepared.push((entry, asset));

@@ -6,7 +6,7 @@
 
 # LiTunes
 
-A Rust workspace for managing iOS devices on **Linux** over USB/Wi-Fi (`usbmuxd` / `idevice`) and iCloud, featuring a Terminal UI (`litunes-tui`), a scriptable CLI (`litunes-cli`), and modular library crates ready for a future desktop GUI. *(Windows is unsupported / community-only.)*
+A Rust workspace for managing iOS devices on **Linux** over USB/Wi-Fi (`usbmuxd` / built-in `rusbmux` / `idevice`) and iCloud, featuring a Terminal UI (`litunes-tui`), a scriptable CLI (`litunes-cli`), and modular library crates ready for a future desktop GUI. *(Windows is unsupported / community-only.)*
 
 ---
 
@@ -30,34 +30,35 @@ A Rust workspace for managing iOS devices on **Linux** over USB/Wi-Fi (`usbmuxd`
 
 - **Multi-Device & Transport (`litunes-core`)**
   - Switch seamlessly between multiple connected USB/Wi-Fi iOS devices (`F2` device switcher in TUI, `--udid` in CLI).
+  - **Pure-Rust Direct USB Fallback (`rusbmux/nusb`):** Uses `usbmuxd.service` when running (avoiding USB conflicts), and automatically falls back to built-in direct USB (`rusbmux` library mode) with automatic pairing-record management when no `usbmuxd` daemon is running.
   - Automatic USB-over-Wi-Fi transport priority, direct Wi-Fi mDNS discovery (`_apple-mobdev2._tcp` via `mdns-sd` + `avahi-browse` fallback) + TCP `62078` (`TcpProvider` using `/var/lib/lockdown` pairing records, working even when stock Linux `usbmuxd` 1.1.1 does not expose Wi-Fi devices), single-session `com.apple.mobile.heartbeat`, automatic USB ↔ Wi-Fi reconnect in TUI, and Wi-Fi Sync toggle (`EnableWifiConnections` via `litunes service wifi-sync` or TUI Service).
   - Rich device dashboard for iPhone, iPad and iPod touch: model lookup through iPhone 18 / iPad Pro M5, `DeviceClass`, `ActivationState`, `HardwarePlatform` → CPU name mapping (legacy `s5l*` SoCs included), CPU architecture, and `DeveloperModeStatus`.
 
 - **Media & Storage (`litunes-media`)**
   - Detailed device storage breakdown: Apps, Photos & Camera, Music, Books, Audiobooks, Podcasts, Ringtones, System & Free space.
-  - Browse, upload, download, **open directly on PC (`o`)**, edit tags (`ffmpeg`), and batch-delete (`x`/`Delete`) tracks, audiobooks, books (EPUB/PDF catalog sync), movies, podcasts, ringtones, synced photos (streaming ATC upload + `Photos.sqlite` pull), `/DCIM`, and App `/Documents` (HouseArrest).
+  - Browse, upload, download, **open directly on PC (`o`)**, edit audio tags & cover art natively in Rust (`lofty` for MP3/M4A/M4B/FLAC/OGG + `image` cover normalization; `ffmpeg` for video), and batch-delete (`x`/`Delete`) tracks, audiobooks, books (EPUB/PDF + automatic pure-Rust `ebook` conversion from DRM-free `MOBI`/`AZW`/`AZW3`/`FB2`/`CBZ`/`TXT` → `EPUB`), movies, podcasts, ringtones, synced photos (streaming ATC upload with automatic pure-Rust JPEG conversion for `WebP`/`BMP`/`GIF`/`TIFF` + `Photos.sqlite` pull), `/DCIM`, and App `/Documents` (HouseArrest).
   - **Open on PC (`o` in TUI Phone pane):** Open one or multiple selected items with your default desktop apps — zero-copy via auto-mounted USB `/tmp/iphone-afc`, or RAM-first `tmpfs` session cache (`litunes-open-<pid>`, auto-cleaned on exit + crash sweep on startup) on Wi-Fi / Books / App Documents; queues multiple audio/video tracks via `.m3u` playlist and opens multiple images/docs via `gio open` / `xdg-open`.
   - **1 Hz Local Folder Auto-Refresh:** Both Media and iCloud Local panes automatically detect external file additions/deletions every second while preserving cursor position and pruning deleted selections.
   - **App Documents `.Trash` Cleaner:** Scan `.Trash` / `.Trashes` sizes across file-sharing apps and empty them per-app or globally (`litunes media app-docs trash-scan` / `clean-trash`, or `t` / `T` in TUI App Documents).
   - **Music Playlists (`com.apple.atc`):** List, create (`insert_playlist`), update (`update_playlist`), and delete (`delete_playlist`) Music playlists (`litunes media playlist` CLI, `Shift+P` from Music or `n`/`e`/`x` in `Media -> Playlists` in TUI) without re-transferring audio files.
   - **Camera Roll QR Import (`qr_import`):** Local Wi-Fi HTTP server (`:8080`) + direct offline terminal half-block QR code (`litunes media qr-import <files...>` CLI or `i` in TUI Local pane) with per-session token authentication for saving photos/videos directly to the editable iOS Camera Roll (no internet required).
-  - **Smart Send**: automatic category routing for mixed local media folders.
-  - **Mount / Unmount**: built-in pure-Rust FUSE3 (`ifuse-rs`) USB mount (`/tmp/iphone-afc`) on TUI start with clean unmount on USB disconnect or exit (no external `ifuse` binary required).
+  - **Smart Send**: automatic category routing for mixed local media folders, including MKV/MOV/AVI/WebM → Apple TV MP4 conversion, WebP/BMP/GIF/TIFF → Synced Photos (pure-Rust JPEG), and MOBI/AZW/AZW3/FB2/CBZ/TXT → Apple Books EPUB.
+  - **Mount / Unmount**: built-in pure-Rust FUSE3 (`ifuse` library) USB mount (`/tmp/iphone-afc`) on TUI start with clean unmount on USB disconnect or exit (no external `ifuse` binary required).
   - **iOS Apple TV Smart Video Converter (`anything -> MP4`)**: 3-tier `ffprobe`/`ffmpeg` pipeline on upload (instant passthrough/remux with `-c copy -movflags +faststart` + `-tag:v hvc1` for H.264/HEVC, audio-only AAC transcode, or full H.264 `yuv420p` transcode).
 
 - **App Management (`litunes-apps`)**
   - List installed user/system apps with sizes and file-sharing flags; uninstall apps.
   - Browse local `.ipa` folders and install `.ipa` packages directly to the device.
-  - App Store search, authentication, purchased apps list, `.ipa` download, and download + install via **built-in `ipatool-core`** (no external `ipatool` binary required).
+  - App Store search, authentication (with Apple SAP `X-Apple-ActionSignature` signing + 2FA, directly in TUI via `L` / `O` and CLI), purchased apps list, `.ipa` download, and download + install via **built-in `ipatool-core`** (no external `ipatool` binary required).
 
 - **Service, Backup & Firmware (`litunes-service` & `litunes-backup`)**
   - Device info (`ideviceinfo` equivalent), battery health & cycle count, **USB cable/charger power negotiation** (signed `InstantAmperage` charge/discharge decoding, wattage/voltage, USB 2.0 vs 3.2 & MFi FastCharge indicator), live syslog stream, crash reports, provisioning profiles (pure-Rust `misagent`), screenshots (pure-Rust `screenshotr`), virtual GPS location (pure-Rust `LocationSimulationService`), pure-Rust Lockdown pairing/unpairing, Linux `udev-rule` generator, `Photos.sqlite` gallery summary, and AFC speed test.
   - **Security & Developer Tools:** 2-step **Jailbreak check** (`com.apple.afc2` + root `/bin` probe) and **Reveal Developer Mode Menu** (`com.apple.amfi.lockdown`) from both TUI and CLI (`jailbreak-check`, `reveal-devmode`).
   - **SpringBoard & Lockwatch:** Lockscreen/homescreen wallpaper preview PNG (`getWallpaperPreviewImage` without Developer Mode), live lock/unlock event watcher (`lockwatch`), SpringBoard icon layout, and app icon PNG export.
-  - **Pure-Rust Incremental Backups, Decryption & 14-Category Export (`crabapple` + `litunes-backup`):** USB & Wi-Fi `com.apple.mobilebackup2` with iTunes `Info.plist` generation, live `%` + `MB` progress, `syncCancelRequest` handling, and verified encryption toggle (`backup-encryption` CLI or `e`/`E` in TUI). Encrypted & plain selective backup extraction and offline readable export (VCF with embedded photo previews, CSV, JSON, TXT, ICS, HTML, XML, Markdown) for SMS/iMessage (with `attributedBody` decoding & attachments), Contacts + photos, Call History, Notes (`NoteStoreProto` + image/audio attachments), Voice Memos, WhatsApp + media, Safari bookmarks/history/open tabs, Calendar (recurrence/alarms/attendees/attachments), Health, Journal (photos/locations/reflections), Books annotations, and Preview Documents — **100% pure Rust, zero Python**.
+  - **Pure-Rust Incremental & Selective Streaming Backups, Decryption & 14-Category Export (`crabapple` + `litunes-backup`):** USB & Wi-Fi `com.apple.mobilebackup2` with iTunes `Info.plist` generation, live `%` + `MB` progress, `syncCancelRequest` handling, verified encryption toggle (`backup-encryption` CLI or `e`/`E` in TUI), and **selective streaming backup** (CLI `--only sms,contacts,calls,notes,calendar,safari,voicemail,whatsapp` and TUI `🎯 Selective Streaming Backup` modal) that keeps only requested iOS 10+ databases + backup metadata while discarding unwanted files in-flight via a zero-disk-space `CountingSink` with an in-memory virtual `DLContentsOfDirectory` view (verified on iOS 27.3 with zero wasted disk space). Encrypted & plain selective backup extraction and offline readable export (VCF with embedded photo previews, CSV, JSON, TXT, ICS, HTML, XML, Markdown) for SMS/iMessage (with `attributedBody` decoding & attachments), Contacts + photos, Call History, Notes (`NoteStoreProto` + image/audio attachments), Voice Memos, WhatsApp + media, Safari bookmarks/history/open tabs, Calendar (recurrence/alarms/attendees/attachments), Health, Journal (photos/locations/reflections), Books annotations, and Preview Documents — **100% pure Rust, zero Python**.
   - Full backup restore (`RESTORE` confirmation modal) and factory reset (`EraseDevice` with `ERASE` confirmation modal).
-  - Pure-Rust Linux sysfs Recovery/DFU/WTF detection, `ipsw.me` firmware lookup, cancellable IPSW download with SHA-1 verification, and optional `idevicerestore` Update / Clean Restore (`UPDATE` / `ERASE` confirmation modals).
-  - **AirPlay Screen Mirroring (`rsplay`):** Pure-Rust AirPlay receiver (`Service -> AirPlay Mirror` in TUI or `litunes service airplay` in CLI) piping live H.264 video (including dynamic portrait/landscape rotation) and live audio (PCM / AAC-ELD / ALAC) directly to `ffplay` (bundled with `ffmpeg`, zero extra player dependency). mDNS advertisement (`_airplay._tcp` & `_raop._tcp`) automatically selects `avahi-publish` (Linux), `dns-sd` (macOS/Windows), or the built-in pure-Rust `mdns-sd` fallback.
+  - Pure-Rust Linux sysfs Recovery/DFU/WTF detection, `ipsw.me` firmware lookup, cancellable IPSW download with SHA-1 verification, and **built-in pure-Rust IPSW Update / Clean Restore** via `idevice::services::restore` (`full` feature set, no external `idevicerestore` binary needed; `UPDATE` / `ERASE` confirmation modals).
+  - **AirPlay Screen Mirroring (`rsplay`):** Pure-Rust AirPlay receiver (`Service -> AirPlay Mirror` in TUI or `litunes service airplay` in CLI) piping live H.264 video (including dynamic portrait/landscape rotation) and live audio (PCM / AAC-ELD / ALAC) directly to **GStreamer (`gst-launch-1.0`, default)** with `ffplay` fallback. mDNS advertisement (`_airplay._tcp` & `_raop._tcp`) automatically checks for an active `avahi-daemon` (Linux) or `dns-sd` (macOS/Windows) and seamlessly falls back to the built-in pure-Rust `mdns-sd` daemon when inactive.
 
 - **iCloud (`litunes-icloud`, powered by native Rust [`icloud-rs`](https://github.com/molnari811023/icloud-rs))**
   - **Zero Python / zero `pyicloud`:** Built-in Apple SRP-6a + HSA2 WebSocket push 2FA bridge (automatic 2FA popup on iPhone over Wi-Fi) + SMS fallback. Shared trusted session storage in `~/.local/share/icloud-rs/sessions` (`0600`, overridable via `ICLOUD_SESSION_DIR`).
@@ -73,7 +74,7 @@ A Rust workspace for managing iOS devices on **Linux** over USB/Wi-Fi (`usbmuxd`
 |---|---|---|
 | `F2` | Global | Switch between multiple connected USB/Wi-Fi devices |
 | `F12` / `Ctrl+L` | Global | Toggle full-screen wrapped log viewer (`f` follow, `l` level filter, `y` copy, `c` clear) |
-| `Ctrl+Y` | Global | Copy entire session log to clipboard (`wl-copy` / `xclip` / `xsel`) |
+| `Ctrl+Y` | Global | Copy entire session log to clipboard (built-in pure-Rust `arboard`, with CLI fallback) |
 | `Tab` / `1`–`5` | Global | Switch panels / top sections (`Home`, `Media`, `Service`, `Apps`, `iCloud`) |
 | `o` | Media (Phone pane) | Open selected item(s)/album on PC (zero-copy USB mount or `tmpfs` cache; `.m3u` playlist for multiple tracks) |
 | `d` | Media (Phone) / iCloud | Download selected item(s) to `~/Documents/iPhone_*` or `~/Documents/iCloud_*` |
@@ -83,7 +84,8 @@ A Rust workspace for managing iOS devices on **Linux** over USB/Wi-Fi (`usbmuxd`
 | `n` / `e` / `x` | Media (Playlists) | Create, rename, or delete a Music playlist |
 | `t` / `T` | Media (App Docs) | Scan `.Trash` sizes per app / empty `.Trash` across all apps |
 | `e` / `E` | Service (Backup) | Enable or disable encrypted iOS backups |
-| `s` / `p` | Service (AirPlay) | Start/stop AirPlay Screen Mirroring / toggle `mpv` vs `ffplay` |
+| `s` / `p` | Service (AirPlay) | Start/stop AirPlay Screen Mirroring / toggle `gstreamer` vs `ffplay` |
+| `L` / `O` | Apps / iCloud | Sign in (SAP / HSA2 push & SMS 2FA) or sign out directly inside TUI |
 | `q` / `Esc` / `F10` | Global | Close modal or quit TUI |
 
 ---
@@ -134,29 +136,29 @@ The core engine powering `litunes-tui` and `litunes-cli` is **already GUI-ready*
 
 ## Arch Linux Dependencies
 
-As of **v0.2.0**, LiTunes is **100% native Rust** with **zero Python** and **zero required AUR dependencies** (`libimobiledevice`, `libirecovery`, `ifuse`, `ipatool-bin`, `ideviceinstaller`, `python`, `python-pyicloud`, `imagemagick`, and `mpv` are all replaced by built-in Rust crates).
+LiTunes is **100% native Rust** with **zero Python** and **zero AUR dependencies** (`libimobiledevice`, `libirecovery`, `idevicerestore`, `ifuse`, `ipatool-bin`, `ideviceinstaller`, `python`, `python-pyicloud`, `imagemagick`, and `mpv` are all replaced by built-in Rust crates, and `usbmuxd` itself has a built-in pure-Rust `rusbmux` direct-USB fallback).
 
-### Required System Packages (Official Arch Repos — only 4!)
+### Recommended System Packages (Official Arch Repos)
 
 ```bash
-sudo pacman -S --needed usbmuxd fuse3 ffmpeg xdg-utils
+sudo pacman -S --needed fuse3 ffmpeg xdg-utils usbmuxd
 ```
 
-- `usbmuxd` — Linux USB daemon for iOS devices
 - `fuse3` — kernel FUSE support for built-in `ifuse` mounting
-- `ffmpeg` — audio/video transcoding (`anything -> MP4` for Apple TV, ringtones) and `ffplay` for AirPlay Mirroring
+- `ffmpeg` — audio/video transcoding (`anything -> MP4` for Apple TV, ringtones) and `ffplay` fallback for AirPlay Mirroring
 - `xdg-utils` — open files on PC with default desktop applications
+- `usbmuxd` — optional Linux USB daemon for shared multi-process iOS access (if not running, LiTunes automatically uses its built-in pure-Rust `rusbmux/nusb` direct USB backend)
 
 ### Optional Packages
 
+- `gstreamer` (`gst-libav`, `gst-plugins-good`) — default AirPlay Screen Mirroring player (`gst-launch-1.0`)
 - `avahi` — optional system mDNS advertisement for AirPlay (pure-Rust `mdns-sd` fallback is built-in)
-- `gphoto2` — optional Camera Roll (`/DCIM`) PTP fallback
-- `idevicerestore` (AUR) — optional iOS IPSW firmware flashing (`Service -> Firmware / IPSW / DFU`)
+- `gphoto2` — optional Camera Roll (`/DCIM`) PTP delete fallback
 
-Ensure `usbmuxd` is running when connecting an iPhone via USB:
+If you use the system `usbmuxd` daemon (it is udev/socket-activated and has no `[Install]` section), start it with:
 
 ```bash
-sudo systemctl enable --now usbmuxd
+sudo systemctl start usbmuxd.service
 ```
 
 ---
@@ -181,7 +183,7 @@ Because `LiTunes` uses the pure-Rust `idevice` crate, it **does not** depend on 
   - Windows does not have `avahi-publish`; `LiTunes` automatically falls back to `dns-sd` (if `Bonjour64.msi` is installed) or its **built-in pure-Rust `mdns-sd` daemon** (`_airplay._tcp` & `_raop._tcp`), so AirPlay Screen Mirroring works even with Option A (without Bonjour).
 - **Windows Firewall & Helpers:**
   - If your Wi-Fi / Hotspot network is set to `Public`, allow incoming TCP `7000` (AirPlay Mirroring), UDP `5353` (mDNS for `mdns-sd`), and TCP `8080` (Camera Roll QR Import), or switch the network profile to `Private`.
-  - Optional helpers on Windows: `mpv` (for AirPlay Screen Mirroring), `python` + `pyicloud` (for iCloud), `ffmpeg`, and `ipatool`.
+  - Optional helpers on Windows: `gstreamer` (for AirPlay Screen Mirroring) and `ffmpeg`.
 - **Release builds:** Do **not** compile published Windows/Linux release binaries with `-C target-cpu=native` (to avoid AVX-512 crashes on non-AVX-512 CPUs).
 - **Virtual Drive on Windows (WinFsp note):** `ifuse 0.1.1` on crates.io currently pins `idevice = "=0.1.65"` (incompatible with `LiTunes`'s `idevice = "=0.1.68"`), so `ifuse` virtual mount and `gphoto2` Camera Roll PTP delete are cleanly guarded on Windows (use AFC browsing/download or QR Import instead). See [`iphone_frida_test/17_windows_apple_drivers/NOTES.md`](iphone_frida_test/17_windows_apple_drivers/NOTES.md) and [`iphone_frida_test/19_idescriptor_windows/NOTES.md`](iphone_frida_test/19_idescriptor_windows/NOTES.md) for driver/setup details and Windows service pitfalls.
 
@@ -218,7 +220,7 @@ Then install `litunes` directly with `pacman` (zero Python, zero AUR helpers nee
 ```bash
 sudo pacman -Sy
 sudo pacman -S litunes
-sudo systemctl enable --now usbmuxd
+sudo systemctl start usbmuxd.service   # optional; built-in rusbmux works without a daemon too
 litunes-tui
 ```
 
@@ -230,13 +232,13 @@ git clone https://github.com/molnari811023/LiTunes.git
 cd LiTunes
 
 # 2a. Install a downloaded release package directly:
-sudo pacman -U litunes-0.2.0-1-x86_64.pkg.tar.zst
+sudo pacman -U litunes-0.2.1-1-x86_64.pkg.tar.zst
 
 # OR 2b. Build & install from PKGBUILD (clean build):
 makepkg -Csi
 
-# 3. Enable USB device daemon & launch
-sudo systemctl enable --now usbmuxd
+# 3. Start USB device daemon (optional; built-in rusbmux works daemonless too) & launch
+sudo systemctl start usbmuxd.service
 litunes-tui
 ```
 
@@ -247,9 +249,9 @@ litunes-tui
 git clone https://github.com/molnari811023/LiTunes.git
 cd LiTunes
 
-# 2. Install Arch Linux system dependencies (only 4 runtime packages + rust)
-sudo pacman -S --needed rust pkgconf usbmuxd fuse3 ffmpeg xdg-utils
-sudo systemctl enable --now usbmuxd
+# 2. Install Arch Linux system dependencies (+ rust)
+sudo pacman -S --needed rust pkgconf fuse3 ffmpeg xdg-utils usbmuxd
+sudo systemctl start usbmuxd.service   # optional; built-in rusbmux works without a daemon too
 
 # 3. Build all crates and apps (or run directly)
 cargo build --workspace --release

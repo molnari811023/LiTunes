@@ -891,16 +891,24 @@ where
     F: FnMut(MediaAddProgress) + Send,
 {
     ensure!(!files.is_empty(), "no files provided");
-    let mut items = Vec::with_capacity(files.len());
-    for (idx, &p) in files.iter().enumerate() {
-        items.push(prepare_media_item(
-            kind,
-            p,
-            (idx + 1) as u32,
-            album_override,
-            artist_override,
-        )?);
-    }
+    let owned_files: Vec<std::path::PathBuf> = files.iter().map(|p| p.to_path_buf()).collect();
+    let album_owned = album_override.map(ToOwned::to_owned);
+    let artist_owned = artist_override.map(ToOwned::to_owned);
+    let mut items = tokio::task::spawn_blocking(move || -> Result<Vec<PreparedItem>> {
+        let mut out = Vec::with_capacity(owned_files.len());
+        for (idx, p) in owned_files.iter().enumerate() {
+            out.push(prepare_media_item(
+                kind,
+                p,
+                (idx + 1) as u32,
+                album_owned.as_deref(),
+                artist_owned.as_deref(),
+            )?);
+        }
+        Ok(out)
+    })
+    .await
+    .context("media preparation task panicked")??;
 
     let (_dev, provider) = connect_provider(udid).await?;
     let mut afc = idevice::afc::AfcClient::connect(&*provider)

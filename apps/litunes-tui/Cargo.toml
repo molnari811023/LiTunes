@@ -10,6 +10,8 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+chrono = "0.4"
 clap.workspace = true
 crossterm.workspace = true
 litunes-apps = { path = "../../crates/litunes-apps" }
