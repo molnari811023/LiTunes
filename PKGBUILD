@@ -11,21 +11,20 @@ license=('GPL-3.0-or-later')
 depends=(
   'gcc-libs'
   'glibc'
+  'usbmuxd'
   'fuse3'
   'ffmpeg'
   'xdg-utils'
+  'gstreamer'
+  'gst-libav'
+  'gst-plugins-good'
+  'avahi'
+  'gphoto2'
+  'icloud-rs-bin'
 )
 makedepends=(
   'cargo'
   'git'
-)
-optdepends=(
-  'usbmuxd: shared USB iOS daemon (built-in pure-Rust rusbmux direct USB fallback works without it)'
-  'gstreamer: default AirPlay Screen Mirroring player (gst-launch-1.0)'
-  'gst-libav: H.264/AAC decoding for AirPlay Screen Mirroring'
-  'gst-plugins-good: video/audio sinks for AirPlay Screen Mirroring'
-  'avahi: optional system mDNS advertisement for AirPlay (pure-Rust mdns-sd fallback is built-in)'
-  'gphoto2: optional Camera Roll (/DCIM) PTP delete fallback'
 )
 install=litunes.install
 provides=('litunes-tui')
