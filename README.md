@@ -205,36 +205,24 @@ Building on that foundation, the [`iphone_frida_test/`](iphone_frida_test/) dire
 
 ## Quick Start (Install, Build & Run)
 
-### Option A — Arch Linux / Manjaro via `[molnar-repo]` (Easiest, no compilation)
+### Option A — Arch Linux / Manjaro via AUR (Easiest, prebuilt, no compilation)
 
-Add [`molnar-repo`](https://github.com/molnari811023/arch-repo) to `/etc/pacman.conf`:
-
-```ini
-[molnar-repo]
-SigLevel = Optional TrustAll
-Server = https://molnari811023.github.io/arch-repo/$arch
-```
-
-Then install `litunes` directly with `pacman` (zero Python, zero AUR helpers needed):
+Install [`litunes-bin`](https://aur.archlinux.org/packages/litunes-bin) directly from the AUR (automatically pulls [`icloud-rs-bin`](https://aur.archlinux.org/packages/icloud-rs-bin) and all runtime packages):
 
 ```bash
-sudo pacman -Sy
-sudo pacman -S litunes
+yay -S litunes-bin      # or: paru -S litunes-bin
 sudo systemctl start usbmuxd.service   # optional; built-in rusbmux works without a daemon too
 litunes-tui
 ```
 
-### Option B — Arch Linux Package (GitHub Release or `PKGBUILD`)
+### Option B — Arch Linux Package (Build locally from `PKGBUILD`)
 
 ```bash
 # 1. Clone the repository
 git clone https://github.com/molnari811023/LiTunes.git
 cd LiTunes
 
-# 2a. Install a downloaded release package directly:
-sudo pacman -U litunes-0.2.1-1-x86_64.pkg.tar.zst
-
-# OR 2b. Build & install from PKGBUILD (clean build):
+# 2. Build & install from PKGBUILD (clean build)
 makepkg -Csi
 
 # 3. Start USB device daemon (optional; built-in rusbmux works daemonless too) & launch
@@ -250,7 +238,7 @@ git clone https://github.com/molnari811023/LiTunes.git
 cd LiTunes
 
 # 2. Install Arch Linux system dependencies (+ rust)
-sudo pacman -S --needed rust pkgconf fuse3 ffmpeg xdg-utils usbmuxd
+sudo pacman -S --needed rust fuse3 ffmpeg xdg-utils usbmuxd gstreamer gst-libav gst-plugins-good
 sudo systemctl start usbmuxd.service   # optional; built-in rusbmux works without a daemon too
 
 # 3. Build all crates and apps (or run directly)
