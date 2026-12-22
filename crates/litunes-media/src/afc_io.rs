@@ -25,6 +25,7 @@ pub struct DcimEntry {
 pub struct DcimListing {
     pub count: usize,
     pub total_bytes: u64,
+    pub icloud_photos_active: bool,
     pub files: Vec<DcimEntry>,
 }
 
@@ -83,15 +84,20 @@ pub async fn pull_afc_file(
     Ok(bytes.len())
 }
 
-/// List all Camera Roll files under `/DCIM`.
+/// List all Camera Roll files under `/DCIM` and check whether iCloud Photos (`cpl_enabled_marker`) is active.
 pub async fn list_dcim(udid: Option<&str>) -> Result<DcimListing> {
     let mut afc = connect_afc(udid).await?;
+    let icloud_photos_active = afc
+        .get_file_info("/PhotoData/cpl_enabled_marker")
+        .await
+        .is_ok();
     let folders = match afc.list_dir("/DCIM").await {
         Ok(entries) => entries,
         Err(IdeviceError::Afc(AfcError::ObjectNotFound)) => {
             return Ok(DcimListing {
                 count: 0,
                 total_bytes: 0,
+                icloud_photos_active,
                 files: Vec::new(),
             });
         }
@@ -160,35 +166,9 @@ pub async fn list_dcim(udid: Option<&str>) -> Result<DcimListing> {
     Ok(DcimListing {
         count: files.len(),
         total_bytes,
+        icloud_photos_active,
         files,
     })
-}
-
-/// Delete one or more Camera Roll files via `gphoto2` PTP (requires unlocked iPhone screen).
-pub async fn remove_dcim_gphoto2(file_range: &str) -> Result<String> {
-    #[cfg(windows)]
-    {
-        let _ = file_range;
-        anyhow::bail!("Camera Roll PTP deletion via gphoto2 is only supported on Linux/macOS.");
-    }
-    #[cfg(not(windows))]
-    {
-    let output = tokio::process::Command::new("gphoto2")
-        .args(["--delete-file", file_range, "--recurse"])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
-        .context("running gphoto2 --delete-file (is gphoto2 installed and screen unlocked?)")?;
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    ensure!(
-        output.status.success(),
-        "gphoto2 delete failed ({}): {}",
-        output.status,
-        if stderr.is_empty() { &stdout } else { &stderr }
-    );
-    Ok(if stdout.is_empty() { stderr } else { stdout })
-    }
 }
 
 #[derive(Clone, Debug, Serialize)]

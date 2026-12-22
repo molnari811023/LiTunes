@@ -2,7 +2,7 @@
 //! RAM-first (`tmpfs`) session directory picker and stale-directory sweeper
 //! for "Open on PC" (`o`) temporary files (EPUB repack, Wi-Fi media cache, playlists).
 //!
-//! Uses `/proc/self/mounts` and `/proc/<pid>` on Linux (zero `unsafe`, zero extra deps)
+//! Uses `/proc/mounts` (via `proc-mounts` in [`crate::mounts`]) and `/proc/<pid>` on Linux
 //! so systems where `/tmp` is backed by a real disk automatically prefer `XDG_RUNTIME_DIR`
 //! or `/dev/shm` (`tmpfs`) while preserving real `.epub`/`.pdf`/media file extensions.
 
@@ -44,74 +44,8 @@ fn candidate_bases() -> Vec<PathBuf> {
     out
 }
 
-/// Parse `/proc/self/mounts` lines and return mount points whose filesystem type is `tmpfs`.
-pub fn parse_tmpfs_mounts(mounts_content: &str) -> Vec<PathBuf> {
-    let mut mounts = Vec::new();
-    for line in mounts_content.lines() {
-        let mut cols = line.split_whitespace();
-        let _dev = cols.next();
-        let Some(mp) = cols.next() else {
-            continue;
-        };
-        let Some(fstype) = cols.next() else {
-            continue;
-        };
-        if fstype == "tmpfs" {
-            // Unescape standard octal space escape (`\040`) used in /proc/mounts.
-            let unescaped = mp.replace("\\040", " ");
-            mounts.push(PathBuf::from(unescaped));
-        }
-    }
-    // Sort longest mountpoint first so nested mounts match most specifically.
-    mounts.sort_by(|a, b| b.as_os_str().len().cmp(&a.as_os_str().len()));
-    mounts
-}
-
-/// Determine whether `path` resides on a `tmpfs` mount using a list of tmpfs mountpoints
-/// and all mountpoints (checking the deepest matching mountpoint).
-fn is_path_on_tmpfs_in_mounts(path: &Path, mounts_content: &str) -> bool {
-    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut best_len = 0usize;
-    let mut best_is_tmpfs = false;
-    for line in mounts_content.lines() {
-        let mut cols = line.split_whitespace();
-        let _dev = cols.next();
-        let Some(mp_raw) = cols.next() else {
-            continue;
-        };
-        let Some(fstype) = cols.next() else {
-            continue;
-        };
-        let mp = PathBuf::from(mp_raw.replace("\\040", " "));
-        if canonical.starts_with(&mp) {
-            let len = mp.as_os_str().len();
-            if len >= best_len {
-                best_len = len;
-                best_is_tmpfs = fstype == "tmpfs";
-            }
-        }
-    }
-    best_is_tmpfs
-}
-
-/// Return `true` when `path` is backed by a Linux `tmpfs` (RAM) filesystem.
-pub fn is_tmpfs(path: &Path) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        if !path.is_dir() {
-            return false;
-        }
-        let Ok(raw) = fs::read_to_string("/proc/self/mounts") else {
-            return false;
-        };
-        is_path_on_tmpfs_in_mounts(path, &raw)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = path;
-        false
-    }
-}
+/// Parse `/proc/mounts` lines and return mount points whose filesystem type is `tmpfs`.
+pub use crate::mounts::{is_tmpfs, parse_tmpfs_mounts};
 
 fn ensure_private_session_dir(base: &Path) -> std::io::Result<PathBuf> {
     let dir = base.join(format!("{OPEN_DIR_PREFIX}{}", std::process::id()));
@@ -221,6 +155,7 @@ pub fn cleanup_session_open_dir() {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn parses_tmpfs_mounts_and_distinguishes_disk_vs_tmpfs() {
         let sample = "\
@@ -232,11 +167,11 @@ tmpfs /run/user/1000 tmpfs rw,nosuid,nodev 0 0
 ";
         let mounts = parse_tmpfs_mounts(sample);
         assert_eq!(mounts.len(), 3);
-        assert!(is_path_on_tmpfs_in_mounts(Path::new("/tmp"), sample));
-        assert!(is_path_on_tmpfs_in_mounts(Path::new("/dev/shm"), sample));
-        assert!(is_path_on_tmpfs_in_mounts(Path::new("/run/user/1000"), sample));
-        assert!(!is_path_on_tmpfs_in_mounts(Path::new("/var/tmp"), sample));
-        assert!(!is_path_on_tmpfs_in_mounts(Path::new("/home/user"), sample));
+        assert!(crate::mounts::is_path_on_tmpfs_in_mounts(Path::new("/tmp"), sample));
+        assert!(crate::mounts::is_path_on_tmpfs_in_mounts(Path::new("/dev/shm"), sample));
+        assert!(crate::mounts::is_path_on_tmpfs_in_mounts(Path::new("/run/user/1000"), sample));
+        assert!(!crate::mounts::is_path_on_tmpfs_in_mounts(Path::new("/var/tmp"), sample));
+        assert!(!crate::mounts::is_path_on_tmpfs_in_mounts(Path::new("/home/user"), sample));
     }
 
     #[test]

@@ -1094,10 +1094,12 @@ async fn main() -> Result<()> {
     let res = run_loop(&mut terminal, &mut app, &mut rx, &tx, &mut log_rx).await;
     drop(_guard);
     let tmp = std::env::temp_dir();
+    let afc_mount = tmp.join("iphone-afc");
     if AFC_MOUNTED.swap(false, std::sync::atomic::Ordering::SeqCst)
-        || tmp.join("iphone-afc").exists()
+        || litunes_core::mounts::is_mounted(&afc_mount)
+        || afc_mount.exists()
     {
-        let _ = litunes_media::unmount_media(&tmp.join("iphone-afc"), &tmp.join("iphone_media"));
+        let _ = litunes_media::unmount_media(&afc_mount, &tmp.join("iphone_media"));
     }
     litunes_core::openroot::cleanup_session_open_dir();
     let _ = std::fs::remove_dir_all(tmp.join(format!("litunes-photos-cache-{}", std::process::id())));
@@ -1142,8 +1144,9 @@ fn sync_usb_afc_mount(usb_udid: Option<String>) {
                     AFC_MOUNTED.store(true, Ordering::SeqCst);
                     return;
                 }
-                // Clear any stale FUSE mount left over from an earlier USB unplug.
-                if afc_mount.exists() {
+                // Clear any stale FUSE mount left over from an earlier USB unplug
+                // (is_mounted catches dead FUSE mounts even when exists() returns ENOTCONN).
+                if litunes_core::mounts::is_mounted(&afc_mount) || afc_mount.exists() {
                     let _ = litunes_media::unmount_media(&afc_mount, &out_dir);
                 }
                 if std::fs::create_dir_all(&afc_mount).is_err() {
@@ -2094,6 +2097,20 @@ fn handle_media_pane_key(
                             app.media_mgr.phone_loaded_label = format!("{kind:?} / {}", grp.album);
                         }
                     }
+                    PhoneLevel::CameraAlbums => {
+                        if let Some(gal) = &app.media_mgr.camera_gallery
+                            && let Some(alb) = gal.albums.get(app.media_mgr.phone_idx)
+                        {
+                            app.media_mgr.phone_level = PhoneLevel::CameraAlbumItems {
+                                album_id: alb.id.clone(),
+                                album_name: alb.name.clone(),
+                            };
+                            app.media_mgr.phone_idx = 0;
+                            app.media_mgr.phone_selected.clear();
+                            app.media_mgr.phone_loaded_label =
+                                format!("Camera Roll / {}", alb.name);
+                        }
+                    }
                     PhoneLevel::AppDocsApps => {
                         if let Some(selected_app) =
                             app.media_mgr.sharing_apps.get(app.media_mgr.phone_idx)
@@ -2140,6 +2157,7 @@ fn handle_media_pane_key(
                     PhoneLevel::PlaylistTracks { .. }
                     | PhoneLevel::MusicTracks { .. }
                     | PhoneLevel::GroupedItems { .. }
+                    | PhoneLevel::CameraAlbumItems { .. }
                     | PhoneLevel::CategoryItems { .. } => {}
                 },
             }
@@ -2174,6 +2192,12 @@ fn handle_media_pane_key(
                         app.media_mgr.phone_selected.clear();
                         app.media_mgr.phone_loaded_label = format!("{kind:?} — Csoportok");
                     }
+                    PhoneLevel::CameraAlbumItems { .. } => {
+                        app.media_mgr.phone_level = PhoneLevel::CameraAlbums;
+                        app.media_mgr.phone_idx = 0;
+                        app.media_mgr.phone_selected.clear();
+                        app.media_mgr.phone_loaded_label = "Camera Roll Albums".into();
+                    }
                     PhoneLevel::AppDocsFiles {
                         bundle_id,
                         dir: Some(cur_dir),
@@ -2207,6 +2231,7 @@ fn handle_media_pane_key(
                     }
                     PhoneLevel::MusicArtists
                     | PhoneLevel::GroupedCollections { .. }
+                    | PhoneLevel::CameraAlbums
                     | PhoneLevel::AppDocsApps
                     | PhoneLevel::Playlists
                     | PhoneLevel::CategoryItems { .. } => {
@@ -2241,6 +2266,10 @@ fn handle_media_pane_key(
                         let sidx = if *kind == litunes_media::MediaKind::Audiobook { 1 } else { 4 };
                         app.media_mgr.busy_msg = Some("Refreshing...".into());
                         spawn_phone_load(app.udid.clone(), sidx, None, None, media_tx.clone());
+                    }
+                    PhoneLevel::CameraAlbums | PhoneLevel::CameraAlbumItems { .. } => {
+                        app.media_mgr.busy_msg = Some("Refreshing Camera Roll albums...".into());
+                        spawn_phone_load(app.udid.clone(), 7, None, None, media_tx.clone());
                     }
                     PhoneLevel::AppDocsApps => {
                         app.media_mgr.busy_msg = Some("Refreshing app list...".into());
@@ -2444,6 +2473,10 @@ fn handle_media_pane_key(
         }
         KeyCode::Char('C') if app.media_mgr.pane == MediaViewPane::Phone => {
             let (kind, _) = app.media_mgr.active_kind_and_bundle();
+            if kind == litunes_media::MediaKind::CameraDcim {
+                app.status = "Camera Roll (/DCIM) is read-only (Open/Download only). Delete photos on the iPhone or in 4. iCloud -> iCloud Photos.".into();
+                return true;
+            }
             app.media_mgr.modal = MediaModal::ConfirmClearCategory { kind };
             true
         }
@@ -2535,6 +2568,11 @@ fn handle_media_pane_key(
                         });
                     }
                 }
+                return true;
+            }
+            let (active_kind, _) = app.media_mgr.active_kind_and_bundle();
+            if active_kind == litunes_media::MediaKind::CameraDcim {
+                app.status = "Camera Roll (/DCIM) is read-only (Open/Download only). Delete photos on the iPhone or in 4. iCloud -> iCloud Photos.".into();
                 return true;
             }
             let items: Vec<_> = app

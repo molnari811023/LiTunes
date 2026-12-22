@@ -440,39 +440,52 @@ pub fn unmount_media(afc_mount: &Path, out_dir: &Path) -> Result<MountReport> {
     stop_embedded_mount();
     let _ = fs::remove_dir_all(out_dir);
     #[cfg(not(windows))]
-    for (bin, args) in [
-        (
-            "fusermount3",
-            vec!["-u".to_string(), afc_mount.display().to_string()],
-        ),
-        (
-            "fusermount3",
-            vec!["-uz".to_string(), afc_mount.display().to_string()],
-        ),
-        (
-            "fusermount",
-            vec!["-u".to_string(), afc_mount.display().to_string()],
-        ),
-        (
-            "fusermount",
-            vec!["-uz".to_string(), afc_mount.display().to_string()],
-        ),
-        ("umount", vec![afc_mount.display().to_string()]),
-        (
-            "umount",
-            vec!["-l".to_string(), afc_mount.display().to_string()],
-        ),
-    ] {
-        if has_bin(bin)
-            && let Ok(st) = Command::new(bin)
-                .args(&args)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-            && st.success()
+    let should_umount = {
+        #[cfg(target_os = "linux")]
         {
-            break;
+            litunes_core::mounts::is_mounted(afc_mount)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            afc_mount.exists()
+        }
+    };
+    #[cfg(not(windows))]
+    if should_umount {
+        for (bin, args) in [
+            (
+                "fusermount3",
+                vec!["-u".to_string(), afc_mount.display().to_string()],
+            ),
+            (
+                "fusermount3",
+                vec!["-uz".to_string(), afc_mount.display().to_string()],
+            ),
+            (
+                "fusermount",
+                vec!["-u".to_string(), afc_mount.display().to_string()],
+            ),
+            (
+                "fusermount",
+                vec!["-uz".to_string(), afc_mount.display().to_string()],
+            ),
+            ("umount", vec![afc_mount.display().to_string()]),
+            (
+                "umount",
+                vec!["-l".to_string(), afc_mount.display().to_string()],
+            ),
+        ] {
+            if has_bin(bin)
+                && let Ok(st) = Command::new(bin)
+                    .args(&args)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                && st.success()
+            {
+                break;
+            }
         }
     }
     // Remove the mountpoint directory ONLY if it is now empty (safe: never

@@ -150,14 +150,14 @@ The core engine powering `litunes-tui` and `litunes-cli` is **already GUI-ready*
 
 ## Arch Linux Dependencies
 
-LiTunes has a **native Rust core** with **zero Python and zero Electron** (`libimobiledevice`, `libirecovery`, `idevicerestore`, `ifuse`, `ipatool-bin`, `ideviceinstaller`, `python`, `python-pyicloud`, `imagemagick`, and `mpv` are all replaced by built-in Rust crates, and `usbmuxd` itself has a built-in pure-Rust `rusbmux` direct-USB fallback). Standard OS media/system helpers (`ffmpeg`, `gstreamer`, `fuse3`, `xdg-utils`, `avahi`, `gphoto2`) are used at runtime where appropriate.
+LiTunes has a **native Rust core** with **zero Python and zero Electron** (`libimobiledevice`, `libirecovery`, `idevicerestore`, `ifuse`, `ipatool-bin`, `ideviceinstaller`, `python`, `python-pyicloud`, `imagemagick`, and `mpv` are all replaced by built-in Rust crates, and `usbmuxd` itself has a built-in pure-Rust `rusbmux` direct-USB fallback). Standard OS media/system helpers (`ffmpeg`, `gstreamer`, `fuse3`, `xdg-utils`, `avahi`) are used at runtime where appropriate.
 
 ### Runtime Dependencies (installed automatically by `litunes-bin` / `PKGBUILD`)
 
 ```bash
 sudo pacman -S --needed usbmuxd fuse3 ffmpeg xdg-utils \
   gstreamer gst-libav gst-plugins-base gst-plugins-good gst-plugins-bad-libs \
-  avahi gphoto2
+  avahi
 ```
 
 - `icloud-rs-bin` (AUR) — standalone native Rust iCloud CLI (`icloud-rs`, pulled automatically as a dependency of `litunes-bin` and used by `litunes icloud run` passthrough)
@@ -167,7 +167,6 @@ sudo pacman -S --needed usbmuxd fuse3 ffmpeg xdg-utils \
 - `xdg-utils` — open files on PC with default desktop applications
 - `gstreamer`, `gst-libav`, `gst-plugins-base`, `gst-plugins-good`, `gst-plugins-bad-libs` — default AirPlay Screen Mirroring player (`gst-launch-1.0`, including `h264parse` from `gst-plugins-bad-libs`)
 - `avahi` — system mDNS advertisement for AirPlay (pure-Rust `mdns-sd` fallback is built-in when `avahi-daemon` is inactive)
-- `gphoto2` — Camera Roll (`/DCIM`) PTP deletion
 
 If you use the system `usbmuxd` daemon (it is udev/socket-activated and has no `[Install]` section), start it with:
 
@@ -199,7 +198,7 @@ Because `LiTunes` uses the pure-Rust `idevice` crate, it **does not** depend on 
   - If your Wi-Fi / Hotspot network is set to `Public`, allow incoming TCP `7000` (AirPlay Mirroring), UDP `5353` (mDNS for `mdns-sd`), and TCP `8080` (Camera Roll QR Import), or switch the network profile to `Private`.
   - Optional helpers on Windows: `gstreamer` (for AirPlay Screen Mirroring) and `ffmpeg`.
 - **Release builds:** Do **not** compile published Windows/Linux release binaries with `-C target-cpu=native` (to avoid AVX-512 crashes on non-AVX-512 CPUs).
-- **Virtual Drive on Windows (WinFsp note):** `ifuse 0.1.1` on crates.io currently pins `idevice = "=0.1.65"` (incompatible with `LiTunes`'s `idevice = "=0.1.68"`), so `ifuse` virtual mount and `gphoto2` Camera Roll PTP delete are cleanly guarded on Windows (use AFC browsing/download or QR Import instead). See [`iphone_frida_test/17_windows_apple_drivers/NOTES.md`](iphone_frida_test/17_windows_apple_drivers/NOTES.md) and [`iphone_frida_test/19_idescriptor_windows/NOTES.md`](iphone_frida_test/19_idescriptor_windows/NOTES.md) for driver/setup details and Windows service pitfalls.
+- **Virtual Drive on Windows (WinFsp note):** `ifuse 0.1.1` on crates.io currently pins `idevice = "=0.1.65"` (incompatible with `LiTunes`'s `idevice = "=0.1.68"`), so `ifuse` virtual mount is cleanly guarded on Windows (use AFC browsing/download or QR Import instead). See [`iphone_frida_test/17_windows_apple_drivers/NOTES.md`](iphone_frida_test/17_windows_apple_drivers/NOTES.md) and [`iphone_frida_test/19_idescriptor_windows/NOTES.md`](iphone_frida_test/19_idescriptor_windows/NOTES.md) for driver/setup details and Windows service pitfalls.
 
 ---
 
@@ -254,7 +253,7 @@ cd LiTunes
 # 2. Install Arch Linux system dependencies (+ rust)
 sudo pacman -S --needed rust usbmuxd fuse3 ffmpeg xdg-utils \
   gstreamer gst-libav gst-plugins-base gst-plugins-good gst-plugins-bad-libs \
-  avahi gphoto2
+  avahi
 # And install icloud-rs-bin from AUR if you also want the standalone `icloud-rs` CLI:
 yay -S --needed icloud-rs-bin
 sudo systemctl start usbmuxd.service   # optional; built-in rusbmux works without a daemon too

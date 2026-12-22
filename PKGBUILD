@@ -2,7 +2,7 @@
 # Note: build from the repository root (makepkg -Cf --clean).
 
 pkgname=litunes
-pkgver=0.3.1
+pkgver=0.3.2
 pkgrel=1
 pkgdesc="Linux iOS device manager (TUI + CLI) over USB/Wi-Fi and iCloud"
 arch=('x86_64')
@@ -21,7 +21,6 @@ depends=(
   'gst-plugins-good'
   'gst-plugins-bad-libs'
   'avahi'
-  'gphoto2'
   'icloud-rs-bin'
 )
 makedepends=(

@@ -60,7 +60,7 @@ fn capabilities_for(kind: MediaKind) -> PhoneItemCapabilities {
             can_edit_metadata: false,
             can_edit_artwork: false,
             can_pull: true,
-            can_remove: true,
+            can_remove: false,
         },
         MediaKind::AppDocuments => PhoneItemCapabilities {
             can_edit_metadata: false,

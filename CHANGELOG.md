@@ -2,6 +2,15 @@
 
 All notable changes to **LiTunes** are documented in this file.
 
+## [0.3.2] - 2026-12-22
+
+### Added
+- **Camera Roll `Photos.sqlite` Albums (`crates/litunes-media/src/camera_gallery.rs`):** Browse iPhone Camera Roll by real iOS albums from `/PhotoData/Photos.sqlite` (+ WAL/SHM, with dynamic `ZASSET`/`ZGENERICASSET` and `Z_<N>ASSETS` schema detection across iOS 13–27+): **Recents**, **Favorites**, **Videos**, **Hidden**, **Recently Deleted**, and user/app albums (e.g. `WhatsApp`). Exposed via `litunes media camera-albums`, `litunes media list camera --album <id|name>`, and hierarchical TUI drill-down (`Camera Roll → Albums → Items`) with whole-album download and zero-copy Open on PC.
+- **Unified Linux Mount Detection (`proc-mounts`, `crates/litunes-core/src/mounts.rs`):** Replaces manual `/proc/self/mounts` parsing with pure-Rust `proc-mounts` for `tmpfs` RAM-first preview selection (`openroot.rs`) and stale/disconnected FUSE mount detection (`is_mounted` catches `ENOTCONN` mounts in `mount.rs` and TUI cleanup).
+
+### Changed
+- **Camera Roll (`/DCIM`) Read-Only on Media Tab & Removed `gphoto2` Dependency:** Camera Roll on the Media tab is now cleanly read/open/download/QR-import only (avoiding iOS `Photos.sqlite` ghost thumbnails and `ICPE^1` `store_feedface` PTP lockouts). Photo deletion remains fully supported for **Synced Photos** (Media tab) and **iCloud Photos** (`4. iCloud → iCloud Photos` / `litunes icloud photo-delete`). Removed the external `gphoto2` runtime dependency from `PKGBUILD`, `litunes doctor`, and docs.
+
 ## [0.3.1] - 2026-12-22
 
 ### Added

@@ -65,7 +65,6 @@ Examples use `$` for the prompt and `/path/to/...` for placeholders.
   - `usbmuxd` — shared Linux USB daemon (start with `sudo systemctl start usbmuxd.service`; it is socket/udev-activated and has no `[Install]` section; if inactive, built-in `rusbmux` takes over)
   - `gstreamer`, `gst-libav`, `gst-plugins-base`, `gst-plugins-good`, `gst-plugins-bad-libs` — default AirPlay Screen Mirroring player (`gst-launch-1.0`, `h264parse` lives in `gst-plugins-bad-libs`)
   - `avahi` — system mDNS advertisement for AirPlay (pure-Rust `mdns-sd` fallback is built-in)
-  - `gphoto2` — Camera Roll (`/DCIM`) PTP deletion
 
 On Arch Linux:
 
@@ -82,7 +81,7 @@ Install from the AUR (`yay -S litunes-bin` / `paru -S litunes-bin`), a GitHub re
 
 ```bash
 $ litunes --version
-litunes 0.3.1
+litunes 0.3.2
 
 $ litunes --help
 ```
@@ -243,7 +242,7 @@ $ litunes media categories
 | Podcasts | `podcast` | audio files |
 | Ringtones | `ringtone` | `.m4r` (other audio converted) |
 | Synced Photos | `photo` | `.jpg`, `.jpeg`, `.png` |
-| Camera Roll | `camera` | `/DCIM` photos and videos (read/pull/remove only) |
+| Camera Roll | `camera` | `/DCIM` photos and videos (read / pull / open only; delete on iPhone or via `icloud photo-delete`) |
 
 ### List what is on the device
 
@@ -251,6 +250,13 @@ $ litunes media categories
 $ litunes media list book
 $ litunes media list music
 $ litunes media list photo
+$ litunes media list camera
+
+# Camera Roll smart & user albums from Photos.sqlite (Recents, Favorites, Videos, Hidden, Recently Deleted, WhatsApp, ...)
+$ litunes media camera-albums
+$ litunes media list camera --album favorites
+$ litunes media list camera --album recently_deleted
+$ litunes media list camera --album WhatsApp
 ```
 
 For a compact summary plus item IDs:
@@ -401,12 +407,12 @@ $ litunes media browse --bundle-id org.videolan.vlc-ios --dir /Downloads
 # By PID
 $ litunes media remove music 1234 5678
 
-# Books and photos use UUIDs
+# Books and synced photos use UUIDs
 $ litunes media remove book 023AD4FA-8607-4CEC-A7B7-3F1BA22282B4
-
-# Camera Roll uses a gphoto2 range/index
-$ litunes media remove camera 1-20
+$ litunes media remove photo 023AD4FA-8607-4CEC-A7B7-3F1BA22282B4
 ```
+
+> Camera Roll (`/DCIM`) is read-only from the Media tab because iOS manages `Photos.sqlite` internally; delete Camera Roll photos on the iPhone or via `litunes icloud photos` + `litunes icloud photo-delete --id <PHOTO_ID> --yes`.
 
 ### Clear a whole category
 
@@ -1087,7 +1093,7 @@ Recovery mode. Never disconnect during a restore.
   signed USB driver (`usbaapl64.sys`) + `usbmuxd`.
 - Do not install both the Microsoft Store "Apple Devices" package and the
   classic iTunes driver package at the same time (port conflict).
-- `ifuse` and `gphoto2` Camera Roll deletion are not available; use AFC
+- `ifuse` virtual mount is not available on Windows; use AFC
   browsing/download and QR import instead.
 
 ---

@@ -154,7 +154,12 @@ enum MediaCommand {
     List {
         #[arg(value_enum)]
         kind: CliMediaKind,
+        /// Optional Camera Roll album filter (`recents`, `favorites`, `videos`, `hidden`, `recently_deleted`, or user album name/id; only for `camera`).
+        #[arg(long)]
+        album: Option<String>,
     },
+    /// List iPhone Camera Roll albums (Recents, Favorites, Videos, Hidden, Recently Deleted, and user/app albums from Photos.sqlite).
+    CameraAlbums,
     /// Download any AFC media file to local disk.
     Pull {
         remote_path: String,
@@ -178,7 +183,7 @@ enum MediaCommand {
         #[arg(long, default_value = "litunes")]
         host_name: String,
     },
-    /// Remove items by PID (Music/Audiobook/Movie/Podcast/Ringtone), UUID (Book/Photo), or gphoto2 range (Camera).
+    /// Remove items by PID (Music/Audiobook/Movie/Podcast/Ringtone) or UUID (Book/Synced Photo).
     Remove {
         #[arg(value_enum)]
         kind: CliMediaKind,
@@ -1200,7 +1205,6 @@ async fn run_doctor() -> DoctorReport {
         ("ffplay", "-version"),
         ("gst-launch-1.0", "--version"),
         ("xdg-open", "--version"),
-        ("gphoto2", "--version"),
     ];
     let mut tools = Vec::with_capacity(tool_specs.len() + 1);
     for (name, flag) in tool_specs {
@@ -1285,7 +1289,11 @@ async fn run(cli: Cli) -> Result<()> {
                 let cats = litunes_media::supported_categories();
                 print_out("litunes.media.categories", &cats, cli.json)?;
             }
-            MediaCommand::List { kind } => match kind {
+            MediaCommand::CameraAlbums => {
+                let gal = litunes_media::list_camera_gallery(udid).await?;
+                print_out("litunes.media.camera.albums", &gal.to_overview(), cli.json)?;
+            }
+            MediaCommand::List { kind, album } => match kind {
                 CliMediaKind::Music => {
                     let data = litunes_media::list_music(udid).await?;
                     print_out("litunes.media.music", &data, cli.json)?;
@@ -1315,8 +1323,21 @@ async fn run(cli: Cli) -> Result<()> {
                     print_out("litunes.media.photos", &data, cli.json)?;
                 }
                 CliMediaKind::Camera => {
-                    let data = litunes_media::list_dcim(udid).await?;
-                    print_out("litunes.media.camera", &data, cli.json)?;
+                    if let Some(ref album_q) = album {
+                        let gal = litunes_media::list_camera_gallery(udid).await?;
+                        let found = gal.find_album(album_q).ok_or_else(|| {
+                            let names: Vec<&str> =
+                                gal.albums.iter().map(|a| a.id.as_str()).collect();
+                            anyhow::anyhow!(
+                                "Camera Roll album '{album_q}' not found (available: {})",
+                                names.join(", ")
+                            )
+                        })?;
+                        print_out("litunes.media.camera.album", found, cli.json)?;
+                    } else {
+                        let data = litunes_media::list_dcim(udid).await?;
+                        print_out("litunes.media.camera", &data, cli.json)?;
+                    }
                 }
             },
             MediaCommand::Pull {
@@ -1482,18 +1503,9 @@ async fn run(cli: Cli) -> Result<()> {
                     )?;
                 }
                 CliMediaKind::Camera => {
-                    let range = ids.join(",");
-                    let msg = litunes_media::remove_dcim_gphoto2(&range).await?;
-                    #[derive(Debug, Serialize)]
-                    struct DcimRmOut {
-                        range: String,
-                        output: String,
-                    }
-                    print_out(
-                        "litunes.media.camera.remove",
-                        &DcimRmOut { range, output: msg },
-                        cli.json,
-                    )?;
+                    anyhow::bail!(
+                        "Camera Roll (/DCIM) is read-only on the Media tab (iOS Photos.sqlite cannot be updated safely over USB/AFC); delete photos on the iPhone or via `litunes icloud photos` + `litunes icloud photo-delete --id <PHOTO_ID> --yes`."
+                    );
                 }
                 _ => {
                     let pids: Vec<i64> = ids

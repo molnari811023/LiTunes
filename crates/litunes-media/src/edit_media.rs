@@ -38,6 +38,16 @@ pub struct MediaClearReport {
     pub ids: Vec<String>,
 }
 
+impl MediaClearReport {
+    fn basic(category: impl Into<String>, removed_count: usize, ids: Vec<String>) -> Self {
+        Self {
+            category: category.into(),
+            removed_count,
+            ids,
+        }
+    }
+}
+
 struct DbTrackMatch {
     pid: i64,
     afc_path: String,
@@ -576,11 +586,7 @@ pub async fn clear_media_category(
                 let trace_dir = std::env::temp_dir().join("litunes_clear_books");
                 books::remove_books(&*provider, &ids, host_name, &trace_dir).await?;
             }
-            Ok(MediaClearReport {
-                category: "book".to_string(),
-                removed_count: count,
-                ids,
-            })
+            Ok(MediaClearReport::basic("book", count, ids))
         }
         MediaKind::SyncedPhoto => {
             let listing = list_photos(udid).await?;
@@ -591,13 +597,14 @@ pub async fn clear_media_category(
                 let trace_dir = std::env::temp_dir().join("litunes_clear_photos");
                 crate::photos_sync::remove_photos(&*provider, &ids, host_name, &trace_dir).await?;
             }
-            Ok(MediaClearReport {
-                category: "photo".to_string(),
-                removed_count: count,
-                ids,
-            })
+            Ok(MediaClearReport::basic("photo", count, ids))
         }
-        MediaKind::CameraDcim | MediaKind::AppDocuments => {
+        MediaKind::CameraDcim => {
+            bail!(
+                "Camera Roll (/DCIM) is read-only on the Media tab (iOS Photos.sqlite cannot be updated safely over USB/AFC); delete photos on the iPhone or via `litunes icloud photo-delete` (4. iCloud -> iCloud Photos)."
+            );
+        }
+        MediaKind::AppDocuments => {
             bail!("Refusing bulk clear of {kind:?}; remove individual items instead");
         }
         MediaKind::Music => {
@@ -613,11 +620,11 @@ pub async fn clear_media_category(
             if !pids.is_empty() {
                 remove_media_items(udid, kind, &pids, host_name).await?;
             }
-            Ok(MediaClearReport {
-                category: "music".to_string(),
-                removed_count: count,
-                ids: pids.into_iter().map(|p| p.to_string()).collect(),
-            })
+            Ok(MediaClearReport::basic(
+                "music",
+                count,
+                pids.into_iter().map(|p| p.to_string()).collect(),
+            ))
         }
         MediaKind::Audiobook | MediaKind::Movie | MediaKind::Podcast | MediaKind::Ringtone => {
             let listing = match kind {
@@ -632,11 +639,11 @@ pub async fn clear_media_category(
             if !pids.is_empty() {
                 remove_media_items(udid, kind, &pids, host_name).await?;
             }
-            Ok(MediaClearReport {
-                category: format!("{kind:?}").to_ascii_lowercase(),
-                removed_count: count,
-                ids: pids.into_iter().map(|p| p.to_string()).collect(),
-            })
+            Ok(MediaClearReport::basic(
+                format!("{kind:?}").to_ascii_lowercase(),
+                count,
+                pids.into_iter().map(|p| p.to_string()).collect(),
+            ))
         }
     }
 }

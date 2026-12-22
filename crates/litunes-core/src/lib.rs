@@ -3,6 +3,7 @@
 
 pub mod assertion;
 pub mod direct_usb;
+pub mod mounts;
 pub mod openroot;
 pub mod report;
 pub mod wifi;

@@ -3171,7 +3171,7 @@ checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
 name = "litunes-apps"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "idevice",
@@ -3187,7 +3187,7 @@ dependencies = [
 
 [[package]]
 name = "litunes-backup"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3205,7 +3205,7 @@ dependencies = [
 
 [[package]]
 name = "litunes-cli"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -3223,12 +3223,13 @@ dependencies = [
 
 [[package]]
 name = "litunes-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "idevice",
  "mdns-sd 0.13.11",
  "plist",
+ "proc-mounts",
  "rusbmux",
  "serde",
  "tokio",
@@ -3236,7 +3237,7 @@ dependencies = [
 
 [[package]]
 name = "litunes-icloud"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3251,7 +3252,7 @@ dependencies = [
 
 [[package]]
 name = "litunes-media"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "aes 0.8.4",
  "anyhow",
@@ -3279,7 +3280,7 @@ dependencies = [
 
 [[package]]
 name = "litunes-service"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3300,7 +3301,7 @@ dependencies = [
 
 [[package]]
 name = "litunes-tui"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "anyhow",
  "arboard",
@@ -4077,6 +4078,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "partition-identity"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1b25ada56da40bd4266a924109037ec9a9c59306e002dd2c30b00c0c3d648b93"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "paste"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4475,6 +4485,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "proc-mounts"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0d652f8435d0ab70bf4f3590a6a851d59604831a458086541b95238cc51ffcf2"
+dependencies = [
+ "partition-identity",
 ]
 
 [[package]]

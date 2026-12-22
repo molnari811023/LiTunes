@@ -7,6 +7,7 @@ pub mod atc;
 pub mod books;
 pub mod books_photos;
 pub mod browser;
+pub mod camera_gallery;
 pub mod cover;
 pub mod edit_media;
 pub mod init;
@@ -23,7 +24,6 @@ pub mod verify;
 
 pub use afc_io::{
     CameraPullReport, DcimEntry, DcimListing, list_dcim, pull_afc_file, pull_dcim_all,
-    remove_dcim_gphoto2,
 };
 pub use app_docs::{
     AppDocEntry, AppDocTransferReport, AppDocsListing, AppTrashInfo, clean_all_apps_trash,
@@ -37,6 +37,10 @@ pub use books_photos::{
 pub use browser::{
     PhoneBrowseItem, PhoneBrowseListing, PhoneItemCapabilities, browse_app_documents,
     browse_phone_category,
+};
+pub use camera_gallery::{
+    CameraAlbum, CameraAlbumSummary, CameraAlbumsOverview, CameraGalleryItem,
+    CameraGalleryListing, list_camera_gallery,
 };
 pub use cover::{
     CoverSelection, DEFAULT_MAX_PX, NormalizedCover, normalize_for_device, select_cover, sniff,
@@ -163,7 +167,7 @@ pub fn supported_categories() -> Vec<MediaCategoryInfo> {
             supports_list: true,
             supports_add: false,
             supports_pull: true,
-            supports_remove: true,
+            supports_remove: false,
         },
         MediaCategoryInfo {
             kind: MediaKind::AppDocuments,

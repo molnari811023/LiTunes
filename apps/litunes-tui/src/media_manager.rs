@@ -7,13 +7,13 @@
 use litunes_apps::InstalledApp;
 use litunes_core::Section;
 use litunes_media::{
-    GroupedMediaListing, MediaEditPatch, MediaKind, MusicLibrary, PhoneBrowseItem,
-    PhoneItemCapabilities, PlaylistEntry, QrImportServer, SmartSendAssignment, SmartSendPlan,
-    audit_media_category, browse_app_documents, browse_phone_category, clear_media_category,
-    edit_media_item, execute_smart_send_with_progress, list_app_documents, list_audiobooks,
-    list_file_sharing_apps, list_music, list_playlists, list_podcasts, plan_init, plan_smart_send,
-    pull_afc_file, pull_app_document, remove_app_document, remove_dcim_gphoto2,
-    remove_media_items, run_init, start_qr_import_server,
+    CameraGalleryListing, GroupedMediaListing, MediaEditPatch, MediaKind, MusicLibrary,
+    PhoneBrowseItem, PhoneItemCapabilities, PlaylistEntry, QrImportServer, SmartSendAssignment,
+    SmartSendPlan, audit_media_category, browse_app_documents, browse_phone_category,
+    clear_media_category, edit_media_item, execute_smart_send_with_progress, list_app_documents,
+    list_audiobooks, list_camera_gallery, list_file_sharing_apps, list_music, list_playlists,
+    list_podcasts, plan_init, plan_smart_send, pull_afc_file, pull_app_document,
+    remove_app_document, remove_media_items, run_init, start_qr_import_server,
 };
 use ratatui::{
     Frame,
@@ -41,6 +41,8 @@ pub enum PhoneLevel {
     MusicTracks { artist: String, album: String },
     GroupedCollections { kind: MediaKind },
     GroupedItems { kind: MediaKind, album: String },
+    CameraAlbums,
+    CameraAlbumItems { album_id: String, album_name: String },
     AppDocsApps,
     AppDocsFiles { bundle_id: String, dir: Option<String> },
     CategoryItems { kind: MediaKind },
@@ -114,6 +116,7 @@ pub enum MediaAsyncMsg {
         kind: MediaKind,
         listing: Result<GroupedMediaListing, String>,
     },
+    CameraGalleryLoaded(Result<CameraGalleryListing, String>),
     PhoneLoaded {
         category_label: String,
         kind: MediaKind,
@@ -173,6 +176,7 @@ pub struct MediaManagerState {
     pub phone_loaded_label: String,
     pub music_lib: Option<MusicLibrary>,
     pub grouped_lib: Option<GroupedMediaListing>,
+    pub camera_gallery: Option<CameraGalleryListing>,
     pub sharing_apps: Vec<InstalledApp>,
     pub app_trash_bytes: std::collections::BTreeMap<String, u64>,
     pub playlists: Vec<PlaylistEntry>,
@@ -203,6 +207,7 @@ impl MediaManagerState {
             phone_loaded_label: "Categories".into(),
             music_lib: None,
             grouped_lib: None,
+            camera_gallery: None,
             sharing_apps: Vec::new(),
             app_trash_bytes: std::collections::BTreeMap::new(),
             playlists: Vec::new(),
@@ -330,6 +335,15 @@ impl MediaManagerState {
                 .as_ref()
                 .and_then(|g| g.groups.iter().find(|c| &c.album == album))
                 .map_or(0, |c| c.items.len()),
+            PhoneLevel::CameraAlbums => self
+                .camera_gallery
+                .as_ref()
+                .map_or(0, |g| g.albums.len()),
+            PhoneLevel::CameraAlbumItems { album_id, .. } => self
+                .camera_gallery
+                .as_ref()
+                .and_then(|g| g.albums.iter().find(|a| &a.id == album_id))
+                .map_or(0, |a| a.items.len()),
             PhoneLevel::AppDocsApps => self.sharing_apps.len(),
             PhoneLevel::Playlists => self.playlists.len(),
             PhoneLevel::PlaylistTracks { sync_id, .. } => self
@@ -462,6 +476,33 @@ impl MediaManagerState {
                     },
                 })
             }
+            PhoneLevel::CameraAlbumItems { album_id, .. } => {
+                let it = self
+                    .camera_gallery
+                    .as_ref()?
+                    .albums
+                    .iter()
+                    .find(|a| &a.id == album_id)?
+                    .items
+                    .get(idx)?;
+                Some(PhoneBrowseItem {
+                    category: "camera_dcim".to_string(),
+                    id: it.id.clone(),
+                    title: it.filename.clone(),
+                    subtitle: it
+                        .created_at
+                        .clone()
+                        .unwrap_or_else(|| it.directory.clone()),
+                    afc_path: Some(it.afc_path.clone()),
+                    size_bytes: it.size_bytes,
+                    capabilities: PhoneItemCapabilities {
+                        can_edit_metadata: false,
+                        can_edit_artwork: false,
+                        can_pull: true,
+                        can_remove: false,
+                    },
+                })
+            }
             PhoneLevel::AppDocsFiles { .. } | PhoneLevel::CategoryItems { .. } => {
                 self.phone_items.get(idx).cloned()
             }
@@ -538,6 +579,9 @@ impl MediaManagerState {
             PhoneLevel::GroupedCollections { kind } | PhoneLevel::GroupedItems { kind, .. } => {
                 (*kind, None)
             }
+            PhoneLevel::CameraAlbums | PhoneLevel::CameraAlbumItems { .. } => {
+                (MediaKind::CameraDcim, None)
+            }
             PhoneLevel::AppDocsApps => (MediaKind::AppDocuments, None),
             PhoneLevel::AppDocsFiles { bundle_id, .. } => {
                 (MediaKind::AppDocuments, Some(bundle_id.clone()))
@@ -561,6 +605,9 @@ impl MediaManagerState {
                     MediaKind::Podcast => "iPhone_Podcasts".to_string(),
                     _ => "iPhone".to_string(),
                 }
+            }
+            PhoneLevel::CameraAlbums | PhoneLevel::CameraAlbumItems { .. } => {
+                "iPhone_Camera".to_string()
             }
             PhoneLevel::AppDocsFiles { bundle_id, .. } => {
                 let app_name = self
@@ -689,6 +736,40 @@ impl MediaManagerState {
                             let fname = clean_track_filename(t.track_number, &t.title, &t.location);
                             out.push(DownloadEntry::AfcFile {
                                 afc_path: t.location.clone(),
+                                rel_dest: PathBuf::from(&folder).join(fname),
+                            });
+                        }
+                    }
+                }
+            }
+            PhoneLevel::CameraAlbums => {
+                if let Some(gal) = &self.camera_gallery {
+                    for idx in indices {
+                        if let Some(alb) = gal.albums.get(idx) {
+                            let folder = safe_fs_name(&alb.name);
+                            for it in &alb.items {
+                                let fname = clean_download_filename(&it.filename, &it.afc_path);
+                                out.push(DownloadEntry::AfcFile {
+                                    afc_path: it.afc_path.clone(),
+                                    rel_dest: PathBuf::from(&folder).join(fname),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            PhoneLevel::CameraAlbumItems { album_id, .. } => {
+                if let Some(alb) = self
+                    .camera_gallery
+                    .as_ref()
+                    .and_then(|g| g.albums.iter().find(|a| &a.id == album_id))
+                {
+                    let folder = safe_fs_name(&alb.name);
+                    for idx in indices {
+                        if let Some(it) = alb.items.get(idx) {
+                            let fname = clean_download_filename(&it.filename, &it.afc_path);
+                            out.push(DownloadEntry::AfcFile {
+                                afc_path: it.afc_path.clone(),
                                 rel_dest: PathBuf::from(&folder).join(fname),
                             });
                         }
@@ -831,6 +912,22 @@ impl MediaManagerState {
                 }
                 Err(e) => Some(format!("Load error: {e}")),
             },
+            MediaAsyncMsg::CameraGalleryLoaded(res) => match res {
+                Ok(gal) => {
+                    let alb_cnt = gal.album_count;
+                    let total = gal.total_items;
+                    let src = gal.source.clone();
+                    self.camera_gallery = Some(gal);
+                    self.phone_level = PhoneLevel::CameraAlbums;
+                    self.phone_idx = 0;
+                    self.phone_selected.clear();
+                    self.phone_loaded_label = format!("Camera Roll Albums ({alb_cnt})");
+                    Some(format!(
+                        "Loaded Camera Roll: {alb_cnt} albums, {total} items ({src})"
+                    ))
+                }
+                Err(e) => Some(format!("Camera Roll load error: {e}")),
+            },
             MediaAsyncMsg::PhoneLoaded {
                 category_label,
                 kind,
@@ -851,7 +948,11 @@ impl MediaManagerState {
                     } else {
                         PhoneLevel::CategoryItems { kind }
                     };
-                    Some(format!("Loaded: {} ({} items)", self.phone_loaded_label, self.phone_items.len()))
+                    Some(format!(
+                        "Loaded: {} ({} items)",
+                        self.phone_loaded_label,
+                        self.phone_items.len()
+                    ))
                 }
                 Err(e) => Some(format!("Telefon lista hiba: {e}")),
             },
@@ -1124,6 +1225,13 @@ pub fn spawn_phone_load(
                 .await
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(MediaAsyncMsg::GroupedLoaded { kind, listing: res });
+            return;
+        }
+        if kind == MediaKind::CameraDcim {
+            let res = list_camera_gallery(udid.as_deref())
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(MediaAsyncMsg::CameraGalleryLoaded(res));
             return;
         }
         if kind == MediaKind::AppDocuments {
@@ -1547,24 +1655,9 @@ pub fn spawn_delete_items(
                         }
                     }
                     MediaKind::CameraDcim => {
-                        let mut deleted = 0usize;
-                        for item in &items {
-                            if let Err(e) = remove_dcim_gphoto2(&item.title).await {
-                                let msg = format!("{e:#}");
-                                if msg.contains("-53") || msg.contains("Could not claim") {
-                                    anyhow::bail!(
-                                        "{msg}\nHint: unmount the iPhone camera in your file manager (or run `gio mount -u gphoto2://...` / stop gvfs-gphoto2-volume-monitor) and unlock the iPhone before deleting DCIM files."
-                                    );
-                                }
-                                return Err(e);
-                            }
-                            deleted += 1;
-                        }
-                        if deleted == 1 {
-                            Ok(format!("Camera file deleted: {}", items[0].title))
-                        } else {
-                            Ok(format!("{deleted} camera files deleted"))
-                        }
+                        anyhow::bail!(
+                            "Camera Roll (/DCIM) is read-only on the Media tab — delete photos on the iPhone or in 4. iCloud -> iCloud Photos."
+                        );
                     }
                     MediaKind::Music
                     | MediaKind::Audiobook
@@ -1874,6 +1967,81 @@ pub fn render_media_pane(f: &mut Frame, area: Rect, state: &MediaManagerState) {
                         list,
                     )
                 }
+                PhoneLevel::CameraAlbums => {
+                    let list: Vec<ListItem> = state
+                        .camera_gallery
+                        .as_ref()
+                        .map(|gal| {
+                            gal.albums
+                                .iter()
+                                .enumerate()
+                                .map(|(i, a)| {
+                                    let mark = if sel.contains(&i) { "[✓]" } else { "   " };
+                                    let icon = match a.id.as_str() {
+                                        "recents" => "📷",
+                                        "favorites" => "⭐",
+                                        "videos" => "🎬",
+                                        "hidden" => "🔒",
+                                        "recently_deleted" => "🗑",
+                                        _ => "📁",
+                                    };
+                                    ListItem::new(format!(
+                                        "{mark} {icon} {:<30} ({} items)",
+                                        a.name, a.count
+                                    ))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    (
+                        " Camera Roll Albums [Read-only] (Enter: open | Space: select | d: download album | Backspace: Categories) "
+                            .to_string(),
+                        list,
+                    )
+                }
+                PhoneLevel::CameraAlbumItems {
+                    album_id,
+                    album_name,
+                } => {
+                    let list: Vec<ListItem> = state
+                        .camera_gallery
+                        .as_ref()
+                        .and_then(|gal| gal.albums.iter().find(|a| &a.id == album_id))
+                        .map(|alb| {
+                            alb.items
+                                .iter()
+                                .enumerate()
+                                .map(|(i, it)| {
+                                    let mark = if sel.contains(&i) { "[✓]" } else { "[ ]" };
+                                    let badge = if it.is_favorite && it.media_type == "video" {
+                                        "[★ VID]"
+                                    } else if it.is_favorite {
+                                        "[★ IMG]"
+                                    } else if it.media_type == "video" {
+                                        "[VID]"
+                                    } else {
+                                        "[IMG]"
+                                    };
+                                    let when = it
+                                        .created_at
+                                        .as_deref()
+                                        .unwrap_or(&it.directory);
+                                    let sz = it.size_bytes.map(fmt_size).unwrap_or_default();
+                                    ListItem::new(format!(
+                                        "{mark} {:<9} {:<32} | {:<18} {:>9}",
+                                        badge, it.filename, when, sz
+                                    ))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    (
+                        format!(
+                            " Camera Roll / {album_name} [Read-only: Open/Download] (Space: select | Backspace: Albums) "
+                        ),
+                        list,
+                    )
+                }
                 PhoneLevel::AppDocsApps => {
                     let list: Vec<ListItem> = state
                         .sharing_apps
@@ -1950,8 +2118,10 @@ pub fn render_media_pane(f: &mut Frame, area: Rect, state: &MediaManagerState) {
                                 "[Tag]"
                             } else if it.subtitle == "Mappa" {
                                 "📁"
+                            } else if it.capabilities.can_remove {
+                                "[Pull/Del]"
                             } else {
-                                "[Csak olvas]"
+                                "[Read-only]"
                             };
                             let sz = it.size_bytes.map(fmt_size).unwrap_or_default();
                             ListItem::new(format!(
@@ -1960,10 +2130,23 @@ pub fn render_media_pane(f: &mut Frame, area: Rect, state: &MediaManagerState) {
                             ))
                         })
                         .collect();
-                    (
-                        format!(" {} (Space: select | Backspace: Back) ", state.phone_loaded_label),
-                        list,
-                    )
+                    let list_title = if matches!(
+                        state.phone_level,
+                        PhoneLevel::CategoryItems {
+                            kind: MediaKind::CameraDcim
+                        }
+                    ) {
+                        format!(
+                            " {} [Read-only: Open/Download — delete on iPhone or 4. iCloud -> Photos] (Space: select | Backspace: Back) ",
+                            state.phone_loaded_label
+                        )
+                    } else {
+                        format!(
+                            " {} (Space: select | Backspace: Back) ",
+                            state.phone_loaded_label
+                        )
+                    };
+                    (list_title, list)
                 }
             };
 
@@ -2000,20 +2183,38 @@ pub fn render_media_pane(f: &mut Frame, area: Rect, state: &MediaManagerState) {
                 Span::styled("v", Style::default().fg(Color::Yellow)),
                 Span::raw(": iPhone View"),
             ],
-            MediaViewPane::Phone => vec![
-                Span::styled(" Space/a", Style::default().fg(Color::Cyan)),
-                Span::raw(": Select  "),
-                Span::styled("Enter/Bksp", Style::default().fg(Color::Cyan)),
-                Span::raw(": Open/Back  "),
-                Span::styled("d", Style::default().fg(Color::Green)),
-                Span::raw(": Download  "),
-                Span::styled("o", Style::default().fg(Color::Magenta)),
-                Span::raw(": Open PC  "),
-                Span::styled("x", Style::default().fg(Color::Red)),
-                Span::raw(": Delete  "),
-                Span::styled("v", Style::default().fg(Color::Yellow)),
-                Span::raw(": Local View"),
-            ],
+            MediaViewPane::Phone => {
+                let camera_ro = matches!(
+                    state.phone_level,
+                    PhoneLevel::CameraAlbums
+                        | PhoneLevel::CameraAlbumItems { .. }
+                        | PhoneLevel::CategoryItems {
+                            kind: MediaKind::CameraDcim
+                        }
+                );
+                let mut spans = vec![
+                    Span::styled(" Space/a", Style::default().fg(Color::Cyan)),
+                    Span::raw(": Select  "),
+                    Span::styled("Enter/Bksp", Style::default().fg(Color::Cyan)),
+                    Span::raw(": Open/Back  "),
+                    Span::styled("d", Style::default().fg(Color::Green)),
+                    Span::raw(": Download  "),
+                    Span::styled("o", Style::default().fg(Color::Magenta)),
+                    Span::raw(": Open PC  "),
+                ];
+                if camera_ro {
+                    spans.push(Span::styled(
+                        "Read-only (delete on iPhone or 4. iCloud -> Photos)  ",
+                        Style::default().fg(Color::Yellow),
+                    ));
+                } else {
+                    spans.push(Span::styled("x", Style::default().fg(Color::Red)));
+                    spans.push(Span::raw(": Delete  "));
+                }
+                spans.push(Span::styled("v", Style::default().fg(Color::Yellow)));
+                spans.push(Span::raw(": Local View"));
+                spans
+            }
         }
     };
     let bar = Paragraph::new(Line::from(bar_text))
