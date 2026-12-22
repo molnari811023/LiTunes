@@ -1,7 +1,7 @@
 //! Unified LiTunes CLI with `--json` output on every command for TUI/GUI frontends.
 
 use anyhow::Result;
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use litunes_apps::AppFilter;
 use litunes_core::{JsonEnvelope, list_devices, navigation_tree, read_device_summary};
 use serde::Serialize;
@@ -32,22 +32,22 @@ enum Command {
         #[command(subcommand)]
         action: DeviceCommand,
     },
-    /// 1. Media module.
+    /// Media management (Music, Audiobooks, Books, Movies, Podcasts, Ringtones, Photos, App Docs).
     Media {
         #[command(subcommand)]
         action: MediaCommand,
     },
-    /// 2. Service, diagnostics, backup & firmware module.
+    /// Service, diagnostics, backup, export, pairing, firmware & AirPlay.
     Service {
         #[command(subcommand)]
         action: ServiceCommand,
     },
-    /// 3. IPA / Apps & App Store module.
+    /// IPA / Apps & built-in App Store (`ipatool-core`).
     Apps {
         #[command(subcommand)]
         action: AppsCommand,
     },
-    /// 4. iCloud module.
+    /// Native Rust iCloud integration (`icloud-rs`).
     Icloud {
         #[command(subcommand)]
         action: IcloudCommand,
@@ -80,6 +80,11 @@ enum Command {
         /// Print the redacted report directly to stdout instead of saving to disk.
         #[arg(long)]
         stdout: bool,
+    },
+    /// Generate shell completion scripts (`bash`, `zsh`, `fish`, `elvish`, `powershell`).
+    Completions {
+        /// Target shell (`bash`, `zsh`, `fish`, `elvish`, `powershell`).
+        shell: clap_complete::Shell,
     },
 }
 
@@ -209,6 +214,7 @@ enum MediaCommand {
     /// Edit metadata tags of an existing item (Music, Audiobook, Movie, Podcast, Book, Ringtone).
     Metadata {
         category: CliMediaKind,
+        #[arg(allow_hyphen_values = true)]
         id: String,
         #[arg(long)]
         title: Option<String>,
@@ -228,6 +234,7 @@ enum MediaCommand {
     /// Update cover artwork of an existing item (Music, Audiobook, Movie, Podcast).
     Artwork {
         category: CliMediaKind,
+        #[arg(allow_hyphen_values = true)]
         id: String,
         cover: std::path::PathBuf,
         #[arg(long, default_value = "litunes")]
@@ -450,7 +457,7 @@ enum ServiceCommand {
     },
     /// Run all safe read-only device checks.
     TestAll,
-    /// Run incremental or full pure-Rust iOS backup (USB or Wi-Fi).
+    /// Run incremental, full, or selective (`--only`) pure-Rust iOS backup (USB or Wi-Fi).
     Backup {
         dir: std::path::PathBuf,
         #[arg(long)]
@@ -463,19 +470,144 @@ enum ServiceCommand {
     BackupExtract {
         backup_dir: std::path::PathBuf,
         output_dir: std::path::PathBuf,
-        /// Category to extract: all, messages, contacts, contacts-images, calls, voicememos, notes, whatsapp, safari-bookmarks, safari-history, safari-tabs, calendar, health, journal, books-annotations
+        /// Category to extract: all, messages, contacts, contacts-images, calls, voicememos, notes, whatsapp, safari-bookmarks, safari-history, safari-tabs, calendar, health, journal, books-annotations, preview-documents, podcasts
         #[arg(short, long)]
         category: Option<String>,
+        /// Extract arbitrary files whose relativePath contains this substring (case-insensitive, e.g. `sms.db`).
+        #[arg(long)]
+        file: Option<String>,
+        /// Extract arbitrary files whose domain contains this substring (case-insensitive, e.g. `AppDomain-com.apple.Maps`).
+        #[arg(long)]
+        domain: Option<String>,
+        /// Preserve original `<domain>/<relativePath>` folder structure when using `--file`/`--domain`.
+        #[arg(short, long)]
+        relative: bool,
+        /// Number of parallel worker threads for decryption/copying (`0` = auto).
+        #[arg(long, default_value_t = 0)]
+        workers: usize,
         /// Read backup encryption password from stdin (or set LITUNES_BACKUP_PASSWORD).
         #[arg(long)]
         password_stdin: bool,
     },
-    /// Export a category from an extracted backup (VCF/CSV/JSON/TXT/ICS/XML).
+    /// Export a category from an extracted backup (VCF/CSV/JSON/TXT/ICS/HTML/MD/OPML/XML/PDF/PNG).
     BackupExport {
         extracted_dir: std::path::PathBuf,
         output_dir: std::path::PathBuf,
         #[arg(short, long, default_value = "all")]
         kind: String,
+    },
+    /// Compare two iOS backup snapshots (Manifest.db diff: added, modified, removed files).
+    BackupDiff {
+        older_dir: std::path::PathBuf,
+        newer_dir: std::path::PathBuf,
+        /// Cap the number of sample file entries returned per diff bucket (`0` = unlimited).
+        #[arg(long, default_value_t = 100)]
+        max_entries: usize,
+        /// Read backup encryption password from stdin (or set LITUNES_BACKUP_PASSWORD).
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Search across all exported backup categories (SMS, recovered SMS, WhatsApp, Notes, Contacts, Calls, Safari, Podcasts).
+    BackupSearch {
+        export_dir: std::path::PathBuf,
+        query: String,
+        /// Maximum number of search hits (`0` = unlimited).
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
+    /// List merged People across exported SMS/iMessage, WhatsApp, and Calls.
+    BackupPeople {
+        export_dir: std::path::PathBuf,
+    },
+    /// Export one person's complete chronological timeline (SMS + WhatsApp + Calls) as HTML, CSV, and JSON.
+    BackupPerson {
+        export_dir: std::path::PathBuf,
+        /// Person name, phone number, or identifier substring.
+        person: String,
+        output_dir: std::path::PathBuf,
+    },
+    /// Create a hardlink-safe point-in-time snapshot of an iOS backup directory (payload blobs hardlinked, SQLite/plist metadata always copied).
+    BackupSnapshot {
+        #[arg(long)]
+        source: std::path::PathBuf,
+        #[arg(long)]
+        history_dir: std::path::PathBuf,
+        /// Optional snapshot directory name (defaults to `snapshot-<unix_ts>`).
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Generate (and optionally install) a `systemd --user` service + timer for scheduled Wi-Fi/USB backups.
+    BackupSchedule {
+        #[arg(long)]
+        backup_dir: std::path::PathBuf,
+        /// Optional history directory for automatic post-backup hardlink snapshots.
+        #[arg(long)]
+        history_dir: Option<std::path::PathBuf>,
+        /// systemd `OnCalendar` expression (e.g. `daily`, `*-*-* 03:00:00`).
+        #[arg(long, default_value = "daily")]
+        on_calendar: String,
+        /// Optional selective backup categories (e.g. `sms,contacts,calls,notes`).
+        #[arg(long)]
+        only: Option<String>,
+        /// Write the generated units into `~/.config/systemd/user/`.
+        #[arg(long)]
+        write: bool,
+    },
+    /// Search `Manifest.db` files using SQLite LIKE patterns (`%` / `_`) or list the largest files in a backup.
+    BackupFiles {
+        backup_dir: std::path::PathBuf,
+        /// SQLite LIKE domain filter (e.g. `CameraRollDomain`, `%whatsapp%`).
+        #[arg(long)]
+        domain: Option<String>,
+        /// SQLite LIKE relativePath filter (e.g. `%.mov`, `%.sqlite`, `Media/DCIM/%`).
+        #[arg(long)]
+        path: Option<String>,
+        /// Sort results descending by file size ("largest files" view).
+        #[arg(long)]
+        largest: bool,
+        /// Maximum number of files to return (`0` = unlimited).
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        /// Read backup encryption password from stdin (or set LITUNES_BACKUP_PASSWORD).
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Replace a single file inside a plain or encrypted backup (re-encrypts payload, updates Size/SHA-1 Digest & Manifest.db; requires --yes).
+    BackupReplace {
+        backup_dir: std::path::PathBuf,
+        /// Target fileID (40-char hex) or `domain:relativePath` (e.g. `HomeDomain:Library/SMS/sms.db`).
+        target: String,
+        /// Local replacement file to encrypt/copy into the backup.
+        new_file: std::path::PathBuf,
+        /// Read backup encryption password from stdin (or set LITUNES_BACKUP_PASSWORD).
+        #[arg(long)]
+        password_stdin: bool,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Delete a single file from a plain or encrypted backup (removes blob + Manifest.db row and re-encrypts Manifest.db; requires --yes).
+    BackupDelete {
+        backup_dir: std::path::PathBuf,
+        /// Target fileID (40-char hex) or `domain:relativePath`.
+        target: String,
+        /// Read backup encryption password from stdin (or set LITUNES_BACKUP_PASSWORD).
+        #[arg(long)]
+        password_stdin: bool,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Verify structural & SHA-1 integrity of a plain or encrypted backup (missing blobs, orphan files, SHA-1 digests).
+    BackupVerify {
+        backup_dir: std::path::PathBuf,
+        /// Skip SHA-1 payload digest verification (faster structural-only check).
+        #[arg(long)]
+        no_sha1: bool,
+        /// Maximum sample issues listed per bucket (`0` = unlimited).
+        #[arg(long, default_value_t = 50)]
+        max_issues: usize,
+        /// Read backup encryption password from stdin (or set LITUNES_BACKUP_PASSWORD).
+        #[arg(long)]
+        password_stdin: bool,
     },
     /// Detect Normal / Recovery / DFU mode + marketing device name.
     FirmwareStatus,
@@ -484,11 +616,14 @@ enum ServiceCommand {
         version: String,
         output_dir: std::path::PathBuf,
     },
-    /// Update or clean-restore iOS from an IPSW (requires --yes).
+    /// Update or clean-restore iOS from an IPSW (requires --yes; pass --all for parallel multi-device flash).
     FirmwareApply {
         ipsw: std::path::PathBuf,
         #[arg(long)]
         restore: bool,
+        /// Flash all connected USB iOS devices in parallel using the same IPSW.
+        #[arg(long)]
+        all: bool,
         #[arg(long)]
         yes: bool,
     },
@@ -509,6 +644,25 @@ enum ServiceCommand {
     Unpair {
         #[arg(long)]
         yes: bool,
+    },
+    /// Export the device's Lockdown (or iOS 17.4+ Remote Pairing with --remote) file atomically with 0600 permissions.
+    PairingExport {
+        output: std::path::PathBuf,
+        /// Generate an iOS 17.4+ Remote Pairing (`RPPairing`) file instead of a Lockdown pairing record.
+        #[arg(long)]
+        remote: bool,
+    },
+    /// List installed sideload/debug apps (SideStore, LiveContainer, StikDebug, Feather, etc.) with known pairing-file paths.
+    PairingApps,
+    /// Push the device's Lockdown (or --remote RPPairing) file directly into an app's `/Documents` container via HouseArrest AFC.
+    PairingPush {
+        bundle_id: String,
+        /// Optional relative path inside `/Documents` (defaults to the known path for the app, or `pairingFile.plist`).
+        #[arg(long)]
+        path: Option<String>,
+        /// Generate and push an iOS 17.4+ Remote Pairing (`RPPairing`) file instead of Lockdown.
+        #[arg(long)]
+        remote: bool,
     },
     /// Enable or disable encrypted iOS backups (requires --yes).
     BackupEncryption {
@@ -598,7 +752,7 @@ enum AppsCommand {
     },
     /// Check App Store authentication info (built-in ipatool-core).
     StoreAuthInfo,
-    /// Authenticate with Apple App Store via ipatool.
+    /// Authenticate with Apple App Store (built-in ipatool-core, SAP + 2FA).
     StoreAuthLogin {
         #[arg(short, long)]
         email: Option<String>,
@@ -608,9 +762,9 @@ enum AppsCommand {
         #[arg(long)]
         auth_code: Option<String>,
     },
-    /// Revoke saved App Store credentials via ipatool.
+    /// Revoke saved App Store credentials (built-in ipatool-core).
     StoreAuthRevoke,
-    /// Download an .ipa from the App Store via ipatool (optionally installing it immediately).
+    /// Download an .ipa from the App Store (built-in ipatool-core, optionally installing it immediately).
     StoreDownload {
         bundle_id: String,
         #[arg(short, long)]
@@ -620,7 +774,7 @@ enum AppsCommand {
         #[arg(long)]
         install: bool,
     },
-    /// List already-owned / purchased App Store apps via ipatool.
+    /// List already-owned / purchased App Store apps (built-in ipatool-core).
     StorePurchases {
         #[arg(long, default_value_t = 50)]
         limit: usize,
@@ -987,7 +1141,7 @@ struct DoctorReport {
     lockdown_dir_readable: bool,
     pairing_records_count: usize,
     wifi_mdns_devices_count: usize,
-    pyicloud_version: Option<String>,
+    icloud_backend: Option<String>,
     tools: Vec<DoctorTool>,
 }
 
@@ -1039,11 +1193,12 @@ async fn run_doctor() -> DoctorReport {
         .map(|v| v.len())
         .unwrap_or(0);
 
-    let pyicloud_version = Some("built-in (icloud-rs)".to_string());
+    let icloud_backend = Some("built-in (icloud-rs)".to_string());
 
     let tool_specs = [
         ("ffmpeg", "-version"),
         ("ffplay", "-version"),
+        ("gst-launch-1.0", "--version"),
         ("xdg-open", "--version"),
         ("gphoto2", "--version"),
     ];
@@ -1075,7 +1230,7 @@ async fn run_doctor() -> DoctorReport {
         lockdown_dir_readable: lockdown_status.readable,
         pairing_records_count: lockdown_status.pairing_records,
         wifi_mdns_devices_count,
-        pyicloud_version,
+        icloud_backend,
         tools,
     }
 }
@@ -1829,8 +1984,8 @@ async fn run(cli: Cli) -> Result<()> {
             ServiceCommand::Lockwatch { once, output } => {
                 let events =
                     litunes_service::lockwatch(udid, once, output.as_deref(), cli.json).await?;
-                if !once || !cli.json {
-                    print_out("litunes.service.lockwatch", &events, cli.json)?;
+                if !cli.json {
+                    print_out("litunes.service.lockwatch", &events, false)?;
                 }
             }
             ServiceCommand::TestAll => {
@@ -1845,6 +2000,10 @@ async fn run(cli: Cli) -> Result<()> {
                 backup_dir,
                 output_dir,
                 category,
+                file,
+                domain,
+                relative,
+                workers,
                 password_stdin,
             } => {
                 let password = resolve_secret(
@@ -1853,13 +2012,26 @@ async fn run(cli: Cli) -> Result<()> {
                     "Backup password: ",
                     false,
                 )?;
-                let rep = litunes_service::extract_backup(
-                    &backup_dir,
-                    &output_dir,
-                    category.as_deref(),
-                    password.as_deref(),
-                )
-                .await?;
+                let rep = if file.is_some() || domain.is_some() {
+                    litunes_service::extract_backup_filtered(
+                        &backup_dir,
+                        &output_dir,
+                        password.as_deref(),
+                        file.as_deref(),
+                        domain.as_deref(),
+                        relative,
+                        workers,
+                    )
+                    .await?
+                } else {
+                    litunes_service::extract_backup(
+                        &backup_dir,
+                        &output_dir,
+                        category.as_deref(),
+                        password.as_deref(),
+                    )
+                    .await?
+                };
                 print_out("litunes.service.backup_extract", &rep, cli.json)?;
             }
             ServiceCommand::BackupExport {
@@ -1870,6 +2042,168 @@ async fn run(cli: Cli) -> Result<()> {
                 let rep =
                     litunes_service::export_backup_data(&kind, &extracted_dir, &output_dir).await?;
                 print_out("litunes.service.backup_export", &rep, cli.json)?;
+            }
+            ServiceCommand::BackupDiff {
+                older_dir,
+                newer_dir,
+                max_entries,
+                password_stdin,
+            } => {
+                let password = resolve_secret(
+                    password_stdin,
+                    "LITUNES_BACKUP_PASSWORD",
+                    "Backup password: ",
+                    false,
+                )?;
+                let rep = litunes_service::diff_backup_snapshots(
+                    &older_dir,
+                    &newer_dir,
+                    password.as_deref(),
+                    max_entries,
+                )
+                .await?;
+                print_out("litunes.service.backup_diff", &rep, cli.json)?;
+            }
+            ServiceCommand::BackupSearch {
+                export_dir,
+                query,
+                limit,
+            } => {
+                let rep = litunes_service::search_backup_export(&export_dir, &query, limit).await?;
+                print_out("litunes.service.backup_search", &rep, cli.json)?;
+            }
+            ServiceCommand::BackupPeople { export_dir } => {
+                let rep = litunes_service::list_backup_people(&export_dir).await?;
+                print_out("litunes.service.backup_people", &rep, cli.json)?;
+            }
+            ServiceCommand::BackupPerson {
+                export_dir,
+                person,
+                output_dir,
+            } => {
+                let rep =
+                    litunes_service::export_backup_person(&export_dir, &person, &output_dir).await?;
+                print_out("litunes.service.backup_person", &rep, cli.json)?;
+            }
+            ServiceCommand::BackupSnapshot {
+                source,
+                history_dir,
+                label,
+            } => {
+                let rep = litunes_service::create_backup_snapshot(
+                    &source,
+                    &history_dir,
+                    label.as_deref(),
+                )?;
+                print_out("litunes.service.backup_snapshot", &rep, cli.json)?;
+            }
+            ServiceCommand::BackupSchedule {
+                backup_dir,
+                history_dir,
+                on_calendar,
+                only,
+                write,
+            } => {
+                let rep = litunes_service::generate_backup_systemd_units(
+                    &backup_dir,
+                    history_dir.as_deref(),
+                    &on_calendar,
+                    only.as_deref(),
+                    write,
+                )?;
+                print_out("litunes.service.backup_schedule", &rep, cli.json)?;
+            }
+            ServiceCommand::BackupFiles {
+                backup_dir,
+                domain,
+                path,
+                largest,
+                limit,
+                password_stdin,
+            } => {
+                let password = resolve_secret(
+                    password_stdin,
+                    "LITUNES_BACKUP_PASSWORD",
+                    "Backup password: ",
+                    false,
+                )?;
+                let rep = litunes_service::search_backup_manifest_files(
+                    &backup_dir,
+                    password.as_deref(),
+                    domain.as_deref(),
+                    path.as_deref(),
+                    largest,
+                    limit,
+                )
+                .await?;
+                print_out("litunes.service.backup_files", &rep, cli.json)?;
+            }
+            ServiceCommand::BackupReplace {
+                backup_dir,
+                target,
+                new_file,
+                password_stdin,
+                yes,
+            } => {
+                anyhow::ensure!(yes, "pass --yes to confirm replacing a file inside the backup");
+                let password = resolve_secret(
+                    password_stdin,
+                    "LITUNES_BACKUP_PASSWORD",
+                    "Backup password: ",
+                    false,
+                )?;
+                let rep = litunes_service::replace_backup_manifest_file(
+                    &backup_dir,
+                    password.as_deref(),
+                    &target,
+                    &new_file,
+                    yes,
+                )
+                .await?;
+                print_out("litunes.service.backup_replace", &rep, cli.json)?;
+            }
+            ServiceCommand::BackupDelete {
+                backup_dir,
+                target,
+                password_stdin,
+                yes,
+            } => {
+                anyhow::ensure!(yes, "pass --yes to confirm deleting a file from the backup");
+                let password = resolve_secret(
+                    password_stdin,
+                    "LITUNES_BACKUP_PASSWORD",
+                    "Backup password: ",
+                    false,
+                )?;
+                let rep = litunes_service::delete_backup_manifest_file(
+                    &backup_dir,
+                    password.as_deref(),
+                    &target,
+                    yes,
+                )
+                .await?;
+                print_out("litunes.service.backup_delete", &rep, cli.json)?;
+            }
+            ServiceCommand::BackupVerify {
+                backup_dir,
+                no_sha1,
+                max_issues,
+                password_stdin,
+            } => {
+                let password = resolve_secret(
+                    password_stdin,
+                    "LITUNES_BACKUP_PASSWORD",
+                    "Backup password: ",
+                    false,
+                )?;
+                let rep = litunes_service::verify_backup_dir(
+                    &backup_dir,
+                    password.as_deref(),
+                    !no_sha1,
+                    max_issues,
+                )
+                .await?;
+                print_out("litunes.service.backup_verify", &rep, cli.json)?;
             }
             ServiceCommand::FirmwareStatus => {
                 let rep = litunes_service::firmware_status().await?;
@@ -1882,10 +2216,20 @@ async fn run(cli: Cli) -> Result<()> {
                 let rep = litunes_service::firmware_download(&version, &output_dir).await?;
                 print_out("litunes.service.firmware_download", &rep, cli.json)?;
             }
-            ServiceCommand::FirmwareApply { ipsw, restore, yes } => {
+            ServiceCommand::FirmwareApply {
+                ipsw,
+                restore,
+                all,
+                yes,
+            } => {
                 anyhow::ensure!(yes, "pass --yes to confirm firmware update/restore");
-                let rep = litunes_service::firmware_apply(&ipsw, restore).await?;
-                print_out("litunes.service.firmware_apply", &rep, cli.json)?;
+                if all {
+                    let rep = litunes_service::firmware_apply_multi(&ipsw, restore, yes).await?;
+                    print_out("litunes.service.firmware_apply_multi", &rep, cli.json)?;
+                } else {
+                    let rep = litunes_service::firmware_apply(&ipsw, restore).await?;
+                    print_out("litunes.service.firmware_apply", &rep, cli.json)?;
+                }
             }
             ServiceCommand::Profiles => {
                 let rep = litunes_service::list_profiles(udid).await?;
@@ -1906,6 +2250,28 @@ async fn run(cli: Cli) -> Result<()> {
             ServiceCommand::Unpair { yes } => {
                 let rep = litunes_service::pair_device(udid, true, yes).await?;
                 print_out("litunes.service.unpair", &rep, cli.json)?;
+            }
+            ServiceCommand::PairingExport { output, remote } => {
+                let rep = litunes_service::export_pairing_file(udid, &output, remote).await?;
+                print_out("litunes.service.pairing_export", &rep, cli.json)?;
+            }
+            ServiceCommand::PairingApps => {
+                let rep = litunes_service::list_pairing_target_apps(udid).await?;
+                print_out("litunes.service.pairing_apps", &rep, cli.json)?;
+            }
+            ServiceCommand::PairingPush {
+                bundle_id,
+                path,
+                remote,
+            } => {
+                let rep = litunes_service::push_pairing_file_to_app(
+                    udid,
+                    &bundle_id,
+                    path.as_deref(),
+                    remote,
+                )
+                .await?;
+                print_out("litunes.service.pairing_push", &rep, cli.json)?;
             }
             ServiceCommand::BackupEncryption {
                 state,
@@ -2150,22 +2516,29 @@ async fn run(cli: Cli) -> Result<()> {
                     args.push("--vcf".to_string());
                     args.push(p.display().to_string());
                 }
+                if cli.json {
+                    args.push("--json".to_string());
+                }
                 let rep =
                     litunes_icloud::run_subcommand(apple_id.as_deref(), "contacts", &args).await?;
                 print_icloud_out("litunes.icloud.contacts", &rep, cli.json)?;
             }
             IcloudCommand::Calendar { apple_id, days } => {
-                let rep = litunes_icloud::run_subcommand(
-                    apple_id.as_deref(),
-                    "calendar",
-                    &["--days".to_string(), days.to_string()],
-                )
-                .await?;
+                let mut args = vec!["--days".to_string(), days.to_string()];
+                if cli.json {
+                    args.push("--json".to_string());
+                }
+                let rep =
+                    litunes_icloud::run_subcommand(apple_id.as_deref(), "calendar", &args).await?;
                 print_icloud_out("litunes.icloud.calendar", &rep, cli.json)?;
             }
             IcloudCommand::Reminders { apple_id } => {
+                let mut args = Vec::new();
+                if cli.json {
+                    args.push("--json".to_string());
+                }
                 let rep =
-                    litunes_icloud::run_subcommand(apple_id.as_deref(), "reminders", &[]).await?;
+                    litunes_icloud::run_subcommand(apple_id.as_deref(), "reminders", &args).await?;
                 print_icloud_out("litunes.icloud.reminders", &rep, cli.json)?;
             }
             IcloudCommand::ReverseGeocode { lat, lon } => {
@@ -2336,6 +2709,16 @@ async fn run(cli: Cli) -> Result<()> {
                     }),
                     cli.json,
                 )?;
+            }
+        }
+        Command::Completions { shell } => {
+            let mut cmd = Cli::command();
+            let mut buf = Vec::new();
+            clap_complete::generate(shell, &mut cmd, "litunes", &mut buf);
+            if let Err(e) = std::io::stdout().write_all(&buf)
+                && e.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                return Err(e.into());
             }
         }
     }

@@ -73,13 +73,25 @@ pub const CATEGORY_TARGETS: &[(&str, &str, &str)] = &[
         "HomeDomain",
         "Library/Mobile Documents/com~apple~Preview/Documents/",
     ),
+    (
+        "podcasts",
+        "AppDomainGroup-group.com.apple.podcasts",
+        "Documents/MTLibrary.sqlite",
+    ),
 ];
 
-const CATEGORY_FALLBACKS: &[(&str, &str, &str)] = &[(
-    "voicememos",
-    "MediaDomain",
-    "Library/Recordings/CloudRecordings.db",
-)];
+const CATEGORY_FALLBACKS: &[(&str, &str, &str)] = &[
+    (
+        "voicememos",
+        "MediaDomain",
+        "Library/Recordings/CloudRecordings.db",
+    ),
+    (
+        "podcasts",
+        "AppDomain-com.apple.podcasts",
+        "Documents/MTLibrary.sqlite",
+    ),
+];
 
 const AUXILIARY_TARGETS: &[(&str, &str, &str)] =
     &[("health", "HealthDomain", "Health/healthdb.sqlite")];
@@ -758,7 +770,7 @@ pub fn extract_backup(
         }
 
         if cat == "messages" {
-            let mut copied_attachments = 0usize;
+            let mut jobs = Vec::new();
             for att_domain in [domain, "MediaDomain"] {
                 for prefix in ["Library/SMS/Attachments/", "Library/SMS/Parts/"] {
                     for (fid, child) in list_domain_file_ids(&conn, att_domain, prefix)? {
@@ -775,19 +787,24 @@ pub fn extract_backup(
                             continue;
                         };
                         let file_entry = backup.get_file(&fid)?;
-                        extract_one_entry(&backup, &file_entry, &dest)?;
-                        entry_rep.files.push(manifest_file(&out_dir, &dest)?);
-                        copied_attachments += 1;
+                        match prepare_extract_job(&backup, &file_entry, dest, child) {
+                            Ok(job) => jobs.push(job),
+                            Err(e) => entry_rep.warnings.push(e),
+                        }
                     }
                 }
             }
+            let (att_files, att_warns) = run_extract_jobs_parallel(jobs, &out_dir, 0);
+            let copied_attachments = att_files.len();
+            entry_rep.files.extend(att_files);
+            entry_rep.warnings.extend(att_warns);
             if copied_attachments > 0 {
                 log.push(format!("    + {copied_attachments} message attachment(s)"));
             }
         }
 
         if cat == "notes" {
-            let mut copied_media = 0usize;
+            let mut jobs = Vec::new();
             for (fid, child) in list_domain_file_ids(&conn, domain, "Accounts/")? {
                 if !child.split('/').any(|p| p == "Media") {
                     continue;
@@ -799,17 +816,22 @@ pub fn extract_backup(
                     continue;
                 };
                 let file_entry = backup.get_file(&fid)?;
-                extract_one_entry(&backup, &file_entry, &dest)?;
-                entry_rep.files.push(manifest_file(&out_dir, &dest)?);
-                copied_media += 1;
+                match prepare_extract_job(&backup, &file_entry, dest, child) {
+                    Ok(job) => jobs.push(job),
+                    Err(e) => entry_rep.warnings.push(e),
+                }
             }
+            let (note_files, note_warns) = run_extract_jobs_parallel(jobs, &out_dir, 0);
+            let copied_media = note_files.len();
+            entry_rep.files.extend(note_files);
+            entry_rep.warnings.extend(note_warns);
             if copied_media > 0 {
                 log.push(format!("    + {copied_media} note media file(s)"));
             }
         }
 
         if cat == "whatsapp" {
-            let mut copied_wa_media = 0usize;
+            let mut jobs = Vec::new();
             for (fid, child) in list_domain_file_ids(&conn, domain, "Message/Media/")? {
                 let lower = child.to_ascii_lowercase();
                 if lower.ends_with(".thumb") || lower.ends_with(".mmsthumb") {
@@ -823,10 +845,15 @@ pub fn extract_backup(
                     continue;
                 };
                 let file_entry = backup.get_file(&fid)?;
-                extract_one_entry(&backup, &file_entry, &dest)?;
-                entry_rep.files.push(manifest_file(&out_dir, &dest)?);
-                copied_wa_media += 1;
+                match prepare_extract_job(&backup, &file_entry, dest, child) {
+                    Ok(job) => jobs.push(job),
+                    Err(e) => entry_rep.warnings.push(e),
+                }
             }
+            let (wa_files, wa_warns) = run_extract_jobs_parallel(jobs, &out_dir, 0);
+            let copied_wa_media = wa_files.len();
+            entry_rep.files.extend(wa_files);
+            entry_rep.warnings.extend(wa_warns);
             if copied_wa_media > 0 {
                 log.push(format!("    + {copied_wa_media} whatsapp media file(s)"));
             }
@@ -841,6 +868,276 @@ pub fn extract_backup(
     let report = serde_json::to_value(&manifest)?;
     Ok(ExtractOutput {
         report,
+        human_log: log.join("\n"),
+    })
+}
+
+/// Filter options for custom file/domain backup extraction (`--file`, `--domain`, `--relative`, `--workers`).
+#[derive(Debug, Clone, Default)]
+pub struct CustomExtractFilter<'a> {
+    /// Case-insensitive substring filter on `Files.relativePath` (e.g. `"sms.db"`).
+    pub file_pattern: Option<&'a str>,
+    /// Case-insensitive substring filter on `Files.domain` (e.g. `"AppDomain-com.apple.Maps"`).
+    pub domain_pattern: Option<&'a str>,
+    /// Preserve original `<domain>/<relativePath>` hierarchy instead of flat `<fileID>--<name>`.
+    pub preserve_relative: bool,
+    /// Number of worker threads for parallel decryption/copy (`0` = auto CPU cores).
+    pub workers: usize,
+}
+
+enum ExtractJobKind {
+    Encrypted(crabapple::backup::crypto::AesCbcDecryptReader<std::io::BufReader<File>>),
+    PlainCopy(PathBuf),
+}
+
+struct ExtractJob {
+    label: String,
+    dest: PathBuf,
+    kind: ExtractJobKind,
+}
+
+fn effective_workers(requested: usize) -> usize {
+    if requested > 0 {
+        return requested.clamp(1, 32);
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 8))
+        .unwrap_or(2)
+}
+
+fn run_extract_jobs_parallel(
+    jobs: Vec<ExtractJob>,
+    out_dir: &Path,
+    workers: usize,
+) -> (Vec<ManifestFile>, Vec<String>) {
+    if jobs.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let worker_count = effective_workers(workers).min(jobs.len());
+    if worker_count <= 1 {
+        let mut files = Vec::with_capacity(jobs.len());
+        let mut warnings = Vec::new();
+        for job in jobs {
+            match run_single_job(job, out_dir) {
+                Ok(mf) => files.push(mf),
+                Err(e) => warnings.push(e),
+            }
+        }
+        return (files, warnings);
+    }
+
+    let queue = std::sync::Mutex::new(jobs.into_iter());
+    let out_files = std::sync::Mutex::new(Vec::<ManifestFile>::new());
+    let out_warnings = std::sync::Mutex::new(Vec::<String>::new());
+
+    std::thread::scope(|s| {
+        for _ in 0..worker_count {
+            s.spawn(|| loop {
+                let next_job = {
+                    let Ok(mut guard) = queue.lock() else {
+                        break;
+                    };
+                    guard.next()
+                };
+                let Some(job) = next_job else {
+                    break;
+                };
+                match run_single_job(job, out_dir) {
+                    Ok(mf) => {
+                        if let Ok(mut f) = out_files.lock() {
+                            f.push(mf);
+                        }
+                    }
+                    Err(e) => {
+                        if let Ok(mut w) = out_warnings.lock() {
+                            w.push(e);
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let files = out_files.into_inner().unwrap_or_default();
+    let warnings = out_warnings.into_inner().unwrap_or_default();
+    (files, warnings)
+}
+
+fn run_single_job(job: ExtractJob, out_dir: &Path) -> std::result::Result<ManifestFile, String> {
+    if let Some(parent) = job.dest.parent()
+        && let Err(e) = fs::create_dir_all(parent)
+    {
+        return Err(format!("creating dir for {}: {e}", job.label));
+    }
+    match job.kind {
+        ExtractJobKind::Encrypted(mut reader) => {
+            let mut out = File::create(&job.dest)
+                .map_err(|e| format!("creating {} for {}: {e}", job.dest.display(), job.label))?;
+            io::copy(&mut reader, &mut out)
+                .map_err(|e| format!("decrypting {}: {e}", job.label))?;
+        }
+        ExtractJobKind::PlainCopy(src) => {
+            if !src.exists() {
+                return Err(format!("missing backup object for {}: {}", job.label, src.display()));
+            }
+            fs::copy(&src, &job.dest)
+                .map_err(|e| format!("copying {}: {e}", job.label))?;
+        }
+    }
+    manifest_file(out_dir, &job.dest).map_err(|e| format!("hashing {}: {e}", job.label))
+}
+
+fn prepare_extract_job(
+    backup: &Backup,
+    entry: &BackupFileEntry,
+    dest: PathBuf,
+    label: String,
+) -> std::result::Result<ExtractJob, String> {
+    if backup.is_encrypted() && entry.metadata.encryption_key.is_some() {
+        let reader = backup
+            .decrypt_entry_stream(entry)
+            .map_err(|e| format!("preparing decryption for {label}: {e}"))?;
+        Ok(ExtractJob {
+            label,
+            dest,
+            kind: ExtractJobKind::Encrypted(reader),
+        })
+    } else {
+        Ok(ExtractJob {
+            label,
+            dest,
+            kind: ExtractJobKind::PlainCopy(backup.backup_path.join(entry.source())),
+        })
+    }
+}
+
+/// Extract arbitrary files from an iOS backup matching `--file` and/or `--domain` substrings,
+/// optionally preserving the original `<domain>/<relativePath>` tree (`--relative`) and using
+/// multiple worker threads (`--workers`) for parallel decryption.
+pub fn extract_backup_filtered(
+    backup_root: &Path,
+    udid: Option<&str>,
+    password: Option<&str>,
+    output_dir: &Path,
+    filter: &CustomExtractFilter<'_>,
+) -> Result<ExtractOutput> {
+    let backup_dir = locate_udid_backup(backup_root, udid)?;
+    let encrypted = is_backup_encrypted(&backup_dir)?;
+    let auth = if encrypted {
+        let pw = password
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("Backup is encrypted — pass a backup password"))?;
+        Authentication::Password(pw.to_string())
+    } else {
+        Authentication::None
+    };
+
+    let backup = Backup::open(&backup_dir, &auth)
+        .map_err(|e| anyhow!("opening backup {}: {e}", backup_dir.display()))?;
+    let out_dir = output_dir.to_path_buf();
+    fs::create_dir_all(&out_dir)?;
+
+    let conn = Connection::open_with_flags(
+        backup.manifest_db_path(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .context("opening decrypted Manifest.db")?;
+
+    let file_pat = filter.file_pattern.map(|s| s.to_ascii_lowercase());
+    let dom_pat = filter.domain_pattern.map(|s| s.to_ascii_lowercase());
+
+    let mut stmt =
+        conn.prepare("SELECT fileID, domain, relativePath FROM Files WHERE flags = 1")?;
+    let mut rows = stmt.query([])?;
+    let mut jobs = Vec::new();
+    let mut skipped = Vec::new();
+
+    while let Some(row) = rows.next()? {
+        let fid: String = row.get(0)?;
+        let domain: String = row.get(1)?;
+        let rel: String = row.get(2)?;
+        if let Some(ref dp) = dom_pat
+            && !domain.to_ascii_lowercase().contains(dp)
+        {
+            continue;
+        }
+        if let Some(ref fp) = file_pat
+            && !rel.to_ascii_lowercase().contains(fp)
+        {
+            continue;
+        }
+        let dest = if filter.preserve_relative {
+            let safe_dom = domain.replace(['/', '\\', ':'], "_");
+            match safe_dest(&out_dir.join(safe_dom), &rel) {
+                Some(d) => d,
+                None => {
+                    skipped.push(format!("unsafe path: {domain}/{rel}"));
+                    continue;
+                }
+            }
+        } else {
+            let leaf = Path::new(&rel)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("file");
+            let safe_leaf = leaf.replace(['/', '\\', ':', '\0'], "_");
+            out_dir.join(format!("{fid}--{safe_leaf}"))
+        };
+        let label = format!("{domain}/{rel}");
+        match backup.get_file(&fid) {
+            Ok(entry) => match prepare_extract_job(&backup, &entry, dest, label) {
+                Ok(job) => jobs.push(job),
+                Err(e) => skipped.push(e),
+            },
+            Err(e) => skipped.push(format!("{label}: {e}")),
+        }
+    }
+
+    let total_matched = jobs.len();
+    let workers = effective_workers(filter.workers);
+    let (files, mut warnings) = run_extract_jobs_parallel(jobs, &out_dir, workers);
+    warnings.extend(skipped);
+
+    if !warnings.is_empty() {
+        let _ = fs::write(out_dir.join("skipped.txt"), warnings.join("\n") + "\n");
+    }
+
+    let mut log = vec![
+        format!(
+            "Custom backup extraction: {} matched, {} extracted, {} skipped ({} worker(s))",
+            total_matched,
+            files.len(),
+            warnings.len(),
+            workers
+        ),
+    ];
+    for f in files.iter().take(40) {
+        log.push(format!("  + {} ({} B)", f.relative_path, f.size));
+    }
+    if files.len() > 40 {
+        log.push(format!("  ... and {} more file(s)", files.len() - 40));
+    }
+
+    let resolved_udid = backup_dir
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let manifest = ExtractManifest {
+        backup_dir: backup_dir.display().to_string(),
+        output_dir: out_dir.display().to_string(),
+        udid: resolved_udid,
+        encrypted,
+        categories: vec![ExtractCategoryReport {
+            name: "custom".to_string(),
+            present: !files.is_empty(),
+            files,
+            warnings,
+        }],
+    };
+
+    Ok(ExtractOutput {
+        report: serde_json::to_value(&manifest)?,
         human_log: log.join("\n"),
     })
 }

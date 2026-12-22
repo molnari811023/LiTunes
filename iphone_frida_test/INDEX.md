@@ -1,5 +1,7 @@
 # iPhone USB Protocol Reverse Engineering — Master Summary (`INDEX.md`)
 
+> **Note:** These are historical protocol reverse-engineering notes (2026-12-03 – 2026-12-12). For the current native Rust implementation, CLI commands, and runtime dependencies, see [`README.md`](../README.md), [`CHANGELOG.md`](../CHANGELOG.md), and [`feature_list.md`](../feature_list.md).
+
 > **Date:** 2026-12-03 – 2026-12-09  
 > **Test Device:** `iPhone16,2` (iPhone 15 Pro Max), iOS `27.2.1` (`24B156`), UDID `<UDID>`  
 > **Method:** Frida `17.30.1` (51 dynamic hooks on `MobileDevice.dll`, `AirTrafficHost.dll`, `CoreFoundation.dll`, `DDNAToolKit.DLL`, with live `bplist00` and raw `CFA6LPAA` AFC decoding) attached to `iMazing.exe` (x64), plus Windows driver/log analysis, source review, and live Windows/Linux build tests for follow-up notes.  

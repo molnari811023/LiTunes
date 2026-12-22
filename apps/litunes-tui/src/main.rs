@@ -10,15 +10,21 @@ use anyhow::Result;
 use service_icloud_manager::{
     BACKUP_MENU_ITEMS, DriveUploadTargetModal, IcloudAsyncMsg, IcloudDeleteTarget,
     IcloudLoginModal, IcloudLoginStep, IcloudUiState, IcloudViewPane, ServiceAsyncMsg,
-    ServiceDangerKind, ServiceDangerModal, ServiceUiState, local_ipsw_path_for_url,
-    render_icloud_pane, render_service_pane, spawn_backup_action, spawn_backup_category_export,
-    spawn_backup_encryption, spawn_backup_restore_action, spawn_drive_delete,
+    ServiceDangerKind, ServiceDangerModal, ServiceTextPromptKind, ServiceUiState,
+    local_ipsw_path_for_url, render_icloud_pane, render_service_pane, spawn_airplay_start,
+    spawn_backup_action, spawn_backup_category_export, spawn_backup_diff_action,
+    spawn_backup_encryption, spawn_backup_files_search_action, spawn_backup_people_action,
+    spawn_backup_person_export_action, spawn_backup_replace_or_delete_action,
+    spawn_backup_restore_action, spawn_backup_schedule_action, spawn_backup_search_action,
+    spawn_backup_snapshot_action, spawn_backup_verify_action, spawn_doctor_and_report_action, spawn_drive_delete,
     spawn_drive_download, spawn_drive_ls, spawn_drive_open, spawn_drive_upload,
-    spawn_erase_device_action, spawn_icloud_load, spawn_icloud_login_sms,
-    spawn_icloud_login_start, spawn_icloud_login_verify, spawn_icloud_logout, spawn_icloud_sound,
-    spawn_ipsw_download, spawn_ipsw_flash_action, spawn_ipsw_search, spawn_photo_delete,
-    spawn_photo_download, spawn_photo_open, spawn_photos_upload, spawn_selective_backup_action,
-    spawn_airplay_start, spawn_pair_action, spawn_reveal_devmode, spawn_service_load,
+    spawn_erase_device_action, spawn_full_info_date_profiles_action, spawn_icloud_load,
+    spawn_icloud_login_sms, spawn_icloud_login_start, spawn_icloud_login_verify,
+    spawn_icloud_logout, spawn_icloud_sound, spawn_ipsw_download, spawn_ipsw_flash_action,
+    spawn_ipsw_search, spawn_multi_ipsw_flash_action, spawn_pair_action,
+    spawn_pairing_export_action, spawn_pairing_push_or_list_action, spawn_photo_delete,
+    spawn_photo_download, spawn_photo_open, spawn_photos_upload, spawn_power_action,
+    spawn_reveal_devmode, spawn_selective_backup_action, spawn_service_load,
     spawn_speedtest_action, spawn_wifi_sync_toggle,
 };
 use apps_manager::{
@@ -29,9 +35,9 @@ use apps_manager::{
 };
 use media_manager::{
     MediaAsyncMsg, MediaManagerState, MediaModal, MediaViewPane, PhoneLevel, render_media_pane,
-    spawn_batch_download, spawn_delete_items, spawn_open_on_pc, spawn_phone_load, spawn_qr_import,
-    spawn_smart_plan,
-    spawn_smart_send,
+    spawn_batch_download, spawn_clear_media_category, spawn_delete_items, spawn_edit_artwork,
+    spawn_edit_metadata, spawn_init_media_library, spawn_open_on_pc, spawn_phone_load,
+    spawn_qr_import, spawn_smart_plan, spawn_smart_send, spawn_verify_media_category,
 };
 use clap::Parser;
 use crossterm::{
@@ -239,9 +245,15 @@ impl AppState {
         if self.service_mgr.danger_modal.is_some()
             || self.service_mgr.backup_password_prompt.is_some()
             || self.service_mgr.backup_selective_prompt.is_some()
+            || self.service_mgr.text_prompt.is_some()
             || self.service_mgr.firmware_model_prompt.is_some()
             || self.icloud_mgr.upload_target_modal.is_some()
-            || matches!(self.media_mgr.modal, MediaModal::PlaylistEdit { .. })
+            || matches!(
+                self.media_mgr.modal,
+                MediaModal::PlaylistEdit { .. }
+                    | MediaModal::EditMetadata { .. }
+                    | MediaModal::EditArtwork { .. }
+            )
             || self.icloud_mgr.login_modal.is_some()
             || matches!(
                 self.apps_mgr.modal,
@@ -741,259 +753,6 @@ fn render_home(f: &mut Frame<'_>, area: Rect, app: &AppState) {
     f.render_widget(p, area);
 }
 
-#[allow(dead_code)]
-fn render_media(f: &mut Frame<'_>, area: Rect, app: &AppState) {
-    let label = app
-        .section
-        .sidebar_items()
-        .get(app.sidebar_idx)
-        .map(|s| s.label)
-        .unwrap_or("Media");
-    let mut lines: Vec<Line<'_>> = Vec::new();
-    if let Some(err) = &app.media_err {
-        lines.push(Line::from(Span::styled(
-            format!("Hiba: {err}"),
-            Style::default().fg(Color::Red),
-        )));
-    } else {
-        match app.sidebar_idx {
-            0 => match &app.music {
-                Some(m) => {
-                    lines.push(Line::from(format!(
-                        "Total: {} artists | {} albums | {} tracks ({})",
-                        m.artist_count,
-                        m.album_count,
-                        m.matched_tracks,
-                        fmt_gb(Some(m.total_bytes))
-                    )));
-                    lines.push(Line::from(""));
-                    for ar in &m.artists {
-                        lines.push(Line::from(Span::styled(
-                            format!("▸ {} ({} albums, {} tracks)", ar.artist, ar.album_count, ar.track_count),
-                            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-                        )));
-                        for al in &ar.albums {
-                            lines.push(Line::from(format!(
-                                "    {} ({} tracks)",
-                                al.album, al.track_count
-                            )));
-                        }
-                    }
-                }
-                None => lines.push(Line::from("Press Enter or r to load Music...")),
-            },
-            1 => render_grouped_lines(&mut lines, app.audiobooks.as_ref()),
-            2 => match &app.books {
-                Some(b) => {
-                    lines.push(Line::from(format!(
-                        "Books ({} items, {} authors):",
-                        b.count, b.author_count
-                    )));
-                    for bk in &b.books {
-                        lines.push(Line::from(format!(
-                            "  [{}] {} — {} ({})",
-                            bk.extension, bk.name, bk.artist, bk.persistent_id
-                        )));
-                    }
-                }
-                None => lines.push(Line::from("Press Enter or r to load Books...")),
-            },
-            3 => render_grouped_lines(&mut lines, app.movies.as_ref()),
-            4 => render_grouped_lines(&mut lines, app.podcasts.as_ref()),
-            5 => render_grouped_lines(&mut lines, app.ringtones.as_ref()),
-            6 => match &app.photos {
-                Some(ph) => {
-                    lines.push(Line::from(format!(
-                        "Synced photos ({} photos, {} albums):",
-                        ph.asset_count, ph.album_count
-                    )));
-                    for al in &ph.albums {
-                        lines.push(Line::from(format!(
-                            "  Album: {} ({} photos)",
-                            al.album_name,
-                            al.asset_uuids.len()
-                        )));
-                    }
-                }
-                None => lines.push(Line::from("Press Enter or r to load Photos...")),
-            },
-            7 => match &app.camera {
-                Some(dc) => {
-                    lines.push(Line::from(format!(
-                        "Camera (/DCIM): {} files ({})",
-                        dc.count,
-                        fmt_gb(Some(dc.total_bytes))
-                    )));
-                    for file in &dc.files {
-                        lines.push(Line::from(format!(
-                            "  {} ({:.1} MB)",
-                            file.path,
-                            (file.size as f64) / 1_000_000.0
-                        )));
-                    }
-                }
-                None => lines.push(Line::from("Press Enter or r to load DCIM...")),
-            },
-            _ => match &app.app_docs_apps {
-                Some(apps) => {
-                    lines.push(Line::from(format!(
-                        "File-sharing apps ({}) — copy files directly into /Documents:",
-                        apps.len()
-                    )));
-                    lines.push(Line::from(""));
-                    for a in apps {
-                        lines.push(Line::from(format!(
-                            "  ▸ {:<22} {:<10} {}",
-                            a.name, a.version, a.bundle_id
-                        )));
-                    }
-                }
-                None => lines.push(Line::from("Press Enter or r to load Apps...")),
-            },
-        }
-    }
-    let p = Paragraph::new(lines)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(format!(" {label} [Enter/r: Load] ")),
-        )
-        .wrap(Wrap { trim: false });
-    f.render_widget(p, area);
-}
-
-#[allow(dead_code)]
-fn render_grouped_lines(lines: &mut Vec<Line<'_>>, listing: Option<&GroupedMediaListing>) {
-    match listing {
-        Some(l) if l.groups.is_empty() => {
-            lines.push(Line::from(format!("{} ({} items):", l.kind, l.count)));
-            for item in &l.items {
-                lines.push(Line::from(format!(
-                    "  {}  {}  [{}]",
-                    item.pid, item.title, item.location
-                )));
-            }
-        }
-        Some(l) => {
-            lines.push(Line::from(format!(
-                "{}: {} groups, {} files ({})",
-                l.kind,
-                l.group_count,
-                l.count,
-                fmt_gb(Some(l.total_bytes))
-            )));
-            for g in &l.groups {
-                lines.push(Line::from(Span::styled(
-                    format!("▸ {} — {} ({} items)", g.album, g.artist, g.item_count),
-                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-                )));
-                for it in &g.items {
-                    lines.push(Line::from(format!(
-                        "    [#{}] {} ({})",
-                        it.track_number, it.title, it.location
-                    )));
-                }
-            }
-        }
-        None => lines.push(Line::from("Press Enter or r to load...")),
-    }
-}
-
-#[allow(dead_code)]
-fn render_service(f: &mut Frame<'_>, area: Rect, app: &AppState) {
-    let active = app
-        .section
-        .sidebar_items()
-        .get(app.sidebar_idx)
-        .map(|s| s.label)
-        .unwrap_or("Service");
-    let mut lines = vec![Line::from(Span::styled(
-        format!("Active view: {active}"),
-        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-    ))];
-    lines.push(Line::from(""));
-    if let Some(bat) = &app.battery {
-        lines.push(Line::from(format!(
-            "Battery level: {:?}% | Charging: {:?} | Cycles: {:?}",
-            bat.current_capacity, bat.is_charging, bat.cycle_count
-        )));
-    }
-    if let Some(st) = &app.storage {
-        lines.push(Line::from(format!(
-            "Disk: {} | System: {} | Data: {} | Free: {}",
-            fmt_gb(st.total_disk_capacity),
-            fmt_gb(st.total_system_capacity),
-            fmt_gb(st.total_data_capacity),
-            fmt_gb(st.amount_data_available)
-        )));
-    }
-    let p = Paragraph::new(lines)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" Service & Diagnostics "),
-        )
-        .wrap(Wrap { trim: false });
-    f.render_widget(p, area);
-}
-
-#[allow(dead_code)]
-fn render_apps(f: &mut Frame<'_>, area: Rect, app: &AppState) {
-    if let Some(err) = &app.apps_err {
-        let p = Paragraph::new(err.as_str())
-            .style(Style::default().fg(Color::Red))
-            .block(Block::default().borders(Borders::ALL).title(" Apps "));
-        f.render_widget(p, area);
-        return;
-    }
-    let items: Vec<ListItem<'_>> = app
-        .apps
-        .iter()
-        .map(|a| {
-            let docs = if a.file_sharing_enabled { "Docs" } else { "    " };
-            ListItem::new(format!(
-                "{:<6} {:<24} {:<12} [{}] {}",
-                a.app_type, a.name, a.version, docs, a.bundle_id
-            ))
-        })
-        .collect();
-    let list = List::new(items)
-        .block(Block::default().borders(Borders::ALL).title(format!(
-            " Uninstallable apps ({}) [j/k or PgUp/PgDn] ",
-            app.apps.len()
-        )))
-        .highlight_style(
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        );
-    let mut state = ListState::default();
-    if !app.apps.is_empty() {
-        state.select(Some(app.apps_idx));
-    }
-    f.render_stateful_widget(list, area, &mut state);
-}
-
-#[allow(dead_code)]
-fn render_icloud(f: &mut Frame<'_>, area: Rect, app: &AppState) {
-    let st = litunes_icloud::status();
-    let text = format!(
-        "iCloud status: {}\nApple ID: {}\n\n(Ready for reqwest-based 2FA, Drive, Find My, and Photos modules.)",
-        if st.signed_in {
-            "Signed in"
-        } else {
-            "Not signed in"
-        },
-        st.apple_id.as_deref().unwrap_or("-")
-    );
-    let p = Paragraph::new(text)
-        .block(Block::default().borders(Borders::ALL).title(" iCloud "))
-        .wrap(Wrap { trim: false });
-    f.render_widget(p, area);
-    let _ = app;
-}
-
 fn ui(f: &mut Frame<'_>, app: &AppState) {
     let bar_rows = log_bar_rows(app, f.area().height);
     let root = Layout::default()
@@ -1118,6 +877,42 @@ fn render_log_bar(f: &mut Frame<'_>, area: Rect, app: &AppState) {
         .map(log::LogLine::render)
         .collect();
     f.render_widget(Paragraph::new(lines), rows[1]);
+}
+
+fn copy_text_to_clipboard(text: &str) -> std::result::Result<&'static str, &'static str> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    if let Ok(mut clipboard) = arboard::Clipboard::new()
+        && clipboard.set_text(text.to_owned()).is_ok()
+    {
+        return Ok("arboard");
+    }
+
+    let candidates: &[(&str, &[&str])] = &[
+        ("wl-copy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--input"]),
+    ];
+    for &(bin, args) in candidates {
+        if let Ok(mut child) = Command::new(bin)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            if let Ok(st) = child.wait()
+                && st.success()
+            {
+                return Ok(bin);
+            }
+        }
+    }
+    Err("clipboard unavailable (install wl-clipboard or xclip)")
 }
 
 fn copy_log_to_clipboard(text: &str, count: usize) -> String {
@@ -1788,23 +1583,6 @@ async fn run_loop(
             {
                 continue;
             }
-            if key.code == KeyCode::F(2) && !app.devices.is_empty() {
-                let next_idx = app
-                    .udid
-                    .as_deref()
-                    .and_then(|cur| {
-                        app.devices
-                            .iter()
-                            .position(|d| d.udid.eq_ignore_ascii_case(cur))
-                    })
-                    .map_or(0, |i| (i + 1) % app.devices.len());
-                let next = &app.devices[next_idx];
-                app.udid = Some(next.udid.clone());
-                app.loading = true;
-                app.status = format!("Switched device: {} ({:?})", next.udid, next.transport);
-                spawn_refresh(app.udid.clone(), tx.clone());
-                continue;
-            }
             if app.section == Section::Media
                 && handle_media_pane_key(key.code, app, &media_tx)
             {
@@ -1863,27 +1641,10 @@ async fn run_loop(
                 }
                 KeyCode::Char('k') | KeyCode::PageUp => app.move_apps(-1),
                 KeyCode::Char('j') | KeyCode::PageDown => app.move_apps(1),
-                        KeyCode::Char('r') => {
+                KeyCode::Char('r') => {
                     app.loading = true;
                     app.status = "Refreshing...".into();
-                    if key.code == KeyCode::F(2) && !app.devices.is_empty() {
-                let next_idx = app
-                    .udid
-                    .as_deref()
-                    .and_then(|cur| {
-                        app.devices
-                            .iter()
-                            .position(|d| d.udid.eq_ignore_ascii_case(cur))
-                    })
-                    .map_or(0, |i| (i + 1) % app.devices.len());
-                let next = &app.devices[next_idx];
-                app.udid = Some(next.udid.clone());
-                app.loading = true;
-                app.status = format!("Switched device: {} ({:?})", next.udid, next.transport);
-                spawn_refresh(app.udid.clone(), tx.clone());
-                continue;
-            }
-            if app.section == Section::Media {
+                    if app.section == Section::Media {
                         spawn_media_load(app.udid.clone(), app.sidebar_idx, tx.clone());
                     } else {
                         spawn_refresh(app.udid.clone(), tx.clone());
@@ -2080,6 +1841,102 @@ fn handle_media_modal_key(
                             refresh_after: true,
                         });
                     });
+                }
+                _ => {}
+            }
+            true
+        }
+        MediaModal::EditMetadata {
+            kind,
+            item_id,
+            title,
+            artist,
+            album,
+            field,
+        } => {
+            match code {
+                KeyCode::Esc => app.media_mgr.modal = MediaModal::None,
+                KeyCode::Tab | KeyCode::Down => *field = (*field + 1) % 3,
+                KeyCode::BackTab | KeyCode::Up => *field = (*field + 2) % 3,
+                KeyCode::Backspace => match *field {
+                    0 => {
+                        title.pop();
+                    }
+                    1 => {
+                        artist.pop();
+                    }
+                    _ => {
+                        album.pop();
+                    }
+                },
+                KeyCode::Char(c) => match *field {
+                    0 => title.push(c),
+                    1 => artist.push(c),
+                    _ => album.push(c),
+                },
+                KeyCode::Enter => {
+                    let (k, id, t, ar, al) = (
+                        *kind,
+                        item_id.clone(),
+                        title.clone(),
+                        artist.clone(),
+                        album.clone(),
+                    );
+                    app.media_mgr.modal = MediaModal::None;
+                    app.media_mgr.busy_msg = Some("Updating media metadata...".into());
+                    spawn_edit_metadata(app.udid.clone(), k, id, t, ar, al, media_tx.clone());
+                }
+                _ => {}
+            }
+            true
+        }
+        MediaModal::EditArtwork {
+            kind,
+            item_id,
+            path_input,
+            ..
+        } => {
+            match code {
+                KeyCode::Esc => app.media_mgr.modal = MediaModal::None,
+                KeyCode::Backspace => {
+                    path_input.pop();
+                }
+                KeyCode::Char(c) => path_input.push(c),
+                KeyCode::Enter => {
+                    let p = std::path::PathBuf::from(path_input.trim());
+                    let (k, id) = (*kind, item_id.clone());
+                    app.media_mgr.modal = MediaModal::None;
+                    if p.as_os_str().is_empty() {
+                        app.status = "Cover image path cannot be empty.".into();
+                    } else {
+                        app.media_mgr.busy_msg = Some("Updating cover artwork...".into());
+                        spawn_edit_artwork(app.udid.clone(), k, id, p, media_tx.clone());
+                    }
+                }
+                _ => {}
+            }
+            true
+        }
+        MediaModal::ConfirmClearCategory { kind } => {
+            match code {
+                KeyCode::Char('n') | KeyCode::Esc => app.media_mgr.modal = MediaModal::None,
+                KeyCode::Char('y') | KeyCode::Enter => {
+                    let k = *kind;
+                    app.media_mgr.modal = MediaModal::None;
+                    app.media_mgr.busy_msg = Some(format!("Clearing category {:?}...", k));
+                    spawn_clear_media_category(app.udid.clone(), k, media_tx.clone());
+                }
+                _ => {}
+            }
+            true
+        }
+        MediaModal::ConfirmInitLibrary => {
+            match code {
+                KeyCode::Char('n') | KeyCode::Esc => app.media_mgr.modal = MediaModal::None,
+                KeyCode::Char('y') | KeyCode::Enter => {
+                    app.media_mgr.modal = MediaModal::None;
+                    app.media_mgr.busy_msg = Some("Initializing iPhone media library...".into());
+                    spawn_init_media_library(app.udid.clone(), media_tx.clone());
                 }
                 _ => {}
             }
@@ -2542,6 +2399,58 @@ fn handle_media_pane_key(
             }
             false
         }
+        KeyCode::Char('e')
+            if app.media_mgr.pane == MediaViewPane::Phone
+                && !matches!(app.media_mgr.phone_level, PhoneLevel::Playlists) =>
+        {
+            if let Some(item) = app.media_mgr.current_phone_item() {
+                if item.capabilities.can_edit_metadata {
+                    let (kind, _) = app.media_mgr.active_kind_and_bundle();
+                    app.media_mgr.modal = MediaModal::EditMetadata {
+                        kind,
+                        item_id: item.id,
+                        title: item.title,
+                        artist: item.subtitle,
+                        album: String::new(),
+                        field: 0,
+                    };
+                } else {
+                    app.status = "Selected item does not support metadata editing.".into();
+                }
+            }
+            true
+        }
+        KeyCode::Char('c') if app.media_mgr.pane == MediaViewPane::Phone => {
+            if let Some(item) = app.media_mgr.current_phone_item() {
+                if item.capabilities.can_edit_artwork {
+                    let (kind, _) = app.media_mgr.active_kind_and_bundle();
+                    app.media_mgr.modal = MediaModal::EditArtwork {
+                        kind,
+                        item_id: item.id,
+                        item_title: item.title,
+                        path_input: String::new(),
+                    };
+                } else {
+                    app.status = "Selected item does not support cover artwork editing.".into();
+                }
+            }
+            true
+        }
+        KeyCode::Char('V') if app.media_mgr.pane == MediaViewPane::Phone => {
+            let (kind, _) = app.media_mgr.active_kind_and_bundle();
+            app.media_mgr.busy_msg = Some(format!("Verifying {:?} against MediaLibrary + AFC...", kind));
+            spawn_verify_media_category(app.udid.clone(), kind, media_tx.clone());
+            true
+        }
+        KeyCode::Char('C') if app.media_mgr.pane == MediaViewPane::Phone => {
+            let (kind, _) = app.media_mgr.active_kind_and_bundle();
+            app.media_mgr.modal = MediaModal::ConfirmClearCategory { kind };
+            true
+        }
+        KeyCode::Char('I') => {
+            app.media_mgr.modal = MediaModal::ConfirmInitLibrary;
+            true
+        }
         KeyCode::Char('o') if app.media_mgr.pane == MediaViewPane::Phone => {
             let entries = app.media_mgr.collect_download_entries();
             if entries.is_empty() {
@@ -2756,6 +2665,10 @@ fn handle_service_pane_key(
                             app.service_mgr.busy_msg = Some("Unpairing device...".into());
                             spawn_pair_action(app.udid.clone(), true, svc_tx.clone());
                         }
+                        ServiceDangerKind::Power(act) => {
+                            app.service_mgr.busy_msg = Some(format!("Sending power action {:?}...", act));
+                            spawn_power_action(app.udid.clone(), act, svc_tx.clone());
+                        }
                         ServiceDangerKind::IpswFlash {
                             ipsw_path,
                             erase,
@@ -2770,6 +2683,16 @@ fn handle_service_pane_key(
                                 erase,
                                 svc_tx.clone(),
                             );
+                        }
+                        ServiceDangerKind::MultiIpswFlash {
+                            ipsw_path,
+                            erase,
+                            version,
+                        } => {
+                            let mode = if erase { "Clean Restore" } else { "Update" };
+                            app.service_mgr.busy_msg =
+                                Some(format!("Running parallel multi-device iOS {version} {mode}..."));
+                            spawn_multi_ipsw_flash_action(ipsw_path, erase, svc_tx.clone());
                         }
                     }
                 } else {
@@ -2791,6 +2714,71 @@ fn handle_service_pane_key(
             }
             _ => {
                 app.service_mgr.danger_modal = Some(modal);
+            }
+        }
+        return true;
+    }
+
+    if let Some((kind, mut val)) = app.service_mgr.text_prompt.take() {
+        match code {
+            KeyCode::Esc => {}
+            KeyCode::Enter => match kind {
+                ServiceTextPromptKind::BackupSearch => {
+                    let q = val.trim().to_string();
+                    if !q.is_empty() {
+                        app.service_mgr.busy_msg = Some(format!("Searching backup for '{q}'..."));
+                        spawn_backup_search_action(q, svc_tx.clone());
+                    }
+                }
+                ServiceTextPromptKind::BackupPerson => {
+                    let p = val.trim().to_string();
+                    if !p.is_empty() {
+                        app.service_mgr.busy_msg = Some(format!("Exporting timeline for '{p}'..."));
+                        spawn_backup_person_export_action(p, svc_tx.clone());
+                    }
+                }
+                ServiceTextPromptKind::BackupFilesLike => {
+                    let spec = val.trim().to_string();
+                    app.service_mgr.busy_msg = Some("Searching Manifest.db files...".into());
+                    spawn_backup_files_search_action(
+                        app.udid.clone(),
+                        app.service_mgr.backup_password.clone(),
+                        spec,
+                        svc_tx.clone(),
+                    );
+                }
+                ServiceTextPromptKind::BackupReplaceOrDelete => {
+                    let spec = val.trim().to_string();
+                    if !spec.is_empty() {
+                        app.service_mgr.busy_msg = Some("Updating backup file & Manifest.db...".into());
+                        spawn_backup_replace_or_delete_action(
+                            app.udid.clone(),
+                            app.service_mgr.backup_password.clone(),
+                            spec,
+                            svc_tx.clone(),
+                        );
+                    }
+                }
+                ServiceTextPromptKind::PairingPushBundle => {
+                    let b = val.trim().to_string();
+                    app.service_mgr.busy_msg = Some(if b.is_empty() {
+                        "Listing pairing target apps...".into()
+                    } else {
+                        format!("Pushing pairing file to {b}...")
+                    });
+                    spawn_pairing_push_or_list_action(app.udid.clone(), b, svc_tx.clone());
+                }
+            },
+            KeyCode::Backspace => {
+                val.pop();
+                app.service_mgr.text_prompt = Some((kind, val));
+            }
+            KeyCode::Char(c) => {
+                val.push(c);
+                app.service_mgr.text_prompt = Some((kind, val));
+            }
+            _ => {
+                app.service_mgr.text_prompt = Some((kind, val));
             }
         }
         return true;
@@ -2977,6 +2965,41 @@ fn handle_service_pane_key(
                 } else if label.starts_with("🎯") {
                     app.service_mgr.backup_selective_prompt =
                         Some("sms,contacts,calls,notes".to_string());
+                } else if label.starts_with("✅") {
+                    app.service_mgr.busy_msg = Some("Verifying backup integrity (blobs + SHA-1 + orphans)...".into());
+                    spawn_backup_verify_action(
+                        app.udid.clone(),
+                        app.service_mgr.backup_password.clone(),
+                        svc_tx.clone(),
+                    );
+                } else if label.starts_with("📊") {
+                    app.service_mgr.text_prompt =
+                        Some((ServiceTextPromptKind::BackupFilesLike, String::new()));
+                } else if label.starts_with("✏️") {
+                    app.service_mgr.text_prompt =
+                        Some((ServiceTextPromptKind::BackupReplaceOrDelete, String::new()));
+                } else if label.starts_with("🔍") {
+                    app.service_mgr.text_prompt =
+                        Some((ServiceTextPromptKind::BackupSearch, String::new()));
+                } else if label.starts_with("👥") {
+                    app.service_mgr.busy_msg = Some("Listing merged People...".into());
+                    spawn_backup_people_action(svc_tx.clone());
+                } else if label.starts_with("🧑") {
+                    app.service_mgr.text_prompt =
+                        Some((ServiceTextPromptKind::BackupPerson, String::new()));
+                } else if label.starts_with("⚖️") {
+                    app.service_mgr.busy_msg = Some("Comparing latest snapshot vs live backup...".into());
+                    spawn_backup_diff_action(
+                        app.udid.clone(),
+                        app.service_mgr.backup_password.clone(),
+                        svc_tx.clone(),
+                    );
+                } else if label.starts_with("📸") {
+                    app.service_mgr.busy_msg = Some("Creating hardlink-safe backup snapshot...".into());
+                    spawn_backup_snapshot_action(app.udid.clone(), svc_tx.clone());
+                } else if label.starts_with("⏰") {
+                    app.service_mgr.busy_msg = Some("Installing systemd --user daily backup timer...".into());
+                    spawn_backup_schedule_action(svc_tx.clone());
                 } else {
                     app.service_mgr.busy_msg = Some(format!("Running: {label}..."));
                     spawn_backup_action(app.udid.clone(), svc_tx.clone());
@@ -3027,6 +3050,59 @@ fn handle_service_pane_key(
                     rel.version, rel.buildid
                 ));
                 spawn_ipsw_download(rel.url, cancel, svc_tx.clone());
+            }
+            true
+        }
+        KeyCode::Char('y') if app.sidebar_idx == 5 => {
+            if let Some(rel) = app
+                .service_mgr
+                .firmware_releases
+                .get(app.service_mgr.firmware_idx)
+            {
+                match copy_text_to_clipboard(&rel.url) {
+                    Ok(backend) => {
+                        let msg = format!(
+                            "Copied iOS {} IPSW URL to clipboard ({backend}): {}",
+                            rel.version, rel.url
+                        );
+                        log::info("firmware", &msg);
+                        app.status = msg;
+                    }
+                    Err(e) => {
+                        let msg = format!("Copy URL failed ({e}) — URL: {}", rel.url);
+                        log::warn("firmware", &msg);
+                        app.status = msg;
+                    }
+                }
+            } else {
+                app.status = "No IPSW release selected.".into();
+            }
+            true
+        }
+        KeyCode::Char('A') if app.sidebar_idx == 5 => {
+            if let Some(rel) = app
+                .service_mgr
+                .firmware_releases
+                .get(app.service_mgr.firmware_idx)
+                .cloned()
+            {
+                if let Some(local_ipsw) = local_ipsw_path_for_url(&rel.url) {
+                    app.service_mgr.danger_modal = Some(ServiceDangerModal {
+                        kind: ServiceDangerKind::MultiIpswFlash {
+                            ipsw_path: local_ipsw,
+                            erase: false,
+                            version: rel.version.clone(),
+                        },
+                        required_word: "MULTI",
+                        typed: String::new(),
+                        warning: format!(
+                            "Parallel multi-device iOS {} update across ALL connected USB devices! Type MULTI to confirm.",
+                            rel.version
+                        ),
+                    });
+                } else {
+                    app.status = "Download the selected IPSW file first (Enter / d)!".into();
+                }
             }
             true
         }
@@ -3100,6 +3176,58 @@ fn handle_service_pane_key(
                 if next { "ON" } else { "OFF" }
             ));
             spawn_wifi_sync_toggle(app.udid.clone(), next, svc_tx.clone());
+            true
+        }
+        KeyCode::Char('f') if app.sidebar_idx == 0 => {
+            app.service_mgr.busy_msg = Some("Loading full lockdown info, date & profiles...".into());
+            spawn_full_info_date_profiles_action(app.udid.clone(), svc_tx.clone());
+            true
+        }
+        KeyCode::Char('x') if app.sidebar_idx == 0 => {
+            app.service_mgr.busy_msg = Some("Exporting pairing file (RPPairing / Lockdown)...".into());
+            spawn_pairing_export_action(app.udid.clone(), true, svc_tx.clone());
+            true
+        }
+        KeyCode::Char('P') if app.sidebar_idx == 0 => {
+            app.service_mgr.text_prompt =
+                Some((ServiceTextPromptKind::PairingPushBundle, String::new()));
+            true
+        }
+        KeyCode::Char('R') if app.sidebar_idx == 0 => {
+            app.service_mgr.danger_modal = Some(ServiceDangerModal {
+                kind: ServiceDangerKind::Power(litunes_service::PowerAction::Restart),
+                required_word: "",
+                typed: String::new(),
+                warning: "Restart the connected iPhone now?".into(),
+            });
+            true
+        }
+        KeyCode::Char('S') if app.sidebar_idx == 0 => {
+            app.service_mgr.danger_modal = Some(ServiceDangerModal {
+                kind: ServiceDangerKind::Power(litunes_service::PowerAction::Shutdown),
+                required_word: "SHUTDOWN",
+                typed: String::new(),
+                warning: "Shut down (power off) the connected iPhone?".into(),
+            });
+            true
+        }
+        KeyCode::Char('B') if app.sidebar_idx == 0 => {
+            app.service_mgr.danger_modal = Some(ServiceDangerModal {
+                kind: ServiceDangerKind::Power(litunes_service::PowerAction::EnterRecovery),
+                required_word: "RECOVERY",
+                typed: String::new(),
+                warning: "Put the connected iPhone into Recovery Mode?".into(),
+            });
+            true
+        }
+        KeyCode::Char('D') => {
+            app.service_mgr.busy_msg = Some("Running environment doctor...".into());
+            spawn_doctor_and_report_action(false, svc_tx.clone());
+            true
+        }
+        KeyCode::Char('G') => {
+            app.service_mgr.busy_msg = Some("Saving redacted diagnostic report...".into());
+            spawn_doctor_and_report_action(true, svc_tx.clone());
             true
         }
         KeyCode::Char('d') if app.sidebar_idx == 0 => {
@@ -3949,7 +4077,7 @@ fn handle_apps_pane_key(
             true
         }
         KeyCode::Char('a') if app.sidebar_idx == 2 => {
-            app.apps_mgr.busy_msg = Some("Checking ipatool auth...".into());
+            app.apps_mgr.busy_msg = Some("Checking App Store auth...".into());
             spawn_store_auth_info(apps_tx.clone());
             true
         }

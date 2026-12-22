@@ -142,11 +142,11 @@ pub async fn add_books(
 pub fn is_convertible_book_extension(ext: &str) -> bool {
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "mobi" | "azw" | "azw3" | "fb2" | "cbz" | "txt"
+        "mobi" | "prc" | "azw" | "azw3" | "fb2" | "cbz" | "txt"
     )
 }
 
-/// Convert a DRM-free MOBI/AZW/AZW3/FB2/CBZ/TXT file into a temporary EPUB file for Apple Books.
+/// Convert a DRM-free MOBI/PRC/AZW/AZW3/FB2/CBZ/TXT file into a temporary EPUB file for Apple Books.
 fn convert_book_to_epub(input_path: &Path, output_epub: &Path) -> Result<()> {
     use ebook::formats::{EpubHandler, operator_for};
     use ebook::traits::EbookWriter;
@@ -156,7 +156,9 @@ fn convert_book_to_epub(input_path: &Path, output_epub: &Path) -> Result<()> {
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
-    let mut reader = operator_for(&ext)
+    // DRM-free Mobipocket `.prc` files share the PalmDB/MOBI container format.
+    let op_ext = if ext == "prc" { "mobi" } else { ext.as_str() };
+    let mut reader = operator_for(op_ext)
         .map_err(|e| anyhow::anyhow!("unsupported ebook format '{ext}': {e}"))?;
     reader
         .read_from_file(input_path)
@@ -279,7 +281,7 @@ pub async fn add_books_with_overrides(
                 (entry, PendingAsset::Epub(parsed))
             }
             None => bail!(
-                "unsupported book extension '{}' for {} (supported: epub, pdf, mobi, azw, azw3, fb2, cbz, txt)",
+                "unsupported book extension '{}' for {} (supported: epub, pdf, mobi, prc, azw, azw3, fb2, cbz, txt)",
                 ext_raw,
                 path.display()
             ),

@@ -488,6 +488,47 @@ impl Backup {
         AesCbcDecryptReader::from(ciphertext, &key)
     }
 
+    /// Encrypt `plaintext` for `entry` using its unwrapped AES-256-CBC file key (PKCS#7 padding).
+    ///
+    /// # Errors
+    /// Returns [`BackupError::NotEncrypted`] if the backup is not encrypted or crypto errors on key unwrap.
+    pub fn encrypt_entry_bytes(&self, entry: &BackupFileEntry, plaintext: &[u8]) -> Result<Vec<u8>> {
+        if !self.is_encrypted() {
+            return Err(BackupError::NotEncrypted);
+        }
+        let key = self.unwrap_key_for_entry(entry)?;
+        crate::backup::crypto::aes_encrypt_cbc_with_padding(plaintext, &key)
+    }
+
+    /// Re-encrypt `Manifest.db` bytes using the backup's `ManifestKey` (AES-256-CBC + PKCS#7 padding).
+    ///
+    /// # Errors
+    /// Returns [`BackupError::NotEncrypted`] if the backup is not encrypted or crypto errors on key unwrap.
+    pub fn encrypt_manifest_db_bytes(&self, plaintext_db: &[u8]) -> Result<Vec<u8>> {
+        if !self.is_encrypted() {
+            return Err(BackupError::NotEncrypted);
+        }
+        let manifest_key_bytes = self
+            .manifest
+            .manifest_data
+            .manifest_key
+            .as_ref()
+            .ok_or_else(|| {
+                BackupError::Crypto(
+                    "ManifestKey data not found in Manifest.plist for encrypted Manifest.db"
+                        .to_string(),
+                )
+            })?;
+        let manifest_file_key =
+            self::models::file::FileKeyPair::new(manifest_key_bytes)?;
+        let class_key_entry = self
+            .manifest
+            .get_class_key(manifest_file_key.protection_class_id)?;
+        let key = aes_kw_unwrap(&class_key_entry.key, &manifest_file_key.file_key)
+            .map_err(|_| BackupError::KeyUnwrapFailed(manifest_file_key.protection_class_id))?;
+        crate::backup::crypto::aes_encrypt_cbc_with_padding(plaintext_db, &key)
+    }
+
     /// Unwrap the encryption key for a specific file entry.
     ///
     /// # Arguments

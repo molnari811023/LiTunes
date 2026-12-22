@@ -1,15 +1,15 @@
 ---
 title: "LiTunes Manual"
-subtitle: "CLI reference and practical examples for litunes 0.1.0"
+subtitle: "CLI reference and practical examples for litunes 0.3.1"
 author: "LiTunes Project"
-date: "2026-12-12"
+date: "2026-12-22"
 lang: en
 ---
 
 # LiTunes Manual
 
-**Version covered:** `litunes 0.1.0` (CLI), package `0.1.0-3`  
-**Platform:** Linux (primary), Windows (experimental)  
+**Version covered:** `litunes 0.3.1` (CLI)  
+**Platform:** Linux (official), Windows (unsupported / community)  
 **Audience:** users of the `litunes` command line tool
 
 LiTunes is an independent open-source iOS device manager written in Rust. It talks to
@@ -57,31 +57,32 @@ Examples use `$` for the prompt and `/path/to/...` for placeholders.
   - **Firmware restore:** built-in pure-Rust `idevice::services::restore` (no external `idevicerestore` binary needed)
   - **App Store:** built-in `ipatool-core` (no external `ipatool` binary needed)
   - **iCloud & Maps:** built-in `icloud-rs` + pure-Rust `image` crate (no Python, no `pyicloud`, no `imagemagick`)
-- System packages / optional helpers:
+- Runtime packages (all installed automatically by `litunes-bin` from the AUR):
+  - `icloud-rs-bin` (AUR) — standalone native Rust iCloud CLI (used by `litunes icloud run` passthrough)
   - `fuse3` — kernel FUSE support for built-in `media mount`
-  - `ffmpeg` (`ffmpeg` / `ffprobe` / `ffplay`) — audio/video conversion, artwork, media tags, and AirPlay video playback
+  - `ffmpeg` (`ffmpeg` / `ffprobe` / `ffplay`) — audio/video conversion, artwork, media tags, and AirPlay `ffplay` fallback
   - `xdg-utils` — open files on PC with default desktop applications
-  - `usbmuxd` — optional shared Linux USB daemon (start with `sudo systemctl start usbmuxd.service`; it is socket/udev-activated and has no `[Install]` section)
-  - `gphoto2` — optional Camera Roll (`/DCIM`) PTP deletion
-  - `avahi` — optional system mDNS advertisement for AirPlay (pure-Rust `mdns-sd` fallback is built-in)
-  - `gstreamer` (`gst-launch-1.0` + `gst-libav` / `gst-plugins-good`) — default AirPlay Screen Mirroring player (`ffplay` fallback also supported)
+  - `usbmuxd` — shared Linux USB daemon (start with `sudo systemctl start usbmuxd.service`; it is socket/udev-activated and has no `[Install]` section; if inactive, built-in `rusbmux` takes over)
+  - `gstreamer`, `gst-libav`, `gst-plugins-base`, `gst-plugins-good`, `gst-plugins-bad-libs` — default AirPlay Screen Mirroring player (`gst-launch-1.0`, `h264parse` lives in `gst-plugins-bad-libs`)
+  - `avahi` — system mDNS advertisement for AirPlay (pure-Rust `mdns-sd` fallback is built-in)
+  - `gphoto2` — Camera Roll (`/DCIM`) PTP deletion
 
 On Arch Linux:
 
 ```bash
-sudo pacman -S --needed fuse3 ffmpeg xdg-utils usbmuxd
+yay -S litunes-bin    # pulls icloud-rs-bin and all runtime packages automatically
 sudo systemctl start usbmuxd.service   # optional; built-in rusbmux works daemonless too
 ```
 
 ### Install LiTunes
 
-Install from `molnar-repo` (`sudo pacman -S litunes`), a release package (`sudo pacman -U litunes-<version>-x86_64.pkg.tar.zst`), or build from source (`cargo build --workspace --release` or `makepkg -Csi`). No Python packages or AUR helpers are required.
+Install from the AUR (`yay -S litunes-bin` / `paru -S litunes-bin`), a GitHub release tarball, or build locally from source (`cargo build --workspace --release` or `makepkg -Csi`). Zero Python packages are required.
 
 ### Verify the installation
 
 ```bash
 $ litunes --version
-litunes 0.1.0
+litunes 0.3.1
 
 $ litunes --help
 ```
@@ -119,19 +120,23 @@ Log out and back in, then reconnect the device.
 ### Command structure
 
 ```text
-litunes [GLOBAL OPTIONS] <MODULE> <COMMAND> [OPTIONS] [ARGUMENTS]
+litunes [GLOBAL OPTIONS] <COMMAND> [SUBCOMMAND] [OPTIONS] [ARGUMENTS]
 ```
 
-Modules:
+Top-level commands & modules:
 
-| Module | Purpose |
+| Command / Module | Purpose |
 |---|---|
 | `ui` | Navigation layout (the same tree as the TUI) |
 | `device` | Discovery and device overview |
 | `media` | Music, audiobooks, books, movies, podcasts, ringtones, photos, app documents |
 | `service` | Diagnostics, battery, backup, firmware, pairing, AirPlay |
-| `apps` | Installed apps, `.ipa` install, App Store via `ipatool` |
+| `apps` | Installed apps, `.ipa` install, built-in App Store (`ipatool-core`) |
 | `icloud` | iCloud account, Drive, Photos, Contacts/Calendar/Reminders, Find My |
+| `doctor` | Anonymized environment, dependency & Wi-Fi diagnostics (works without a device) |
+| `logs` | Inspect rotated persistent session logs (`~/.local/share/litunes/logs/`) |
+| `report` | Generate a privacy-redacted diagnostic bundle for GitHub issues |
+| `completions` | Generate shell completion scripts (`bash`, `zsh`, `fish`, `elvish`, `powershell`) |
 
 ### Global options
 
@@ -142,10 +147,11 @@ Modules:
 | `-h`, `--help` | Help for the current command. |
 | `-V`, `--version` | Print the version. |
 
-`--json` works both before and after the module name:
+`--json` is a global flag and works in any position (before the module, between module and subcommand, or at the end):
 
 ```bash
 $ litunes --json device list
+$ litunes device --json list
 $ litunes device list --json
 ```
 
@@ -173,7 +179,7 @@ $ litunes --device <UDID> device info
 
 | Placeholder | Meaning |
 |---|---|
-| `<UDID>` | Device identifier, e.g. `<UDID>` |
+| `<UDID>` | Device identifier, e.g. `00008130-001679E9340A001C` |
 | `<PID>` | Media item ID shown by `media list` (music/audiobook/movie/podcast/ringtone) |
 | `<UUID>` | Book/photo identifier shown by `media list book` or `media list photo` |
 | `<BUNDLE_ID>` | App identifier, e.g. `org.videolan.vlc-ios` |
@@ -456,7 +462,9 @@ $ litunes media mount --unmount
 ```
 
 The mount organizes media into `Music`, `Audiobooks`, `Podcasts`, `Movies`,
-`Ringtones`, `Books`, `Camera`, `SyncedPhotos` and `VoiceMemos`.
+`Ringtones`, `Books`, `Camera`, and `SyncedPhotos` (Voice Memos are backup-only
+on iOS 26+ via `litunes service backup-extract -c voicememos` and are
+intentionally not mounted).
 To export a copy with embedded cover art instead of mounting:
 
 ```bash
@@ -610,9 +618,10 @@ $ litunes service backup ~/iphone-backup --only sms,contacts,calls,notes
 # Inspect a backup
 $ litunes service backup-info ~/iphone-backup/<UDID>
 
-# Encrypted backups (password is set/used here)
-$ litunes service backup-encryption on "my-password" --yes
-$ litunes service backup-encryption off "my-password" --yes
+# Encrypted backups (pass password via --password-stdin or LITUNES_BACKUP_PASSWORD)
+$ printf '%s\n' "my-password" | litunes service backup-encryption on --password-stdin --yes
+$ printf '%s\n' "my-password" | litunes service backup-encryption off --password-stdin --yes
+$ LITUNES_BACKUP_PASSWORD="my-password" litunes service backup-encryption on --backup-dir ~/iphone-backup --yes
 ```
 
 `--only` supported categories: `sms` (`messages`/`imessage`), `contacts`
@@ -632,10 +641,11 @@ $ printf '%s\n' "my-password" | litunes service backup-extract ~/iphone-backup/<
 
 Available categories: `all`, `messages`, `contacts`, `contacts-images`,
 `calls`, `voicememos`, `notes`, `whatsapp`, `safari-bookmarks`, `safari-history`,
-`safari-tabs`, `calendar`, `health`, `journal`, `books-annotations`,
-`preview-documents`.
+`safari-tabs`, `calendar`, `health`, `journal`, `podcasts`, `books-annotations`,
+`preview-documents`. You can also extract arbitrary files/domains with
+`--file <substring>`, `--domain <name>`, `--relative`, and `--workers <N>`.
 
-Then export readable files (VCF/CSV/JSON/TXT/ICS/HTML/MD/PDF/PNG):
+Then export readable files (VCF/CSV/JSON/TXT/ICS/HTML/MD/OPML/PDF/PNG):
 
 ```bash
 $ litunes service backup-export ./extracted ./readable
@@ -644,7 +654,32 @@ $ litunes service backup-export ./extracted ./messages -k messages
 $ litunes service backup-export ./extracted ./calls -k calls
 $ litunes service backup-export ./extracted ./notes -k notes
 $ litunes service backup-export ./extracted ./journal -k journal
+$ litunes service backup-export ./extracted ./podcasts -k podcasts
 $ litunes service backup-export ./extracted ./preview -k preview-documents
+
+# Compare two Manifest.db snapshots, search across exports, or build a Person timeline
+$ litunes service backup-diff ~/iphone-backup-old/<UDID> ~/iphone-backup-new/<UDID>
+$ litunes service backup-search ./readable "invoice"
+$ litunes service backup-people ./readable
+$ litunes service backup-person ./readable "Alice" ./alice-timeline
+
+# Hardlink-safe backup history snapshot & systemd --user scheduled backup units
+$ litunes service backup-snapshot --source ~/iphone-backup/<UDID> --history-dir ~/iphone-history
+$ litunes service backup-schedule --backup-dir ~/iphone-backup --history-dir ~/iphone-history --on-calendar daily --write
+
+# Search Manifest.db with SQLite LIKE / list largest files, or replace/delete a file inside a plain or encrypted backup
+$ litunes service backup-files ~/iphone-backup/<UDID> --largest --limit 20
+$ litunes service backup-files ~/iphone-backup/<UDID> --domain "CameraRoll%" --path "%.mov" --largest
+$ litunes service backup-replace ~/iphone-backup/<UDID> "HomeDomain:Library/Preferences/example.plist" ./patched.plist --yes
+$ litunes service backup-delete ~/iphone-backup/<UDID> "HomeDomain:Library/Caches/junk.bin" --yes
+
+# Pairing file manager (Lockdown or --remote iOS 17.4+ RPPairing)
+$ litunes service pairing-export ./pairingFile.plist --remote
+$ litunes service pairing-apps
+$ litunes service pairing-push com.SideStore.SideStore --remote
+
+# Shell completions (bash / zsh / fish / elvish / powershell)
+$ litunes completions bash > ~/.local/share/bash-completion/completions/litunes
 ```
 
 > Remember the encryption password. Without it an encrypted backup cannot be
@@ -668,6 +703,9 @@ $ litunes service firmware-apply ~/ipsw/iPhone16,2_27.2.1.ipsw --yes
 
 # Clean restore (erases data) — requires confirmation
 $ litunes service firmware-apply ~/ipsw/iPhone16,2_27.2.1.ipsw --restore --yes
+
+# Parallel multi-device flash across all connected USB iOS devices
+$ litunes service firmware-apply ~/ipsw/iPhone16,2_27.2.1.ipsw --all --yes
 ```
 
 ### Power actions
@@ -731,7 +769,7 @@ $ litunes apps install ./MyApp.ipa --upgrade
 $ litunes apps uninstall com.example.app --yes
 ```
 
-### App Store via `ipatool`
+### App Store (built-in `ipatool-core`)
 
 ```bash
 # Search (country defaults to us)
@@ -840,8 +878,25 @@ helper. Prefer the dedicated commands when they exist.
 
 ## Scripting with JSON output
 
-All JSON responses share the envelope `{ "schema", "ok", "data" }`.
-Errors set `"ok": false`; the process exit status is non-zero.
+Most JSON responses share the envelope `{ "schema", "ok", "data" }`.
+Runtime errors set `"ok": false` with exit status `1`.
+
+### Contract notes & exceptions
+
+- **Exceptions that remain plain text even with `--json`:** `--help`, `--version`, `completions <shell>`, and CLI argument-parsing errors (exit `2`, written to `stderr`).
+- **Read-back verification (`media verify`, `media add`):** exits with status **`3`** when an item is missing/mismatched while keeping `"ok": true` in the envelope (inspect `.data.all_ok`).
+- **Streaming `service lockwatch --json`:** emits newline-delimited JSON (NDJSON) events directly on stdout.
+- **`media qr-import --json`:** starts the HTTP server and waits unless `--no-wait` is also passed.
+- **Error codes (`error.code`):** `device_not_found`, `pairing_required`, `device_locked`, `not_found`, `permission_denied`, `confirmation_required`, `command_failed`.
+
+### Diagnostics, logs & reports (`--json`)
+
+```bash
+$ litunes --json doctor
+$ litunes --json logs --list
+$ litunes --json logs --tail 50
+$ litunes --json report --note "Wi-Fi sync check" --logs 3 --stdout
+```
 
 ### Discover the connected device
 
@@ -903,16 +958,13 @@ When `--json` is set and a command fails, `litunes` exits with status `1` and wr
 
 | Variable | Purpose |
 |---|---|
-| `LITUNES_SCRIPTS_DIR` | Directory containing the bundled Python helper scripts |
-| `LITUNES_ICLOUD_PY` | Explicit path to `litunes_icloud.py` |
 | `ICLOUD_SESSION_DIR` | Shared iCloud session/cookie directory (default `~/.local/share/icloud-rs/sessions`) |
 | `LITUNES_BACKUP_PASSWORD` | Backup encryption/decryption password (alternative to `--password-stdin`) |
 | `LITUNES_STORE_PASSWORD` | App Store login password (alternative to `--password-stdin`) |
-| `LITUNES_CMD_TIMEOUT_SECS` | Override subprocess / streaming inactivity timeout in seconds |
+| `LITUNES_WIFI_HOST` | Explicit IP/hostname override for direct Wi-Fi TCP `62078` connections |
+| `LITUNES_OPEN_DIR` | Override the temporary `tmpfs` open-cache directory used when opening files on PC |
 
-The scripts are searched next to the executable (`share/litunes/scripts`),
-in the repository `scripts/` folder, and in the current directory. Setting the
-variables above is useful for custom installations.
+> Note: `media` write/sync commands (`init`, `add`, `remove`, `metadata`, `artwork`, `clear`, `smart-send`, `playlist create/update/delete`) also accept `--host-name <NAME>` (default `litunes`), and `apps store-auth-login` accepts `--password-stdin` for non-interactive scripting. `icloud` subcommands accept `--apple-id <EMAIL>` to override the saved account.
 
 ---
 
@@ -928,14 +980,22 @@ $ litunes-tui
 
 | Key | Action |
 |---|---|
-| `Tab` / `1`–`5` | Switch sections: Home, Media, Service, Apps, iCloud |
+| `Tab` / `0`–`4` | Switch sections: `0` Home, `1` Media, `2` Service, `3` Apps, `4` iCloud |
 | `F2` | Switch between connected devices |
+| `F12` / `Ctrl+L` / `` ` `` | Toggle full-screen wrapped log viewer (`f` follow, `l` level filter, `y` copy, `c` clear) |
+| `Ctrl+Y` | Copy entire session log to clipboard |
 | `q` / `Esc` / `F10` | Close modal or quit |
 
 ### Media keys
 
 | Key | Scope | Action |
 |---|---|---|
+| `v` / `[` / `]` | Media | Switch Local ↔ Phone pane / Sidebar ↔ Content focus |
+| `Space` / `a` | Local / Phone | Toggle selection / select all |
+| `s` | Local pane | Start Smart Send for selected files/folders |
+| `o` / `d` / `x` (`Delete`) | Phone pane | Open on PC / Download to `~/Documents/iPhone_*` / Batch delete |
+| `e` / `c` | Phone pane | Edit metadata tags (`e`) / replace cover artwork (`c`) |
+| `V` / `C` / `I` | Media | Read-back verify (`V`) / clear category (`C`) / first-sync library init (`I`) |
 | `i` | Local pane | Camera Roll QR import server + QR code |
 | `Shift+P` | Music | Add selected tracks/albums/artists to a playlist |
 | `n` / `e` / `x` | Playlists | Create / rename / delete a playlist |
@@ -945,9 +1005,18 @@ $ litunes-tui
 
 | Key | Scope | Action |
 |---|---|---|
-| `e` / `E` | Backup | Enable / disable encrypted backups |
-| `s` / `p` | AirPlay | Start/stop mirroring / toggle `gstreamer` vs `ffplay` |
-| `L` / `O` | Apps / iCloud | Sign in (App Store SAP + 2FA / iCloud HSA2 push & SMS 2FA) or sign out |
+| `p` / `u` / `w` / `d` | Service (Device Info) | Pair / Unpair / Toggle Wi-Fi Sync / Reveal Developer Mode |
+| `f` / `x` / `P` | Service (Device Info) | Full Lockdown info+date+profiles (`f`) / export pairing file (`x`) / pairing apps & push (`P`) |
+| `R` / `S` / `B` | Service (Device Info) | Restart (`R`), Shutdown (`S`), or Enter Recovery (`B`) with confirmation |
+| `D` / `G` | Service | Run environment Doctor (`D`) / save redacted diagnostic Report (`G`) |
+| `p` / `e` / `E` / `m` | Service (Backup) | Set backup password / enable or disable encrypted backups / quick backup |
+| `f` (`/`) / `d` / `y` / `u` / `e` / `A` | Service (Firmware) | Search model / download IPSW / copy download URL (`y`) / Update, Erase restore, or Multi-Device parallel flash (`A`) |
+| `s` / `p` | Service (AirPlay) | Start/stop mirroring / toggle `gstreamer` vs `ffplay` (`s` runs AFC Speed Test on other Service tabs) |
+| `/` (`s`) / `a` / `d` / `i` | Apps (Store) | Search App Store / check auth / download / download+install `.ipa` |
+| `f` / `x` (`Delete`) / `Enter` | Apps (Installed / Local) | Filter apps / uninstall / install local `.ipa` |
+| `v` / `u` (`s`) / `d` / `x` | iCloud (Drive / Photos) | Switch Local ↔ iCloud / upload / download / delete to Trash |
+| `p` | iCloud (Find My) | Play Find My sound on selected device |
+| `L` / `O` (or `l` / `o`) | Apps / iCloud | Sign in (App Store SAP + 2FA / iCloud HSA2 push & SMS 2FA) or sign out |
 
 The TUI is intentionally English-only. The CLI and TUI call the same backend
 crates, so behavior and supported formats are identical.
@@ -971,10 +1040,10 @@ Pass `--device <UDID>` explicitly. Fetch IDs with `litunes device list --json`.
 
 ### Upload fails or the category rejects a file
 
-- Books: only `.epub` and `.pdf`.
-- Synced Photos: `.jpg`, `.jpeg`, `.png`.
-- Audiobooks: `.mp3` is converted with `ffmpeg`; install `ffmpeg`.
-- Movies: `.mp4`, `.m4v`.
+- Books: `.epub`, `.pdf` (DRM-free `.mobi`, `.prc`, `.azw`, `.azw3`, `.fb2`, `.cbz`, `.txt` are auto-converted to `.epub` in pure Rust).
+- Synced Photos: `.jpg`, `.jpeg`, `.png` (`.webp`, `.bmp`, `.gif`, `.tiff` are auto-converted to JPEG in pure Rust).
+- Audiobooks: `.m4b` (`.mp3` is auto-converted with `ffmpeg`).
+- Movies: `.mp4`, `.m4v` (`.mkv`, `.mov`, `.avi`, `.webm` are auto-transcoded for Apple TV with `ffmpeg`).
 - Ringtones: `.m4r` is preferred; other audio is converted.
 - App documents: any file the target app can open.
 
@@ -1033,9 +1102,10 @@ Recovery mode. Never disconnect during a restore.
 | `litunes device list` | List USB/Wi-Fi devices |
 | `litunes device info` | Device overview |
 | `litunes doctor` | Anonymized environment, dependency & Wi-Fi diagnostics (no device needed) |
-| `litunes logs [--list\|--path\|--tail N]` | Inspect rotated persistent session logs (`~/.local/share/litunes/logs/`) |
-| `litunes report [--note TEXT] [--stdout\|--out PATH]` | Generate a privacy-redacted diagnostic bundle for GitHub issues |
-| `litunes --help` | List all modules |
+| `litunes logs [--path] [--tail N] [--list]` | Inspect rotated persistent session logs (precedence: `--path` > `--tail` > `--list`) |
+| `litunes report [--note TEXT] [--logs N] [--stdout] [--out PATH]` | Generate a privacy-redacted diagnostic bundle (default `--logs 3`; `--stdout` takes precedence over `--out`) |
+| `litunes completions <bash\|zsh\|fish\|elvish\|powershell>` | Generate shell completion script |
+| `litunes --version` / `litunes --help` | Print version / list all commands |
 
 ### Media
 
@@ -1083,22 +1153,35 @@ Recovery mode. Never disconnect during a restore.
 | `litunes service pair` / `pair-check` / `unpair` | Pairing |
 | `litunes service network` | Wi-Fi device discovery |
 | `litunes service wifi-sync [--enable true/false]` | Wi-Fi Sync toggle |
-| `litunes service backup <dir> [--full]` | Backup |
+| `litunes service backup <dir> [--full] [--only <cats>]` | Incremental / full / selective streaming backup |
 | `litunes service backup-info <dir>` | Inspect backup |
-| `litunes service backup-encryption on/off [--password-stdin] --yes` | Backup encryption |
-| `litunes service backup-extract <backup> <out> [-c cat] [--password-stdin]` | Extract databases |
-| `litunes service backup-export <extracted> <out> [-k kind]` | Readable export (default `all`) |
+| `litunes service backup-encryption on/off [--backup-dir <dir>] [--password-stdin] --yes` | Backup encryption |
+| `litunes service backup-extract <backup> <out> [-c cat] [--file ...] [--domain ...] [--relative] [--workers N] [--password-stdin]` | Extract databases/files |
+| `litunes service backup-export <extracted> <out> [-k kind]` | Readable export (default `all`, 15 categories) |
 | `litunes service firmware-list [--product <id>] [--signed]` | IPSW catalog |
 | `litunes service firmware-status` | Normal/Recovery/DFU |
 | `litunes service firmware-download <ver> <dir>` | Download IPSW |
-| `litunes service firmware-apply <ipsw> [--restore] --yes` | Update/restore |
+| `litunes service firmware-apply <ipsw> [--restore] [--all] --yes` | Update/restore (single or parallel multi-device) |
 | `litunes service power <action> --yes` | Restart/shutdown/sleep/recovery |
 | `litunes service reveal-devmode` | Show Developer Mode toggle |
 | `litunes service set-location <lat> <lon>` | Simulate GPS |
 | `litunes service jailbreak-check` | 2-step jailbreak check |
 | `litunes service profiles` | Provisioning profiles |
 | `litunes service udev-rule` | Print Linux udev rules |
-| `litunes service airplay` | AirPlay receiver |
+| `litunes service airplay` | AirPlay receiver (GStreamer default, `ffplay` fallback) |
+| `litunes service backup-diff <old> <new>` | Compare two `Manifest.db` backup snapshots |
+| `litunes service backup-search <export_dir> <query>` | Search across all exported backup categories |
+| `litunes service backup-people <export_dir>` | List merged People across SMS, WhatsApp, and Calls |
+| `litunes service backup-person <export_dir> <person> <out>` | Export one person's chronological timeline (HTML/CSV/JSON) |
+| `litunes service backup-snapshot --source <dir> --history-dir <dir> [--label <name>]` | Create a hardlink-safe point-in-time backup snapshot |
+| `litunes service backup-schedule --backup-dir <dir> [--history-dir <dir>] [--on-calendar <spec>] [--only <cats>] [--write]` | Generate/install `systemd --user` scheduled backup units |
+| `litunes service backup-files <backup> [--domain <like>] [--path <like>] [--largest] [--limit 50] [--password-stdin]` | SQLite `LIKE` search & largest-files view in `Manifest.db` |
+| `litunes service backup-replace <backup> <target> <new_file> [--password-stdin] --yes` | Replace a file in a plain/encrypted backup (re-encrypts payload & `Manifest.db`) |
+| `litunes service backup-delete <backup> <target> [--password-stdin] --yes` | Delete a file from a plain/encrypted backup & re-encrypt `Manifest.db` |
+| `litunes service backup-verify <backup> [--no-sha1] [--max-issues 50] [--password-stdin]` | Verify backup integrity (missing blobs, orphan files, SHA-1 digests) |
+| `litunes service pairing-export <file> [--remote]` | Export Lockdown or iOS 17.4+ `RPPairing` file (`0600` atomic) |
+| `litunes service pairing-apps` | List installed apps with known pairing-file paths |
+| `litunes service pairing-push <bundle_id> [--path <rel>] [--remote]` | Push pairing file into app `/Documents` via HouseArrest |
 
 ### Apps
 
@@ -1107,10 +1190,10 @@ Recovery mode. Never disconnect during a restore.
 | `litunes apps list [--type ...]` | Installed apps |
 | `litunes apps install <ipa> [--upgrade]` | Install/upgrade `.ipa` |
 | `litunes apps uninstall <id> --yes` | Uninstall app |
-| `litunes apps store-search <term>` | App Store search |
-| `litunes apps store-auth-info/login/revoke` | `ipatool` auth |
-| `litunes apps store-download <id> -o <ipa> [--install]` | Download/install |
-| `litunes apps store-purchases` | Owned apps |
+| `litunes apps store-search <term> [--country us] [--limit 15]` | App Store search |
+| `litunes apps store-auth-info` / `store-auth-login [--password-stdin]` / `store-auth-revoke` | Built-in App Store (`ipatool-core`) auth |
+| `litunes apps store-download <id> -o <ipa> [--purchase] [--install]` | Download/install via `ipatool-core` |
+| `litunes apps store-purchases [--limit 50] [--page 1]` | Owned apps |
 
 ### iCloud
 
@@ -1157,6 +1240,6 @@ Recommended habits:
 
 ---
 
-*LiTunes is licensed under GPL-3.0-or-later. This manual was written for
-LiTunes 0.1.0; commands and output formats may change in later versions.
+*LiTunes is licensed under GPL-3.0-or-later. This manual was updated for
+LiTunes 0.3.1; commands and output formats may change in later versions.
 Always check `litunes <module> <command> --help` for the installed version.*

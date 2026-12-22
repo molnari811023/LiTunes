@@ -12,15 +12,20 @@ use litunes_icloud::{
 };
 use litunes_service::{
     AirPlayConfig, AirPlayEvent, AirPlayHandle, AirPlayPlayer, CableInfo, GallerySummary,
-    IpswRelease, JailbreakStatus, PairCheckReport, SpeedtestReport, TestAllReport, afc_speedtest,
-    backup_encryption, capture_syslog, check_jailbreak, crashlogs,
-    download_ipsw_url_cancellable, erase_device_factory_reset, export_backup_data, extract_backup, firmware_status,
-    get_wifi_connections, inspect_backup_dir, list_ipsw_firmwares, pair_check, pair_device,
-    parse_backup_categories, preview_wallpaper,
-    read_cable_info, read_gallery_summary, read_icon_layout, reveal_developer_mode_menu,
-    run_backup_restore_streaming, run_backup_streaming, run_backup_streaming_filtered,
-    run_idevicerestore_streaming, run_test_all,
-    search_ipsw_device_catalog, set_wifi_connections, start_airplay_receiver, udev_rule,
+    IpswRelease, JailbreakStatus, PairCheckReport, PowerAction, SpeedtestReport, TestAllReport,
+    afc_speedtest, backup_encryption, capture_syslog, check_jailbreak, crashlogs,
+    create_backup_snapshot, delete_backup_manifest_file, diff_backup_snapshots,
+    download_ipsw_url_cancellable, erase_device_factory_reset, export_backup_data,
+    export_backup_person, export_pairing_file, extract_backup, firmware_apply_multi,
+    firmware_status, generate_backup_systemd_units, get_wifi_connections, inspect_backup_dir,
+    list_backup_people, list_ipsw_firmwares, list_pairing_target_apps, list_profiles, pair_check,
+    pair_device, parse_backup_categories, power_action, preview_wallpaper,
+    push_pairing_file_to_app, read_cable_info, read_device_date, read_full_lockdown_info,
+    read_gallery_summary, read_icon_layout, replace_backup_manifest_file,
+    reveal_developer_mode_menu, run_backup_restore_streaming, run_backup_streaming,
+    run_backup_streaming_filtered, run_idevicerestore_streaming, run_test_all,
+    search_backup_export, search_backup_manifest_files, search_ipsw_device_catalog,
+    set_wifi_connections, start_airplay_receiver, udev_rule, verify_backup_dir,
 };
 use ratatui::{
     Frame,
@@ -64,11 +69,11 @@ pub enum ServiceAsyncMsg {
     WifiSync(Result<bool, String>),
 }
 
-pub const BACKUP_MENU_ITEMS: [(&str, Option<&str>, Option<&str>); 19] = [
+pub const BACKUP_MENU_ITEMS: [(&str, Option<&str>, Option<&str>); 29] = [
     ("💾 Start Incremental Backup (XDG_DOCUMENTS_DIR/iPhone_Backup)", None, None),
     ("🎯 Selective Streaming Backup (--only sms,contacts,calls,notes...)", None, None),
     ("👤 Contacts (Contacts → VCF + CSV) — Extract + Export", Some("contacts"), Some("contacts")),
-    ("💬 Messages (Messages → JSON + TXT) — Extract + Export", Some("messages"), Some("messages")),
+    ("💬 Messages (Messages + Recovered → JSON + TXT/CSV/HTML) — Extract + Export", Some("messages"), Some("messages")),
     ("📞 Call History (Calls → CSV/JSON) — Extract + Export", Some("calls"), Some("calls")),
     ("📝 Notes (Notes → TXT/JSON) — Extract + Export", Some("notes"), Some("notes")),
     ("🎙️ Voice Memos (Voice Memos → M4A + CSV/JSON/HTML) — Extract + Export", Some("voicememos"), Some("voicememos")),
@@ -79,19 +84,44 @@ pub const BACKUP_MENU_ITEMS: [(&str, Option<&str>, Option<&str>); 19] = [
     ("📅 Calendar (Calendar → ICS + CSV) — Extract + Export", Some("calendar"), Some("calendar")),
     ("❤️ Health (Samples → CSV + Apple Health XML) — Extract + Export", Some("health"), Some("health")),
     ("📔 Journal (Moments → MD + JSON) — Extract + Export", Some("journal"), Some("journal")),
+    ("🎧 Podcasts (Subscriptions → OPML + CSV + JSON) — Extract + Export", Some("podcasts"), Some("podcasts")),
     ("📚 Books Highlights & Notes — Extract + Export", Some("books-annotations"), Some("books-annotations")),
     ("📄 Preview Documents (PDF/PNG/Files) — Extract + Export", Some("preview-documents"), Some("preview-documents")),
     ("📦 All Categories — Full Extract + Export", Some("all"), Some("all")),
+    ("✅ Verify Backup Integrity (Blobs + SHA-1 + Orphans)", None, None),
+    ("📊 Largest Backup Files & LIKE Search (Manifest.db)", None, None),
+    ("✏️ Replace / Delete File in Backup (Plain & Encrypted)", None, None),
+    ("🔍 Search Exported Backup (SMS, WhatsApp, Notes, Contacts, Calls, Safari, Podcasts)", None, None),
+    ("👥 People List (Merged SMS + WhatsApp + Calls)", None, None),
+    ("🧑 Export Person Timeline (HTML / CSV / JSON)", None, None),
+    ("⚖️ Backup Diff (Latest Snapshot vs Live Backup)", None, None),
+    ("📸 Create Hardlink-Safe Snapshot (~/Documents/iPhone_Backup_History)", None, None),
+    ("⏰ Install systemd --user Daily Backup Timer", None, None),
     ("♻️ Restore Backup (Restore → iPhone)", None, None),
     ("⚠️ Factory Reset (Erase All Content & Settings)", None, None),
 ];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceTextPromptKind {
+    BackupSearch,
+    BackupPerson,
+    BackupFilesLike,
+    BackupReplaceOrDelete,
+    PairingPushBundle,
+}
 
 #[derive(Clone, Debug)]
 pub enum ServiceDangerKind {
     RestoreBackup,
     EraseDevice,
     UnpairDevice,
+    Power(PowerAction),
     IpswFlash {
+        ipsw_path: PathBuf,
+        erase: bool,
+        version: String,
+    },
+    MultiIpswFlash {
         ipsw_path: PathBuf,
         erase: bool,
         version: String,
@@ -125,6 +155,7 @@ pub struct ServiceUiState {
     pub backup_password_checked: bool,
     pub backup_password_prompt: Option<String>,
     pub backup_selective_prompt: Option<String>,
+    pub text_prompt: Option<(ServiceTextPromptKind, String)>,
     pub pending_backup_export: Option<(&'static str, &'static str, Option<&'static str>)>,
     pub firmware_model: String,
     pub firmware_status_text: Option<String>,
@@ -165,6 +196,7 @@ impl ServiceUiState {
             backup_password_checked: false,
             backup_password_prompt: None,
             backup_selective_prompt: None,
+            text_prompt: None,
             pending_backup_export: None,
             firmware_model: "iPhone16,2".into(),
             firmware_status_text: None,
@@ -897,6 +929,539 @@ pub fn spawn_ipsw_flash_action(
     });
 }
 
+pub fn spawn_multi_ipsw_flash_action(
+    ipsw_path: PathBuf,
+    erase: bool,
+    tx: mpsc::UnboundedSender<ServiceAsyncMsg>,
+) {
+    tokio::spawn(async move {
+        let res = firmware_apply_multi(&ipsw_path, erase, true)
+            .await
+            .map(|rep| {
+                let mut out = format!(
+                    "Multi-device IPSW flash complete: {}/{} succeeded ({})",
+                    rep.succeeded, rep.total, rep.ipsw
+                );
+                for d in &rep.devices {
+                    out.push_str(&format!(
+                        "\n  - {} [{}]: {}",
+                        d.udid,
+                        if d.ok { "OK" } else { "ERR" },
+                        d.detail.lines().next().unwrap_or("")
+                    ));
+                }
+                out
+            })
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(ServiceAsyncMsg::ActionText(res));
+    });
+}
+
+pub fn spawn_backup_verify_action(
+    udid: Option<String>,
+    password: Option<String>,
+    tx: mpsc::UnboundedSender<ServiceAsyncMsg>,
+) {
+    tokio::spawn(async move {
+        let base = documents_dir().join("iPhone_Backup");
+        let res = match find_backup_source_dir(&base, udid.as_deref()) {
+            None => Err(format!("No backup found in {}", base.display())),
+            Some(dir) => verify_backup_dir(&dir, password.as_deref(), true, 30)
+                .await
+                .map(|r| {
+                    format!(
+                        "Backup Integrity ({}) — {}:\n  Files: {} | Missing: {} | Orphans: {} | SHA-1 checked: {} (mismatches: {}) | State: {}",
+                        r.backup_dir,
+                        if r.ok { "OK" } else { "ISSUES FOUND" },
+                        r.total_manifest_files,
+                        r.missing_blobs_count,
+                        r.orphan_blobs_count,
+                        r.digest_checked_count,
+                        r.digest_mismatch_count,
+                        r.snapshot_state.as_deref().unwrap_or("-")
+                    )
+                })
+                .map_err(|e| format!("{e:#}")),
+        };
+        let _ = tx.send(ServiceAsyncMsg::ActionText(res));
+    });
+}
+
+pub fn spawn_backup_files_search_action(
+    udid: Option<String>,
+    password: Option<String>,
+    spec: String,
+    tx: mpsc::UnboundedSender<ServiceAsyncMsg>,
+) {
+    tokio::spawn(async move {
+        let base = documents_dir().join("iPhone_Backup");
+        let res = match find_backup_source_dir(&base, udid.as_deref()) {
+            None => Err(format!("No backup found in {}", base.display())),
+            Some(dir) => {
+                let trimmed = spec.trim();
+                let (dom, pat) = if trimmed.is_empty() {
+                    (None, None)
+                } else if let Some((d, p)) = trimmed.split_once(':') {
+                    (
+                        Some(d.trim()).filter(|s| !s.is_empty()),
+                        Some(p.trim()).filter(|s| !s.is_empty()),
+                    )
+                } else {
+                    (None, Some(trimmed))
+                };
+                search_backup_manifest_files(&dir, password.as_deref(), dom, pat, true, 30)
+                    .await
+                    .map(|rep| {
+                        let mut out = format!(
+                            "Backup Files (domain='{}', path='{}') — {} matched ({:.1} MiB total, largest first):",
+                            rep.domain_pattern,
+                            rep.path_pattern,
+                            rep.total_matched,
+                            (rep.total_matched_bytes as f64) / 1_048_576.0
+                        );
+                        for f in &rep.files {
+                            out.push_str(&format!(
+                                "\n  {:>8.2} MiB  [{}]  {}:{}",
+                                (f.size as f64) / 1_048_576.0,
+                                &f.file_id[..f.file_id.len().min(10)],
+                                f.domain,
+                                f.relative_path
+                            ));
+                        }
+                        out
+                    })
+                    .map_err(|e| format!("{e:#}"))
+            }
+        };
+        let _ = tx.send(ServiceAsyncMsg::ActionText(res));
+    });
+}
+
+pub fn spawn_backup_replace_or_delete_action(
+    udid: Option<String>,
+    password: Option<String>,
+    spec: String,
+    tx: mpsc::UnboundedSender<ServiceAsyncMsg>,
+) {
+    tokio::spawn(async move {
+        let base = documents_dir().join("iPhone_Backup");
+        let res = match find_backup_source_dir(&base, udid.as_deref()) {
+            None => Err(format!("No backup found in {}", base.display())),
+            Some(dir) => {
+                let trimmed = spec.trim();
+                if let Some(target) = trimmed.strip_prefix("delete:") {
+                    delete_backup_manifest_file(&dir, password.as_deref(), target.trim(), true)
+                        .await
+                        .map(|r| {
+                            format!(
+                                "Deleted {}:{} (fileID {}, reencrypted={})",
+                                r.domain, r.relative_path, r.file_id, r.manifest_reencrypted
+                            )
+                        })
+                        .map_err(|e| format!("{e:#}"))
+                } else if let Some((target, new_file)) = trimmed.split_once('=') {
+                    replace_backup_manifest_file(
+                        &dir,
+                        password.as_deref(),
+                        target.trim(),
+                        std::path::Path::new(new_file.trim()),
+                        true,
+                    )
+                    .await
+                    .map(|r| {
+                        format!(
+                            "Replaced {}:{} ({} B -> {} B, digest_updated={}, reencrypted={})",
+                            r.domain,
+                            r.relative_path,
+                            r.old_size,
+                            r.new_size,
+                            r.digest_updated,
+                            r.manifest_reencrypted
+                        )
+                    })
+                    .map_err(|e| format!("{e:#}"))
+                } else {
+                    Err("Use '<fileID|domain:path>=/path/to/new_file' to replace, or 'delete:<fileID|domain:path>' to delete.".into())
+                }
+            }
+        };
+        let _ = tx.send(ServiceAsyncMsg::ActionText(res));
+    });
+}
+
+pub fn spawn_backup_search_action(query: String, tx: mpsc::UnboundedSender<ServiceAsyncMsg>) {
+    tokio::spawn(async move {
+        let export_dir = documents_dir().join("iPhone_Backup_Export");
+        let res = search_backup_export(&export_dir, &query, 50)
+            .await
+            .map(|rep| {
+                let mut out = format!(
+                    "Backup Search '{}' in {} — {} hit(s):",
+                    rep.query, rep.export_dir, rep.total_hits
+                );
+                for h in rep.hits.iter().take(25) {
+                    out.push_str(&format!(
+                        "\n  [{}] {} — {}",
+                        h.category, h.source_file, h.snippet
+                    ));
+                }
+                out
+            })
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(ServiceAsyncMsg::ActionText(res));
+    });
+}
+
+pub fn spawn_backup_people_action(tx: mpsc::UnboundedSender<ServiceAsyncMsg>) {
+    tokio::spawn(async move {
+        let export_dir = documents_dir().join("iPhone_Backup_Export");
+        let res = list_backup_people(&export_dir)
+            .await
+            .map(|rep| {
+                let mut out = format!(
+                    "Merged People in {} — {} person(s):",
+                    rep.export_dir, rep.count
+                );
+                for p in rep.people.iter().take(30) {
+                    out.push_str(&format!(
+                        "\n  • {} [{}] — SMS: {}, WA: {}, Calls: {} (total: {})",
+                        p.display_name,
+                        p.key,
+                        p.messages_count,
+                        p.whatsapp_count,
+                        p.calls_count,
+                        p.total_events
+                    ));
+                }
+                out
+            })
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(ServiceAsyncMsg::ActionText(res));
+    });
+}
+
+pub fn spawn_backup_person_export_action(
+    person: String,
+    tx: mpsc::UnboundedSender<ServiceAsyncMsg>,
+) {
+    tokio::spawn(async move {
+        let docs = documents_dir();
+        let export_dir = docs.join("iPhone_Backup_Export");
+        let safe: String = person
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let out_dir = docs.join("iPhone_Backup_People").join(if safe.is_empty() {
+            "person".to_string()
+        } else {
+            safe
+        });
+        let res = export_backup_person(&export_dir, &person, &out_dir)
+            .await
+            .map(|rep| {
+                let names: Vec<&str> = rep.files.iter().map(|f| f.path.as_str()).collect();
+                format!(
+                    "Person timeline exported for '{}' ({} events) → {}\n  Files: {}",
+                    rep.display_name,
+                    rep.event_count,
+                    rep.output_dir,
+                    names.join(", ")
+                )
+            })
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(ServiceAsyncMsg::ActionText(res));
+    });
+}
+
+pub fn spawn_backup_snapshot_action(
+    udid: Option<String>,
+    tx: mpsc::UnboundedSender<ServiceAsyncMsg>,
+) {
+    tokio::spawn(async move {
+        let docs = documents_dir();
+        let live_base = docs.join("iPhone_Backup");
+        let history_dir = docs.join("iPhone_Backup_History");
+        let res = match find_backup_source_dir(&live_base, udid.as_deref()) {
+            None => Err(format!("No backup found in {}", live_base.display())),
+            Some(src) => tokio::task::spawn_blocking(move || {
+                create_backup_snapshot(&src, &history_dir, None)
+            })
+            .await
+            .map_err(|e| format!("snapshot task panicked: {e}"))
+            .and_then(|r| r.map_err(|e| format!("{e:#}")))
+            .map(|rep| {
+                format!(
+                    "Hardlink-safe snapshot created: {}\n  Hardlinked blobs: {} ({:.1} MiB saved) | Copied blobs: {} | Copied metadata: {}",
+                    rep.snapshot_dir,
+                    rep.hardlinked_blobs,
+                    (rep.saved_bytes_via_hardlink as f64) / 1_048_576.0,
+                    rep.copied_blobs,
+                    rep.copied_metadata_files
+                )
+            }),
+        };
+        let _ = tx.send(ServiceAsyncMsg::ActionText(res));
+    });
+}
+
+pub fn spawn_backup_diff_action(
+    udid: Option<String>,
+    password: Option<String>,
+    tx: mpsc::UnboundedSender<ServiceAsyncMsg>,
+) {
+    tokio::spawn(async move {
+        let docs = documents_dir();
+        let live_base = docs.join("iPhone_Backup");
+        let history_dir = docs.join("iPhone_Backup_History");
+        let res = match find_backup_source_dir(&live_base, udid.as_deref()) {
+            None => Err(format!("No live backup found in {}", live_base.display())),
+            Some(newer) => {
+                let mut snaps: Vec<PathBuf> = std::fs::read_dir(&history_dir)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir() && p.join("Manifest.plist").is_file())
+                    .collect();
+                snaps.sort();
+                match snaps.pop() {
+                    None => Err(format!(
+                        "No historical snapshot found in {} — create one first with '📸 Create Hardlink-Safe Snapshot'",
+                        history_dir.display()
+                    )),
+                    Some(older) => diff_backup_snapshots(&older, &newer, password.as_deref(), 40)
+                        .await
+                        .map(|rep| {
+                            format!(
+                                "Backup Diff ({} → {}):\n  Added: {} (+{:.1} MiB) | Modified: {} | Removed: {} (-{:.1} MiB) | Unchanged: {}",
+                                rep.older_dir,
+                                rep.newer_dir,
+                                rep.added_count,
+                                (rep.added_bytes as f64) / 1_048_576.0,
+                                rep.modified_count,
+                                rep.removed_count,
+                                (rep.removed_bytes as f64) / 1_048_576.0,
+                                rep.unchanged_count
+                            )
+                        })
+                        .map_err(|e| format!("{e:#}")),
+                }
+            }
+        };
+        let _ = tx.send(ServiceAsyncMsg::ActionText(res));
+    });
+}
+
+pub fn spawn_backup_schedule_action(tx: mpsc::UnboundedSender<ServiceAsyncMsg>) {
+    tokio::spawn(async move {
+        let docs = documents_dir();
+        let backup_dir = docs.join("iPhone_Backup");
+        let history_dir = docs.join("iPhone_Backup_History");
+        let res = generate_backup_systemd_units(
+            &backup_dir,
+            Some(&history_dir),
+            "daily",
+            None,
+            true,
+        )
+        .map(|rep| {
+            format!(
+                "Installed systemd --user backup units:\n  {}\nEnable with:\n  {}",
+                rep.written_paths.join("\n  "),
+                rep.enable_command
+            )
+        })
+        .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(ServiceAsyncMsg::ActionText(res));
+    });
+}
+
+pub fn spawn_pairing_export_action(
+    udid: Option<String>,
+    remote: bool,
+    tx: mpsc::UnboundedSender<ServiceAsyncMsg>,
+) {
+    tokio::spawn(async move {
+        let dir = documents_dir().join("iPhone_Pairing");
+        let fname = if remote {
+            "pairingFile_RPPairing.plist"
+        } else {
+            "pairingFile_Lockdown.plist"
+        };
+        let out = dir.join(fname);
+        let res = match export_pairing_file(udid.as_deref(), &out, remote).await {
+            Ok(rep) => Ok(format!(
+                "Exported {} pairing file (0600, {} B): {}",
+                rep.kind, rep.bytes, rep.output
+            )),
+            Err(e) if remote => {
+                // Fallback to Lockdown pairing if RemotePairing is unavailable on this transport
+                let fallback = dir.join("pairingFile_Lockdown.plist");
+                export_pairing_file(udid.as_deref(), &fallback, false)
+                    .await
+                    .map(|rep| {
+                        format!(
+                            "RemotePairing unavailable ({e}); exported {} pairing file (0600, {} B): {}",
+                            rep.kind, rep.bytes, rep.output
+                        )
+                    })
+                    .map_err(|e2| format!("{e2:#}"))
+            }
+            Err(e) => Err(format!("{e:#}")),
+        };
+        let _ = tx.send(ServiceAsyncMsg::ActionText(res));
+    });
+}
+
+pub fn spawn_pairing_push_or_list_action(
+    udid: Option<String>,
+    bundle_id: String,
+    tx: mpsc::UnboundedSender<ServiceAsyncMsg>,
+) {
+    tokio::spawn(async move {
+        let bid = bundle_id.trim().to_string();
+        let res = if bid.is_empty() {
+            list_pairing_target_apps(udid.as_deref())
+                .await
+                .map(|apps| {
+                    if apps.is_empty() {
+                        "No known sideload/debug pairing target apps installed (SideStore, LiveContainer, StikDebug, Feather, etc.).".to_string()
+                    } else {
+                        let mut out = format!("Installed pairing target apps ({}):", apps.len());
+                        for a in apps {
+                            out.push_str(&format!(
+                                "\n  • {} ({}) → {}",
+                                a.display_name, a.bundle_id, a.target_path
+                            ));
+                        }
+                        out
+                    }
+                })
+                .map_err(|e| format!("{e:#}"))
+        } else {
+            push_pairing_file_to_app(udid.as_deref(), &bid, None, true)
+                .await
+                .or_else(|_| {
+                    // We'll fall back to Lockdown in a separate branch below if needed
+                    Err(anyhow::anyhow!("remote_fallback"))
+                })
+                .map(|rep| {
+                    format!(
+                        "Pushed {} pairing file ({} B) to {}:{}",
+                        rep.kind, rep.bytes, rep.bundle_id, rep.remote_path
+                    )
+                })
+                .map_err(|e| format!("{e:#}"))
+        };
+        let res = match res {
+            Err(ref s) if s == "remote_fallback" => {
+                push_pairing_file_to_app(udid.as_deref(), &bid, None, false)
+                    .await
+                    .map(|rep| {
+                        format!(
+                            "Pushed {} pairing file ({} B) to {}:{}",
+                            rep.kind, rep.bytes, rep.bundle_id, rep.remote_path
+                        )
+                    })
+                    .map_err(|e| format!("{e:#}"))
+            }
+            other => other,
+        };
+        let _ = tx.send(ServiceAsyncMsg::ActionText(res));
+    });
+}
+
+pub fn spawn_full_info_date_profiles_action(
+    udid: Option<String>,
+    tx: mpsc::UnboundedSender<ServiceAsyncMsg>,
+) {
+    tokio::spawn(async move {
+        let mut lines = Vec::new();
+        match read_device_date(udid.as_deref()).await {
+            Ok(d) => lines.push(format!(
+                "Device Date: unix {:.0} ({})",
+                d.timestamp_secs,
+                d.time_zone.as_deref().unwrap_or("-")
+            )),
+            Err(e) => lines.push(format!("Device Date error: {e}")),
+        }
+        match list_profiles(udid.as_deref()).await {
+            Ok(p) => lines.push(format!("Provisioning Profiles: {}", p.output.lines().next().unwrap_or("none"))),
+            Err(e) => lines.push(format!("Provisioning Profiles error: {e}")),
+        }
+        match read_full_lockdown_info(udid.as_deref()).await {
+            Ok(info) => {
+                if let Some(map) = info.as_object() {
+                    lines.push(format!("Lockdown Properties ({} keys):", map.len()));
+                    let mut keys: Vec<_> = map.keys().collect();
+                    keys.sort();
+                    for k in keys.into_iter().take(25) {
+                        if let Some(v) = map.get(k) {
+                            lines.push(format!("  {k}: {v}"));
+                        }
+                    }
+                }
+            }
+            Err(e) => lines.push(format!("Lockdown Info error: {e}")),
+        }
+        let _ = tx.send(ServiceAsyncMsg::ActionText(Ok(lines.join("\n"))));
+    });
+}
+
+pub fn spawn_power_action(
+    udid: Option<String>,
+    action: PowerAction,
+    tx: mpsc::UnboundedSender<ServiceAsyncMsg>,
+) {
+    tokio::spawn(async move {
+        let res = power_action(udid.as_deref(), action)
+            .await
+            .map(|r| format!("Power action '{:?}' sent (executed={})", r.action, r.executed))
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(ServiceAsyncMsg::ActionText(res));
+    });
+}
+
+pub fn spawn_doctor_and_report_action(
+    save_report_file: bool,
+    tx: mpsc::UnboundedSender<ServiceAsyncMsg>,
+) {
+    tokio::spawn(async move {
+        let lockdown = litunes_core::wifi::inspect_lockdown_dir();
+        let wifi_cnt = litunes_core::wifi::browse_wifi_endpoints()
+            .await
+            .map(|v| v.len())
+            .unwrap_or(0);
+        let dev_cnt = litunes_core::list_devices().await.map(|v| v.len()).unwrap_or(0);
+        let logs = litunes_core::report::list_log_files();
+        let mut summary = format!(
+            "LiTunes Doctor (v{}):\n  OS: {} / {}\n  Connected devices: {} | Wi-Fi mDNS endpoints: {}\n  Lockdown dir readable: {} ({} pairing records)\n  iCloud backend: built-in (icloud-rs)\n  Persistent log files: {} ({})",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            dev_cnt,
+            wifi_cnt,
+            lockdown.readable,
+            lockdown.pairing_records,
+            logs.len(),
+            litunes_core::report::logs_dir().display()
+        );
+        if save_report_file {
+            let redacted = litunes_core::report::redact_text(&summary);
+            match litunes_core::report::save_report(&redacted, None) {
+                Ok(path) => {
+                    summary.push_str(&format!("\n\nSaved redacted diagnostic report:\n  {}", path.display()));
+                }
+                Err(e) => {
+                    summary.push_str(&format!("\n\nFailed to save report: {e}"));
+                }
+            }
+        }
+        let _ = tx.send(ServiceAsyncMsg::ActionText(Ok(summary)));
+    });
+}
+
 pub fn render_service_pane(
     f: &mut Frame,
     area: Rect,
@@ -1011,11 +1576,11 @@ pub fn render_service_pane(
 
             let items: Vec<ListItem> = BACKUP_MENU_ITEMS
                 .iter()
-                .enumerate()
-                .map(|(idx, (label, _, _))| {
-                    // Items 1..=16 are extract/export actions; the last two
-                    // (restore, factory reset) do not need a fresh backup.
-                    let needs_backup = (1..=BACKUP_MENU_ITEMS.len() - 3).contains(&idx);
+                .map(|(label, cat_opt, _)| {
+                    // Only category extract/export actions (cat_opt.is_some()) require
+                    // an existing backup first; backup creation, selective backup,
+                    // restore, erase, and standalone tools do not.
+                    let needs_backup = cat_opt.is_some();
                     if needs_backup && !state.backup_ready {
                         ListItem::new(Line::from(Span::styled(
                             format!("🔒 {label}  [Backup required first]"),
@@ -1265,26 +1830,72 @@ pub fn render_service_pane(
             Span::styled("↑↓: Release  ", Style::default().fg(Color::Cyan)),
             Span::styled("f / /: Model  ", Style::default().fg(Color::Green)),
             Span::styled("Enter/d: Download  ", Style::default().fg(Color::Magenta)),
+            Span::styled("y: Copy URL  ", Style::default().fg(Color::Cyan)),
             Span::styled("u: Update  ", Style::default().fg(Color::Yellow)),
-            Span::styled("e: Erase+Restore  ", Style::default().fg(Color::Red)),
+            Span::styled("e: Erase  ", Style::default().fg(Color::Red)),
+            Span::styled("A: Multi-Flash  ", Style::default().fg(Color::Red)),
             Span::styled("r: Refresh", Style::default().fg(Color::Green)),
         ])
     } else {
         Line::from(vec![
-            Span::styled(" b/Bksp: Sidebar  ", Style::default().fg(Color::Yellow)),
-            Span::styled("↑↓: Scroll  ", Style::default().fg(Color::Cyan)),
-            Span::styled("r: Refresh  ", Style::default().fg(Color::Green)),
-            Span::styled("p: Pair  ", Style::default().fg(Color::Green)),
-            Span::styled("u: Unpair  ", Style::default().fg(Color::Red)),
-            Span::styled("w: Wi-Fi Sync  ", Style::default().fg(Color::Cyan)),
-            Span::styled("d: Reveal DevMode  ", Style::default().fg(Color::Yellow)),
-            Span::styled("s: Speedtest", Style::default().fg(Color::Magenta)),
+            Span::styled(" b: Sidebar  ", Style::default().fg(Color::Yellow)),
+            Span::styled("p/u: Pair/Unpair  ", Style::default().fg(Color::Green)),
+            Span::styled("x/P: PairFile/Push  ", Style::default().fg(Color::Cyan)),
+            Span::styled("w: Wi-Fi  ", Style::default().fg(Color::Cyan)),
+            Span::styled("f: FullInfo/Date/Prof  ", Style::default().fg(Color::Magenta)),
+            Span::styled("R/S/B: Rst/Off/Rec  ", Style::default().fg(Color::Red)),
+            Span::styled("D/G: Doc/Rpt  ", Style::default().fg(Color::Yellow)),
+            Span::styled("s: Speed", Style::default().fg(Color::Magenta)),
         ])
     };
     f.render_widget(
         Paragraph::new(bar).block(Block::default().borders(Borders::ALL).title(" Actions ")),
         chunks[1],
     );
+
+    if let Some((kind, val)) = &state.text_prompt {
+        let (title, hint) = match kind {
+            ServiceTextPromptKind::BackupSearch => (
+                " Search Exported Backup ",
+                "Query substring across exported SMS, WhatsApp, Notes, Contacts, Calls, Safari, Podcasts:",
+            ),
+            ServiceTextPromptKind::BackupPerson => (
+                " Export Person Timeline ",
+                "Person name, phone number, or identifier substring:",
+            ),
+            ServiceTextPromptKind::BackupFilesLike => (
+                " Largest Backup Files & SQLite LIKE Search ",
+                "Leave empty for top 30 largest files, or enter LIKE pattern (e.g. %.sqlite or CameraRollDomain:%.mov):",
+            ),
+            ServiceTextPromptKind::BackupReplaceOrDelete => (
+                " Replace or Delete File in Backup ",
+                "Replace: <fileID|domain:path>=/local/file  |  Delete: delete:<fileID|domain:path>",
+            ),
+            ServiceTextPromptKind::PairingPushBundle => (
+                " Push Pairing File to App (/Documents) ",
+                "App bundle ID (e.g. com.SideStore.SideStore) — leave empty to list target apps:",
+            ),
+        };
+        let popup_w = area.width.min(68).max(38);
+        let popup = Rect {
+            x: area.x + area.width.saturating_sub(popup_w) / 2,
+            y: area.y + area.height.saturating_sub(8) / 2,
+            width: popup_w,
+            height: 8,
+        };
+        f.render_widget(Clear, popup);
+        f.render_widget(
+            Paragraph::new(format!("{hint}\n\n> {val}_\n\n[Enter: Run]   [Esc: Cancel]"))
+                .wrap(Wrap { trim: false })
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(Color::Cyan))
+                        .title(title),
+                ),
+            popup,
+        );
+    }
 
     if let Some(modal) = &state.danger_modal {
         let popup_w = area.width.min(64).max(38);

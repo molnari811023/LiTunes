@@ -133,13 +133,18 @@ fn sync_options_for_extension(ext: &str) -> Vec<SmartSendOption> {
                 note: None,
             });
         }
-        "epub" | "pdf" | "mobi" | "azw" | "azw3" | "fb2" | "cbz" => {
+        "epub" | "pdf" | "mobi" | "prc" | "azw" | "azw3" | "fb2" | "cbz" => {
+            let needs_conv = !matches!(ext, "epub" | "pdf");
             opts.push(SmartSendOption {
                 target_id: "sync:book".to_string(),
-                label: "Könyvek (Apple Books)".to_string(),
+                label: if needs_conv {
+                    "Könyvek (Apple Books — EPUB konverzió)".to_string()
+                } else {
+                    "Könyvek (Apple Books)".to_string()
+                },
                 target_type: "sync".to_string(),
-                requires_conversion: false,
-                note: None,
+                requires_conversion: needs_conv,
+                note: needs_conv.then(|| "pure-Rust ebook → EPUB konverzió".to_string()),
             });
         }
         "mp4" | "m4v" => {

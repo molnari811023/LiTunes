@@ -1179,6 +1179,27 @@ where
         "{transport_label} connection detected — using the built-in pure-Rust mobilebackup2 client"
     ));
 
+    let _wifi_assertion = if dev.transport == litunes_core::TransportKind::Network {
+        match litunes_core::acquire_wireless_sync_assertion(
+            &*provider,
+            "LiTunesBackup",
+            "LiTunes wireless backup power assertion",
+        )
+        .await
+        {
+            Ok(guard) => {
+                on_progress("Acquired AMDPowerAssertionTypeWirelessSync (keeping iPhone Wi-Fi awake)".into());
+                Some(guard)
+            }
+            Err(e) => {
+                on_progress(format!("Note: wireless power assertion unavailable ({e:#}); continuing..."));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     use idevice::{
         IdeviceService,
         afc::{
@@ -1655,6 +1676,219 @@ where
     })
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct MultiFlashDeviceResult {
+    pub udid: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MultiFlashReport {
+    pub ipsw: String,
+    pub erase: bool,
+    pub total: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub devices: Vec<MultiFlashDeviceResult>,
+}
+
+/// Apply an IPSW update or clean restore in parallel across all connected USB iOS devices.
+pub async fn firmware_apply_multi(
+    ipsw_path: &Path,
+    erase: bool,
+    yes: bool,
+) -> Result<MultiFlashReport> {
+    ensure!(
+        yes,
+        "Refusing multi-device firmware flash without --yes confirmation"
+    );
+    ensure!(
+        ipsw_path.is_file(),
+        "IPSW file not found: {}",
+        ipsw_path.display()
+    );
+    let devices: Vec<String> = litunes_core::list_devices()
+        .await?
+        .into_iter()
+        .filter(|d| d.transport == litunes_core::TransportKind::Usb)
+        .map(|d| d.udid)
+        .collect();
+    ensure!(
+        !devices.is_empty(),
+        "No USB iOS devices detected for multi-device flash"
+    );
+
+    let mut set = tokio::task::JoinSet::new();
+    for dev_udid in devices {
+        let ipsw = ipsw_path.to_path_buf();
+        set.spawn(async move {
+            let res = run_idevicerestore_streaming(Some(&dev_udid), &ipsw, erase, |_| {}).await;
+            match res {
+                Ok(r) => MultiFlashDeviceResult {
+                    udid: dev_udid,
+                    ok: true,
+                    detail: r.output,
+                },
+                Err(e) => MultiFlashDeviceResult {
+                    udid: dev_udid,
+                    ok: false,
+                    detail: format!("{e:#}"),
+                },
+            }
+        });
+    }
+
+    let mut results = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok(item) => results.push(item),
+            Err(e) => results.push(MultiFlashDeviceResult {
+                udid: String::new(),
+                ok: false,
+                detail: format!("flash task panicked: {e}"),
+            }),
+        }
+    }
+    results.sort_by(|a, b| a.udid.cmp(&b.udid));
+    let succeeded = results.iter().filter(|r| r.ok).count();
+    let failed = results.len().saturating_sub(succeeded);
+
+    Ok(MultiFlashReport {
+        ipsw: ipsw_path.display().to_string(),
+        erase,
+        total: results.len(),
+        succeeded,
+        failed,
+        devices: results,
+    })
+}
+
+pub async fn diff_backup_snapshots(
+    older_dir: &Path,
+    newer_dir: &Path,
+    password: Option<&str>,
+    max_entries: usize,
+) -> Result<litunes_backup::BackupDiffReport> {
+    let o = older_dir.to_path_buf();
+    let n = newer_dir.to_path_buf();
+    let pw = password.map(str::to_string);
+    tokio::task::spawn_blocking(move || litunes_backup::diff_backups(&o, &n, pw.as_deref(), max_entries))
+        .await
+        .context("backup-diff worker panicked")?
+}
+
+pub async fn search_backup_export(
+    export_dir: &Path,
+    query: &str,
+    limit: usize,
+) -> Result<litunes_backup::BackupSearchReport> {
+    let dir = export_dir.to_path_buf();
+    let q = query.to_string();
+    tokio::task::spawn_blocking(move || litunes_backup::search_exported_backup(&dir, &q, limit))
+        .await
+        .context("backup-search worker panicked")?
+}
+
+pub async fn list_backup_people(export_dir: &Path) -> Result<litunes_backup::PeopleListReport> {
+    let dir = export_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || litunes_backup::list_people(&dir))
+        .await
+        .context("backup-people worker panicked")?
+}
+
+pub async fn export_backup_person(
+    export_dir: &Path,
+    person: &str,
+    output_dir: &Path,
+) -> Result<litunes_backup::PersonExportReport> {
+    let dir = export_dir.to_path_buf();
+    let p = person.to_string();
+    let out = output_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || litunes_backup::export_person_timeline(&dir, &p, &out))
+        .await
+        .context("backup-person worker panicked")?
+}
+
+/// Search `Manifest.db` files using SQLite `LIKE` syntax, optionally sorted largest-first.
+pub async fn search_backup_manifest_files(
+    backup_dir: &Path,
+    password: Option<&str>,
+    domain_like: Option<&str>,
+    path_like: Option<&str>,
+    sort_by_size: bool,
+    limit: usize,
+) -> Result<litunes_backup::BackupFileSearchReport> {
+    let dir = backup_dir.to_path_buf();
+    let pw = password.map(str::to_string);
+    let dom = domain_like.map(str::to_string);
+    let pat = path_like.map(str::to_string);
+    tokio::task::spawn_blocking(move || {
+        litunes_backup::search_backup_files(
+            &dir,
+            pw.as_deref(),
+            dom.as_deref(),
+            pat.as_deref(),
+            sort_by_size,
+            limit,
+        )
+    })
+    .await
+    .context("backup-files worker panicked")?
+}
+
+/// Replace a single file inside a plain or encrypted backup, updating Size/SHA-1 Digest and re-encrypting `Manifest.db`.
+pub async fn replace_backup_manifest_file(
+    backup_dir: &Path,
+    password: Option<&str>,
+    target: &str,
+    new_file: &Path,
+    yes: bool,
+) -> Result<litunes_backup::BackupFileReplaceReport> {
+    let dir = backup_dir.to_path_buf();
+    let pw = password.map(str::to_string);
+    let tgt = target.to_string();
+    let nf = new_file.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        litunes_backup::replace_backup_file(&dir, pw.as_deref(), &tgt, &nf, yes)
+    })
+    .await
+    .context("backup-replace worker panicked")?
+}
+
+/// Delete a single file from a plain or encrypted backup and re-encrypt `Manifest.db`.
+pub async fn delete_backup_manifest_file(
+    backup_dir: &Path,
+    password: Option<&str>,
+    target: &str,
+    yes: bool,
+) -> Result<litunes_backup::BackupFileDeleteReport> {
+    let dir = backup_dir.to_path_buf();
+    let pw = password.map(str::to_string);
+    let tgt = target.to_string();
+    tokio::task::spawn_blocking(move || {
+        litunes_backup::delete_backup_file(&dir, pw.as_deref(), &tgt, yes)
+    })
+    .await
+    .context("backup-delete worker panicked")?
+}
+
+/// Verify structural and SHA-1 integrity of a plain or encrypted backup (missing blobs, orphans, digests).
+pub async fn verify_backup_dir(
+    backup_dir: &Path,
+    password: Option<&str>,
+    check_sha1: bool,
+    max_issues: usize,
+) -> Result<litunes_backup::BackupVerifyReport> {
+    let dir = backup_dir.to_path_buf();
+    let pw = password.map(str::to_string);
+    tokio::task::spawn_blocking(move || {
+        litunes_backup::verify_backup_integrity(&dir, pw.as_deref(), check_sha1, max_issues)
+    })
+    .await
+    .context("backup-verify worker panicked")?
+}
+
 /// Factory reset (Erase All Content & Settings) over `com.apple.mobilebackup2` (`confirm_erase` must be true).
 pub async fn erase_device_factory_reset(
     udid: Option<&str>,
@@ -1695,6 +1929,39 @@ pub async fn extract_backup(
     let pw = password.map(str::to_string);
     let res = tokio::task::spawn_blocking(move || {
         litunes_backup::extract_backup(&bdir, &odir, cat.as_deref(), pw.as_deref(), None)
+    })
+    .await
+    .context("backup-extract worker panicked")??;
+    Ok(ServiceCommandResult {
+        report: Some(res.report),
+        command: "backup-extract".into(),
+        ok: true,
+        output: res.human_log,
+    })
+}
+
+pub async fn extract_backup_filtered(
+    backup_dir: &Path,
+    output_dir: &Path,
+    password: Option<&str>,
+    file_pattern: Option<&str>,
+    domain_pattern: Option<&str>,
+    preserve_relative: bool,
+    workers: usize,
+) -> Result<ServiceCommandResult> {
+    let bdir = backup_dir.to_path_buf();
+    let odir = output_dir.to_path_buf();
+    let pw = password.map(str::to_string);
+    let fp = file_pattern.map(str::to_string);
+    let dp = domain_pattern.map(str::to_string);
+    let res = tokio::task::spawn_blocking(move || {
+        let filter = litunes_backup::CustomExtractFilter {
+            file_pattern: fp.as_deref(),
+            domain_pattern: dp.as_deref(),
+            preserve_relative,
+            workers,
+        };
+        litunes_backup::extract_backup_filtered(&bdir, None, pw.as_deref(), &odir, &filter)
     })
     .await
     .context("backup-extract worker panicked")??;

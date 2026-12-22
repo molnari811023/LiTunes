@@ -7,7 +7,7 @@ use idevice::{
 };
 use litunes_core::connect_provider;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const MAX_AFC_BYTES: usize = 512 * 1024 * 1024;
 pub const MAX_DB_BYTES: usize = 128 * 1024 * 1024;
@@ -217,7 +217,9 @@ fn safe_afc_dest(output_dir: &Path, rel: &str) -> Result<std::path::PathBuf> {
     for comp in Path::new(rel).components() {
         match comp {
             Component::Normal(seg) => {
-                dst.push(seg);
+                let cleaned = strip_bidi_controls(&seg.to_string_lossy());
+                ensure!(!cleaned.is_empty() && cleaned != "." && cleaned != "..", "unsafe remote AFC segment: {rel:?}");
+                dst.push(cleaned);
                 has_normal = true;
             }
             Component::ParentDir | Component::RootDir | Component::Prefix(_) | Component::CurDir => {
@@ -271,6 +273,7 @@ pub async fn pull_dcim_all(
     remote_files.sort_by(|a, b| a.0.cmp(&b.0));
 
     tokio::fs::create_dir_all(output_dir).await?;
+    cleanup_stale_part_files(output_dir).await;
     let mut saved = Vec::with_capacity(remote_files.len());
     let mut total_bytes = 0u64;
     for (remote, advertised_sz) in remote_files {
@@ -282,21 +285,25 @@ pub async fn pull_dcim_all(
             .strip_prefix(root)
             .unwrap_or(&remote)
             .trim_start_matches('/');
-        let dst = safe_afc_dest(output_dir, rel)?;
+        let base_dst = safe_afc_dest(output_dir, rel)?;
+        let Some(dst) = resolve_incremental_dest(&base_dst, advertised_sz) else {
+            continue;
+        };
         if let Some(parent) = dst.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
+        let part_path = part_path_for(&dst);
         let mut f = afc.open(&remote, AfcFopenMode::RdOnly).await?;
-        let mut out = tokio::fs::File::create(&dst)
+        let mut out = tokio::fs::File::create(&part_path)
             .await
-            .with_context(|| format!("creating {}", dst.display()))?;
+            .with_context(|| format!("creating {}", part_path.display()))?;
         let mut file_written = 0u64;
         loop {
             let chunk = match f.read_n(AFC_STREAM_CHUNK).await {
                 Ok(c) => c,
                 Err(e) => {
                     let _ = f.close().await;
-                    let _ = tokio::fs::remove_file(&dst).await;
+                    let _ = tokio::fs::remove_file(&part_path).await;
                     return Err(e).with_context(|| format!("reading AFC file {remote}"));
                 }
             };
@@ -308,17 +315,22 @@ pub async fn pull_dcim_all(
                 || total_bytes.saturating_add(file_written) > MAX_BULK_AFC_BYTES
             {
                 let _ = f.close().await;
-                let _ = tokio::fs::remove_file(&dst).await;
+                let _ = tokio::fs::remove_file(&part_path).await;
                 bail!("AFC bulk download exceeded safety byte limit at {remote}");
             }
             if let Err(e) = out.write_all(&chunk).await {
                 let _ = f.close().await;
-                let _ = tokio::fs::remove_file(&dst).await;
-                return Err(e).with_context(|| format!("writing {}", dst.display()));
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(e).with_context(|| format!("writing {}", part_path.display()));
             }
         }
         out.flush().await?;
+        let _ = out.sync_all().await;
+        drop(out);
         let _ = f.close().await;
+        tokio::fs::rename(&part_path, &dst)
+            .await
+            .with_context(|| format!("renaming {} -> {}", part_path.display(), dst.display()))?;
         total_bytes = total_bytes.saturating_add(file_written);
         saved.push(dst.display().to_string());
     }
@@ -330,4 +342,113 @@ pub async fn pull_dcim_all(
         total_bytes,
         files: saved,
     })
+}
+
+/// Strip invisible Unicode bidi control / isolate markers (`\u{200E}`, `\u{200F}`,
+/// `\u{202A}`..=`\u{202E}`, `\u{2066}`..=`\u{2069}`) from iOS filenames.
+pub(crate) fn strip_bidi_controls(s: &str) -> String {
+    s.chars()
+        .filter(|&c| {
+            !matches!(
+                c,
+                '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            )
+        })
+        .collect()
+}
+
+fn part_path_for(dst: &Path) -> PathBuf {
+    let mut name = dst
+        .file_name()
+        .map(|s| s.to_os_string())
+        .unwrap_or_default();
+    name.push(".part");
+    dst.with_file_name(name)
+}
+
+fn new_conflict_path(dst: &Path) -> PathBuf {
+    let stem = dst
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    match dst.extension().and_then(|s| s.to_str()) {
+        Some(ext) if !ext.is_empty() => dst.with_file_name(format!("{stem}_new.{ext}")),
+        _ => dst.with_file_name(format!("{stem}_new")),
+    }
+}
+
+/// Incremental, non-destructive destination resolver for DCIM pulls:
+/// - Skips if `dst` already exists with matching `advertised_sz`.
+/// - On size mismatch, checks `<stem>_new.<ext>` first (skips if that already matches
+///   `advertised_sz` so repeated runs do not re-download), otherwise returns `<stem>_new.<ext>`.
+pub(crate) fn resolve_incremental_dest(dst: &Path, advertised_sz: u64) -> Option<PathBuf> {
+    if let Ok(meta) = std::fs::metadata(dst) {
+        if meta.len() == advertised_sz {
+            return None;
+        }
+        let alt = new_conflict_path(dst);
+        if let Ok(alt_meta) = std::fs::metadata(&alt)
+            && alt_meta.len() == advertised_sz
+        {
+            return None;
+        }
+        return Some(alt);
+    }
+    Some(dst.to_path_buf())
+}
+
+async fn cleanup_stale_part_files(root: &Path) {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(mut rd) = tokio::fs::read_dir(&dir).await else {
+            continue;
+        };
+        while let Ok(Some(ent)) = rd.next_entry().await {
+            let p = ent.path();
+            if let Ok(ft) = ent.file_type().await {
+                if ft.is_dir() {
+                    stack.push(p);
+                } else if ft.is_file()
+                    && p.file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|n| n.ends_with(".part"))
+                {
+                    let _ = tokio::fs::remove_file(&p).await;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_bidi_controls_removes_invisible_markers() {
+        let dirty = "IMG_\u{200E}0001\u{202E}\u{2066}.JPG";
+        assert_eq!(strip_bidi_controls(dirty), "IMG_0001.JPG");
+    }
+
+    #[test]
+    fn incremental_dest_skips_matching_original_and_matching_new_copy() {
+        let dir = std::env::temp_dir().join(format!("litunes_afc_inc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let orig = dir.join("IMG_0001.JPG");
+        std::fs::write(&orig, b"12345").unwrap();
+
+        // Same size -> skip
+        assert_eq!(resolve_incremental_dest(&orig, 5), None);
+
+        // Different size -> non-destructive _new copy
+        let alt = resolve_incremental_dest(&orig, 9).unwrap();
+        assert_eq!(alt, dir.join("IMG_0001_new.JPG"));
+
+        // Once _new exists with matching size -> second run skips it too
+        std::fs::write(&alt, b"123456789").unwrap();
+        assert_eq!(resolve_incremental_dest(&orig, 9), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

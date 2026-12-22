@@ -29,7 +29,7 @@ A Rust workspace for managing iOS devices on **Linux** over USB/Wi-Fi (`usbmuxd`
 ## Features
 
 - **Multi-Device & Transport (`litunes-core`)**
-  - Switch seamlessly between multiple connected USB/Wi-Fi iOS devices (`F2` device switcher in TUI, `--udid` in CLI).
+  - Switch seamlessly between multiple connected USB/Wi-Fi iOS devices (`F2` device switcher in TUI, `--device` in CLI).
   - **Pure-Rust Direct USB Fallback (`rusbmux/nusb`):** Uses `usbmuxd.service` when running (avoiding USB conflicts), and automatically falls back to built-in direct USB (`rusbmux` library mode) with automatic pairing-record management when no `usbmuxd` daemon is running.
   - Automatic USB-over-Wi-Fi transport priority, direct Wi-Fi mDNS discovery (`_apple-mobdev2._tcp` via `mdns-sd` + `avahi-browse` fallback) + TCP `62078` (`TcpProvider` using `/var/lib/lockdown` pairing records, working even when stock Linux `usbmuxd` 1.1.1 does not expose Wi-Fi devices), single-session `com.apple.mobile.heartbeat`, automatic USB ↔ Wi-Fi reconnect in TUI, and Wi-Fi Sync toggle (`EnableWifiConnections` via `litunes service wifi-sync` or TUI Service).
   - Rich device dashboard for iPhone, iPad and iPod touch: model lookup through iPhone 18 / iPad Pro M5, `DeviceClass`, `ActivationState`, `HardwarePlatform` → CPU name mapping (legacy `s5l*` SoCs included), CPU architecture, and `DeveloperModeStatus`.
@@ -55,9 +55,10 @@ A Rust workspace for managing iOS devices on **Linux** over USB/Wi-Fi (`usbmuxd`
   - Device info (`ideviceinfo` equivalent), battery health & cycle count, **USB cable/charger power negotiation** (signed `InstantAmperage` charge/discharge decoding, wattage/voltage, USB 2.0 vs 3.2 & MFi FastCharge indicator), live syslog stream, crash reports, provisioning profiles (pure-Rust `misagent`), screenshots (pure-Rust `screenshotr`), virtual GPS location (pure-Rust `LocationSimulationService`), pure-Rust Lockdown pairing/unpairing, Linux `udev-rule` generator, `Photos.sqlite` gallery summary, and AFC speed test.
   - **Security & Developer Tools:** 2-step **Jailbreak check** (`com.apple.afc2` + root `/bin` probe) and **Reveal Developer Mode Menu** (`com.apple.amfi.lockdown`) from both TUI and CLI (`jailbreak-check`, `reveal-devmode`).
   - **SpringBoard & Lockwatch:** Lockscreen/homescreen wallpaper preview PNG (`getWallpaperPreviewImage` without Developer Mode), live lock/unlock event watcher (`lockwatch`), SpringBoard icon layout, and app icon PNG export.
-  - **Pure-Rust Incremental & Selective Streaming Backups, Decryption & 14-Category Export (`crabapple` + `litunes-backup`):** USB & Wi-Fi `com.apple.mobilebackup2` with iTunes `Info.plist` generation, live `%` + `MB` progress, `syncCancelRequest` handling, verified encryption toggle (`backup-encryption` CLI or `e`/`E` in TUI), and **selective streaming backup** (CLI `--only sms,contacts,calls,notes,calendar,safari,voicemail,whatsapp` and TUI `🎯 Selective Streaming Backup` modal) that keeps only requested iOS 10+ databases + backup metadata while discarding unwanted files in-flight via a zero-disk-space `CountingSink` with an in-memory virtual `DLContentsOfDirectory` view (verified on iOS 27.3 with zero wasted disk space). Encrypted & plain selective backup extraction and offline readable export (VCF with embedded photo previews, CSV, JSON, TXT, ICS, HTML, XML, Markdown) for SMS/iMessage (with `attributedBody` decoding & attachments), Contacts + photos, Call History, Notes (`NoteStoreProto` + image/audio attachments), Voice Memos, WhatsApp + media, Safari bookmarks/history/open tabs, Calendar (recurrence/alarms/attendees/attachments), Health, Journal (photos/locations/reflections), Books annotations, and Preview Documents — **100% pure Rust, zero Python**.
+  - **Pure-Rust Incremental & Selective Streaming Backups, Decryption, Diff/Search/People, History & 15-Category Export (`crabapple` + `litunes-backup`):** USB & Wi-Fi `com.apple.mobilebackup2` (with auto-renewing Wi-Fi `assertion_agent` keep-awake, iTunes `Info.plist` generation, live `%` + `MB` progress, `syncCancelRequest` handling, verified encryption toggle), **selective streaming backup** (`--only sms,contacts,calls,notes,calendar,safari,voicemail,whatsapp`), hardlink-safe point-in-time snapshots (`backup-snapshot`) & `systemd --user` scheduler (`backup-schedule`), `Manifest.db` diff (`backup-diff`), unified search (`backup-search`), merged People timelines (`backup-people`/`backup-person`), custom `--file`/`--domain`/`--relative` + multi-threaded `--workers` extraction, CSV formula-injection protection, and offline readable export (VCF with embedded photo previews, CSV, JSON, TXT, ICS, HTML, XML, OPML, Markdown) for SMS/iMessage (with `attributedBody` decoding, attachments & deleted/orphaned message recovery), Contacts + photos, Call History, Notes (`NoteStoreProto` + image/audio attachments), Voice Memos, WhatsApp + media, Safari bookmarks/history/open tabs, Calendar (recurrence/alarms/attendees/attachments), Health, Journal (photos/locations/reflections), Podcasts (OPML + CSV + JSON), Books annotations, and Preview Documents — zero Python.
   - Full backup restore (`RESTORE` confirmation modal) and factory reset (`EraseDevice` with `ERASE` confirmation modal).
-  - Pure-Rust Linux sysfs Recovery/DFU/WTF detection, `ipsw.me` firmware lookup, cancellable IPSW download with SHA-1 verification, and **built-in pure-Rust IPSW Update / Clean Restore** via `idevice::services::restore` (`full` feature set, no external `idevicerestore` binary needed; `UPDATE` / `ERASE` confirmation modals).
+  - **Pairing File Manager:** Atomic `0600` Lockdown & iOS 17.4+ Remote Pairing (`--remote` `RPPairing`) export (`pairing-export`), installed sideload/debug app discovery (`pairing-apps`), and 1-command HouseArrest `/Documents` delivery (`pairing-push`).
+  - Pure-Rust Linux sysfs Recovery/DFU/WTF detection, `ipsw.me` firmware lookup, cancellable IPSW download with SHA-1 verification, and **built-in pure-Rust IPSW Update / Clean Restore** via `idevice::services::restore` (`full` feature set, no external `idevicerestore` binary needed; supports `--all` parallel multi-device flash and TUI `UPDATE` / `ERASE` confirmation modals).
   - **AirPlay Screen Mirroring (`rsplay`):** Pure-Rust AirPlay receiver (`Service -> AirPlay Mirror` in TUI or `litunes service airplay` in CLI) piping live H.264 video (including dynamic portrait/landscape rotation) and live audio (PCM / AAC-ELD / ALAC) directly to **GStreamer (`gst-launch-1.0`, default)** with `ffplay` fallback. mDNS advertisement (`_airplay._tcp` & `_raop._tcp`) automatically checks for an active `avahi-daemon` (Linux) or `dns-sd` (macOS/Windows) and seamlessly falls back to the built-in pure-Rust `mdns-sd` daemon when inactive.
 
 - **iCloud (`litunes-icloud`, powered by native Rust [`icloud-rs`](https://github.com/molnari811023/icloud-rs))**
@@ -73,19 +74,32 @@ A Rust workspace for managing iOS devices on **Linux** over USB/Wi-Fi (`usbmuxd`
 | Key | Scope | Action |
 |---|---|---|
 | `F2` | Global | Switch between multiple connected USB/Wi-Fi devices |
-| `F12` / `Ctrl+L` | Global | Toggle full-screen wrapped log viewer (`f` follow, `l` level filter, `y` copy, `c` clear) |
+| `F12` / `Ctrl+L` / `` ` `` | Global | Toggle full-screen wrapped log viewer (`f` follow, `l` level filter, `y` copy, `c` clear) |
 | `Ctrl+Y` | Global | Copy entire session log to clipboard (built-in pure-Rust `arboard`, with CLI fallback) |
-| `Tab` / `1`–`5` | Global | Switch panels / top sections (`Home`, `Media`, `Service`, `Apps`, `iCloud`) |
+| `Tab` / `0`–`4` | Global | Switch panels / top sections (`0` Home, `1` Media, `2` Service, `3` Apps, `4` iCloud) |
+| `v` / `[` / `]` | Media / iCloud | Switch Local ↔ Phone/iCloud pane / switch Sidebar ↔ Content focus |
+| `Space` / `a` | Media / iCloud | Toggle item selection / select all |
+| `s` | Media (Local pane) | Start Smart Send for selected local files/folders |
 | `o` | Media (Phone pane) | Open selected item(s)/album on PC (zero-copy USB mount or `tmpfs` cache; `.m3u` playlist for multiple tracks) |
+| `e` / `c` | Media (Phone pane) | Edit media metadata tags (`e`) or replace cover artwork (`c`) |
+| `V` / `C` / `I` | Media | Read-back verify (`V`), clear category (`C`), or first-sync library init (`I`) |
 | `d` | Media (Phone) / iCloud | Download selected item(s) to `~/Documents/iPhone_*` or `~/Documents/iCloud_*` |
-| `x` / `Delete` | Media (Phone) / iCloud | Batch-delete selected item(s) with confirmation |
+| `u` / `s` | iCloud (Local pane) | Upload selected local files/folders to iCloud Drive or iCloud Photos |
+| `x` / `Delete` | Media / Apps / iCloud | Batch-delete selected item(s) or uninstall app with confirmation |
 | `i` | Media (Local pane) | Start Camera Roll QR Import server & display terminal QR code |
 | `Shift+P` | Media (Music) | Add selected tracks/albums/artists to a Music playlist |
 | `n` / `e` / `x` | Media (Playlists) | Create, rename, or delete a Music playlist |
 | `t` / `T` | Media (App Docs) | Scan `.Trash` sizes per app / empty `.Trash` across all apps |
-| `e` / `E` | Service (Backup) | Enable or disable encrypted iOS backups |
+| `p` / `u` / `w` / `d` | Service (Device Info) | Pair / Unpair / Toggle Wi-Fi Sync / Reveal Developer Mode |
+| `f` / `x` / `P` | Service (Device Info) | Full Lockdown info+date+profiles (`f`) / export pairing file (`x`) / pairing apps & push (`P`) |
+| `R` / `S` / `B` | Service (Device Info) | Restart (`R`), Shutdown (`S`), or Enter Recovery (`B`) with confirmation |
+| `D` / `G` | Service | Run environment Doctor (`D`) / save redacted diagnostic Report (`G`) |
+| `p` / `e` / `E` / `m` | Service (Backup) | Set backup password / enable or disable encrypted backups / quick backup (28-item menu incl. Largest Files, Replace/Delete, Search, People, Diff, Snapshot, Schedule) |
+| `f` / `d` / `y` / `u` / `e` / `A` | Service (Firmware) | Search model / download IPSW / copy URL (`y`) / Update, Erase restore, or Multi-Device parallel flash (`A`) |
 | `s` / `p` | Service (AirPlay) | Start/stop AirPlay Screen Mirroring / toggle `gstreamer` vs `ffplay` |
-| `L` / `O` | Apps / iCloud | Sign in (SAP / HSA2 push & SMS 2FA) or sign out directly inside TUI |
+| `/` / `d` / `i` / `f` | Apps (Store / Installed) | Search App Store / download / download+install `.ipa` / filter installed apps |
+| `p` | iCloud (Find My) | Play Find My sound on selected device |
+| `L` / `O` (or `l` / `o`) | Apps / iCloud | Sign in (SAP / HSA2 push & SMS 2FA) or sign out directly inside TUI |
 | `q` / `Esc` / `F10` | Global | Close modal or quit TUI |
 
 ---
@@ -100,7 +114,7 @@ LiTunes/
 │   ├── litunes-core/      # Shared types, device discovery, navigation sections/sidebar metadata
 │   ├── litunes-media/     # AFC, iTunesDB/SQLite, Playlists, Books, Photos sync, QR Import, App .Trash, Smart Send, ffmpeg, built-in ifuse
 │   ├── litunes-service/   # Storage metrics, diagnostics, AirPlay (rsplay), syslog, pure-Rust backup/pair/location/IPSW
-│   ├── litunes-backup/    # Pure-Rust encrypted/plain backup extractor (crabapple) & 14-category offline exporter
+│   ├── litunes-backup/    # Pure-Rust encrypted/plain backup extractor (crabapple), diff/search/people & 15-category exporter
 │   ├── litunes-apps/      # Installation proxy, IPA install, built-in ipatool-core App Store integration
 │   └── litunes-icloud/    # Native Rust iCloud client (icloud-rs), 12 services & pure-Rust OSM map tile rendering
 ├── apps/
@@ -111,7 +125,7 @@ LiTunes/
 │   ├── ifuse/             # Embedded FUSE3 AFC mounting (GPL-3.0-or-later)
 │   └── rsplay/            # Pure-Rust AirPlay Screen Mirroring receiver
 ├── iphone_frida_test/     # USB protocol reverse-engineering captures & INDEX.md
-├── PKGBUILD               # Arch Linux package recipe (installs litunes-tui & litunes; 0 Python, 0 AUR deps)
+├── PKGBUILD               # Arch Linux package recipe (installs litunes-tui, litunes & shell completions; 0 Python)
 └── litunes.install        # Post-install notice (Disclaimer & usbmuxd reminder)
 ```
 
@@ -136,24 +150,24 @@ The core engine powering `litunes-tui` and `litunes-cli` is **already GUI-ready*
 
 ## Arch Linux Dependencies
 
-LiTunes is **100% native Rust** with **zero Python** and **zero AUR dependencies** (`libimobiledevice`, `libirecovery`, `idevicerestore`, `ifuse`, `ipatool-bin`, `ideviceinstaller`, `python`, `python-pyicloud`, `imagemagick`, and `mpv` are all replaced by built-in Rust crates, and `usbmuxd` itself has a built-in pure-Rust `rusbmux` direct-USB fallback).
+LiTunes has a **native Rust core** with **zero Python and zero Electron** (`libimobiledevice`, `libirecovery`, `idevicerestore`, `ifuse`, `ipatool-bin`, `ideviceinstaller`, `python`, `python-pyicloud`, `imagemagick`, and `mpv` are all replaced by built-in Rust crates, and `usbmuxd` itself has a built-in pure-Rust `rusbmux` direct-USB fallback). Standard OS media/system helpers (`ffmpeg`, `gstreamer`, `fuse3`, `xdg-utils`, `avahi`, `gphoto2`) are used at runtime where appropriate.
 
-### Recommended System Packages (Official Arch Repos)
+### Runtime Dependencies (installed automatically by `litunes-bin` / `PKGBUILD`)
 
 ```bash
-sudo pacman -S --needed fuse3 ffmpeg xdg-utils usbmuxd
+sudo pacman -S --needed usbmuxd fuse3 ffmpeg xdg-utils \
+  gstreamer gst-libav gst-plugins-base gst-plugins-good gst-plugins-bad-libs \
+  avahi gphoto2
 ```
 
+- `icloud-rs-bin` (AUR) — standalone native Rust iCloud CLI (`icloud-rs`, pulled automatically as a dependency of `litunes-bin` and used by `litunes icloud run` passthrough)
+- `usbmuxd` — Linux USB daemon for shared multi-process iOS access (if not running, LiTunes automatically uses its built-in pure-Rust `rusbmux/nusb` direct USB backend)
 - `fuse3` — kernel FUSE support for built-in `ifuse` mounting
 - `ffmpeg` — audio/video transcoding (`anything -> MP4` for Apple TV, ringtones) and `ffplay` fallback for AirPlay Mirroring
 - `xdg-utils` — open files on PC with default desktop applications
-- `usbmuxd` — optional Linux USB daemon for shared multi-process iOS access (if not running, LiTunes automatically uses its built-in pure-Rust `rusbmux/nusb` direct USB backend)
-
-### Optional Packages
-
-- `gstreamer` (`gst-libav`, `gst-plugins-good`) — default AirPlay Screen Mirroring player (`gst-launch-1.0`)
-- `avahi` — optional system mDNS advertisement for AirPlay (pure-Rust `mdns-sd` fallback is built-in)
-- `gphoto2` — optional Camera Roll (`/DCIM`) PTP delete fallback
+- `gstreamer`, `gst-libav`, `gst-plugins-base`, `gst-plugins-good`, `gst-plugins-bad-libs` — default AirPlay Screen Mirroring player (`gst-launch-1.0`, including `h264parse` from `gst-plugins-bad-libs`)
+- `avahi` — system mDNS advertisement for AirPlay (pure-Rust `mdns-sd` fallback is built-in when `avahi-daemon` is inactive)
+- `gphoto2` — Camera Roll (`/DCIM`) PTP deletion
 
 If you use the system `usbmuxd` daemon (it is udev/socket-activated and has no `[Install]` section), start it with:
 
@@ -238,7 +252,11 @@ git clone https://github.com/molnari811023/LiTunes.git
 cd LiTunes
 
 # 2. Install Arch Linux system dependencies (+ rust)
-sudo pacman -S --needed rust fuse3 ffmpeg xdg-utils usbmuxd gstreamer gst-libav gst-plugins-good
+sudo pacman -S --needed rust usbmuxd fuse3 ffmpeg xdg-utils \
+  gstreamer gst-libav gst-plugins-base gst-plugins-good gst-plugins-bad-libs \
+  avahi gphoto2
+# And install icloud-rs-bin from AUR if you also want the standalone `icloud-rs` CLI:
+yay -S --needed icloud-rs-bin
 sudo systemctl start usbmuxd.service   # optional; built-in rusbmux works without a daemon too
 
 # 3. Build all crates and apps (or run directly)

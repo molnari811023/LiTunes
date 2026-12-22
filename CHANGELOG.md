@@ -2,6 +2,25 @@
 
 All notable changes to **LiTunes** are documented in this file.
 
+## [0.3.1] - 2026-12-22
+
+### Added
+- **Wi-Fi Keep-Awake Power Assertion (`crates/litunes-core/src/assertion.rs`):** Acquires and auto-renews `com.apple.mobile.assertion_agent` (`AMDPowerAssertionTypeWirelessSync`, renewed every 10 minutes) during both Wi-Fi backups and Wi-Fi media syncs to prevent `early eof` drops on screen lock.
+- **Deleted SMS/iMessage Recovery (`recovered_messages.json`/`.txt`/`.csv`/`.html`):** Extracts iOS 16+ recently deleted (`chat_recoverable_message_join`) and orphaned `message` rows from backup `sms.db` alongside regular messages, reporting DB errors as warnings.
+- **Podcasts Backup Export (`podcasts`):** Extracts `MTLibrary.sqlite` and exports `Podcasts.opml`, `Podcasts.csv`, `Podcast_episodes.csv`, and `podcasts.json` (also wired into TUI `Service → Backup`).
+- **Backup Integrity & Anomaly Verification (`backup-verify`):** Checks root plists (`Status.plist` `SnapshotState`), missing `<xx>/<fileID>` blobs, on-disk orphan blobs, and SHA-1 `Digest` verification across plain and encrypted backups (CLI + TUI).
+- **Backup File Search, Largest Files, Replace & Delete (`backup-files`, `backup-replace`, `backup-delete`):** Search `Manifest.db` with SQLite `LIKE` wildcards (`%`/`_`) and `--largest` size sorting, or replace/delete individual files inside both plain and encrypted backups (re-encrypts payload with original `ProtectionClass` + `EncryptionKey`, updates `Size` + SHA-1 `Digest`, and atomically re-encrypts `Manifest.db` with `ManifestKey`; also wired into TUI `Service → Backup`).
+- **Backup Diff, Unified Search & People Timeline (`backup-diff`, `backup-search`, `backup-people`, `backup-person`):** Compare two `Manifest.db` snapshots, search across all exported backup categories, list merged People across SMS/iMessage + WhatsApp + Calls, and export one person's chronological timeline as HTML, CSV, and JSON.
+- **Hardlink-Safe Backup History & `systemd --user` Scheduler (`backup-snapshot`, `backup-schedule`):** Hardlinks immutable `00/`..`ff/` payload blobs (with cross-device copy fallback) while always copying root SQLite/plist metadata (`Manifest.db*`, `*.plist`) so historical snapshots cannot be corrupted by subsequent incremental backups; generates `systemd --user` `.service` + `.timer` units with optional non-fatal `notify-send`.
+- **Custom Backup Extraction & Parallel Decryption (`--file`, `--domain`, `--relative`, `--workers`):** Filter any arbitrary file or domain from an encrypted or plain backup and decrypt large media sets in parallel using `std::thread::scope`.
+- **Pairing File Manager (`pairing-export`, `pairing-apps`, `pairing-push`):** Export Lockdown or iOS 17.4+ Remote Pairing (`--remote`, `RPPairing`) files atomically with `0600` permissions (refusing symlinks), list installed sideload/debug apps (`SideStore`, `LiveContainer`, `StikDebug`, `Feather`, `Protokolle`, `KSign`, `SparseBox`, etc.), and push pairing records straight into `/Documents` via HouseArrest AFC.
+- **Parallel Multi-Device IPSW Flash (`firmware-apply --all --yes`):** Flashes all connected USB iOS devices in parallel using the same IPSW.
+- **Atomic Incremental `/DCIM` Pull (`pull-camera`):** Streams to `.part` + `sync_all` + atomic `rename`, cleans up stale `.part` files, skips identical-size files, saves size mismatches non-destructively as `<stem>_new.<ext>`, and strips invisible iOS Unicode bidi control characters (`\u{200E}`, `\u{200F}`, `\u{202A}..=\u{202E}`, `\u{2066}..=\u{2069}`).
+- **`.prc` (Mobipocket PRC → EPUB) Auto-Conversion:** Added `.prc` support in Apple Books upload and Smart Send.
+- **CSV Formula-Injection Protection (`sanitize_csv_cell`):** Prefixes dangerous leading formula characters (`=`, `+`, `-`, `@`, `\t`, `\r`) with `'` in all CSV exports while preserving signed numeric values.
+- **Shell Completions (`litunes completions bash|zsh|fish|elvish|powershell`):** Built-in `clap_complete` generator (also installed by `PKGBUILD`).
+- **Size-Optimized Release Profile (`[profile.release]` + `[profile.release-fast]`):** `opt-level = "s"`, `lto = true`, `codegen-units = 1`, `strip = "symbols"` shrinks `litunes` from ~45 MB to ~20 MB.
+
 ## [0.3.0] - 2026-12-20
 
 ### Added

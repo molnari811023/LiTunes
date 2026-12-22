@@ -163,7 +163,7 @@ pub fn supported_categories() -> Vec<MediaCategoryInfo> {
             supports_list: true,
             supports_add: false,
             supports_pull: true,
-            supports_remove: false,
+            supports_remove: true,
         },
         MediaCategoryInfo {
             kind: MediaKind::AppDocuments,

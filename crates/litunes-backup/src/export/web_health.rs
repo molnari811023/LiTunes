@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 
 use crate::util::{
     ExportedFile, apple_datetime, fmt_apple_iso, fmt_apple_ts, has_table, html_escape, open_ro,
-    parse_plist_date_str, pick, table_records, value_as_bool, value_as_f64, value_as_i64,
-    value_as_str, write_csv, write_json, write_text, xml_escape,
+    parse_plist_date_str, pick, table_columns, table_records, value_as_bool, value_as_f64,
+    value_as_i64, value_as_str, write_csv, write_json, write_text, xml_escape,
 };
 
 const READING_LIST_SPECIAL_ID: i64 = 3;
@@ -724,4 +724,198 @@ pub fn export_health(
         ));
     }
     Ok((xml_records.len(), warnings, files))
+}
+
+/// Export Apple Podcasts subscriptions (`MTLibrary.sqlite`) as OPML 2.0 + CSV + JSON.
+pub fn export_podcasts(
+    db_path: &Path,
+    out_dir: &Path,
+) -> Result<(usize, Vec<String>, Vec<ExportedFile>)> {
+    if !db_path.exists() {
+        return Ok((0, vec![format!("missing: {}", db_path.display())], vec![]));
+    }
+    fs::create_dir_all(out_dir)?;
+    let con = open_ro(db_path)?;
+    if !has_table(&con, "ZMTPODCAST") {
+        return Ok((0, vec!["ZMTPODCAST table not found in MTLibrary.sqlite".into()], vec![]));
+    }
+
+    let pcols = table_columns(&con, "ZMTPODCAST");
+    let p_title = if pcols.contains("ZTITLE") { "COALESCE(ZTITLE, '')" } else { "''" };
+    let p_author = if pcols.contains("ZAUTHOR") { "COALESCE(ZAUTHOR, '')" } else { "''" };
+    let p_feed = if pcols.contains("ZFEEDURL") { "COALESCE(ZFEEDURL, '')" } else { "''" };
+    let p_web = if pcols.contains("ZWEBPAGEURL") { "COALESCE(ZWEBPAGEURL, '')" } else { "''" };
+    let p_sub = if pcols.contains("ZSUBSCRIBED") { "COALESCE(ZSUBSCRIBED, 1)" } else { "1" };
+    let p_added = if pcols.contains("ZADDEDDATE") { "ZADDEDDATE" } else { "NULL" };
+    let p_last = if pcols.contains("ZLASTTOUCHEDDATE") { "ZLASTTOUCHEDDATE" } else { "NULL" };
+
+    let sql = format!(
+        "SELECT Z_PK, {p_title}, {p_author}, {p_feed}, {p_web}, {p_sub}, {p_added}, {p_last} \
+         FROM ZMTPODCAST ORDER BY {p_title} COLLATE NOCASE ASC"
+    );
+
+    let mut shows_by_pk = std::collections::HashMap::<i64, String>::new();
+    let mut show_rows = Vec::new();
+    let mut show_json = Vec::new();
+    let mut opml_outlines = Vec::new();
+
+    if let Ok(mut stmt) = con.prepare(&sql)
+        && let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1).unwrap_or_default(),
+                r.get::<_, String>(2).unwrap_or_default(),
+                r.get::<_, String>(3).unwrap_or_default(),
+                r.get::<_, String>(4).unwrap_or_default(),
+                r.get::<_, i64>(5).unwrap_or(1),
+                r.get::<_, Option<f64>>(6).ok().flatten(),
+                r.get::<_, Option<f64>>(7).ok().flatten(),
+            ))
+        })
+    {
+        for row in rows.flatten() {
+            let (pk, title, author, feed_url, web_url, subscribed, added, last_played) = row;
+            shows_by_pk.insert(pk, title.clone());
+            let added_str = fmt_apple_ts(added);
+            let last_str = fmt_apple_ts(last_played);
+            let followed = subscribed != 0;
+            show_rows.push(vec![
+                title.clone(),
+                author.clone(),
+                followed.to_string(),
+                feed_url.clone(),
+                web_url.clone(),
+                added_str.clone(),
+                last_str.clone(),
+            ]);
+            show_json.push(json!({
+                "id": pk,
+                "title": title,
+                "author": author,
+                "followed": followed,
+                "feed_url": feed_url,
+                "website": web_url,
+                "added": added_str,
+                "last_played": last_str,
+            }));
+            if followed && !feed_url.trim().is_empty() {
+                let html_attr = if !web_url.trim().is_empty() {
+                    format!(" htmlUrl=\"{}\"", xml_escape(&web_url))
+                } else {
+                    String::new()
+                };
+                opml_outlines.push(format!(
+                    "      <outline type=\"rss\" text=\"{}\" title=\"{}\" xmlUrl=\"{}\"{html_attr}/>",
+                    xml_escape(&title),
+                    xml_escape(&title),
+                    xml_escape(&feed_url),
+                ));
+            }
+        }
+    }
+
+    let mut episode_rows = Vec::new();
+    if has_table(&con, "ZMTEPISODE") {
+        let ecols = table_columns(&con, "ZMTEPISODE");
+        let e_pod = if ecols.contains("ZPODCAST") { "ZPODCAST" } else { "0" };
+        let e_title = if ecols.contains("ZTITLE") { "COALESCE(ZTITLE, '')" } else { "''" };
+        let e_pub = if ecols.contains("ZPUBDATE") { "ZPUBDATE" } else { "NULL" };
+        let e_dur = if ecols.contains("ZDURATION") { "COALESCE(ZDURATION, 0)" } else { "0" };
+        let e_pc = if ecols.contains("ZPLAYCOUNT") { "COALESCE(ZPLAYCOUNT, 0)" } else { "0" };
+        let e_ps = if ecols.contains("ZPLAYSTATE") { "COALESCE(ZPLAYSTATE, 0)" } else { "0" };
+        let e_enc = if ecols.contains("ZENCLOSUREURL") { "COALESCE(ZENCLOSUREURL, '')" } else { "''" };
+        let esql = format!(
+            "SELECT {e_pod}, {e_title}, {e_pub}, {e_dur}, {e_pc}, {e_ps}, {e_enc} \
+             FROM ZMTEPISODE ORDER BY {e_pub} DESC"
+        );
+        if let Ok(mut stmt) = con.prepare(&esql)
+            && let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0).unwrap_or(0),
+                    r.get::<_, String>(1).unwrap_or_default(),
+                    r.get::<_, Option<f64>>(2).ok().flatten(),
+                    r.get::<_, f64>(3).unwrap_or(0.0),
+                    r.get::<_, i64>(4).unwrap_or(0),
+                    r.get::<_, i64>(5).unwrap_or(0),
+                    r.get::<_, String>(6).unwrap_or_default(),
+                ))
+            })
+        {
+            for row in rows.flatten() {
+                let (pod_pk, title, pubdate, dur, play_count, play_state, enc_url) = row;
+                let pod_name = shows_by_pk.get(&pod_pk).cloned().unwrap_or_default();
+                let state = match play_state {
+                    0 => "played",
+                    1 => "in_progress",
+                    _ => "unplayed",
+                };
+                episode_rows.push(vec![
+                    pod_name,
+                    title,
+                    fmt_apple_ts(pubdate),
+                    format!("{dur:.0}"),
+                    play_count.to_string(),
+                    state.to_string(),
+                    enc_url,
+                ]);
+            }
+        }
+    }
+
+    let mut opml = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<opml version=\"2.0\">\n  <head>\n    <title>iPhone Podcasts (LiTunes Export)</title>\n  </head>\n  <body>\n    <outline text=\"Podcasts\">\n",
+    );
+    for line in &opml_outlines {
+        opml.push_str(line);
+        opml.push('\n');
+    }
+    opml.push_str("    </outline>\n  </body>\n</opml>\n");
+
+    let mut files = vec![
+        write_text(
+            &out_dir.join("Podcasts.opml"),
+            &opml,
+            Some("opml"),
+            Some(opml_outlines.len()),
+        )?,
+        write_csv(
+            &out_dir.join("Podcasts.csv"),
+            &[
+                "title",
+                "author",
+                "followed",
+                "feed_url",
+                "website",
+                "added",
+                "last_played",
+            ],
+            &show_rows,
+        )?,
+        write_json(
+            &out_dir.join("podcasts.json"),
+            &show_json,
+            Some(show_json.len()),
+        )?,
+    ];
+    if !episode_rows.is_empty() {
+        files.push(write_csv(
+            &out_dir.join("Podcast_episodes.csv"),
+            &[
+                "podcast",
+                "title",
+                "published",
+                "duration_sec",
+                "play_count",
+                "state",
+                "audio_url",
+            ],
+            &episode_rows,
+        )?);
+    }
+
+    let mut warnings = Vec::new();
+    if show_rows.is_empty() {
+        warnings.push("no podcast subscriptions found in MTLibrary.sqlite".into());
+    }
+    Ok((show_rows.len(), warnings, files))
 }

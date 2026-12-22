@@ -28,6 +28,7 @@ pub const EXPORT_CATEGORIES: &[&str] = &[
     "journal",
     "books-annotations",
     "preview-documents",
+    "podcasts",
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -186,6 +187,11 @@ pub fn export_backup(
             "preview-documents",
             "preview-documents",
             productivity::export_preview_documents,
+        ),
+        (
+            "podcasts",
+            "podcasts/MTLibrary.sqlite",
+            web_health::export_podcasts,
         ),
     ];
 

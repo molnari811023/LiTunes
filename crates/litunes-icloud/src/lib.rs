@@ -265,8 +265,8 @@ async fn authenticated_client(apple_id: Option<&str>) -> Result<IcloudClient> {
 }
 
 fn prompt_line(prompt: &str) -> Result<String> {
-    print!("{prompt}");
-    io::stdout().flush()?;
+    eprint!("{prompt}");
+    io::stderr().flush()?;
     let mut buf = String::new();
     io::stdin().read_line(&mut buf)?;
     Ok(buf.trim().to_string())
@@ -924,10 +924,19 @@ pub async fn photo_download(
             .with_context(|| format!("creating {}", parent.display()))?;
     }
     let client = authenticated_client(apple_id).await?;
-    client
-        .photos()
-        .map_err(|e| anyhow!("{e}"))?
-        .download(photo_id, local_path)
+    let photos = client.photos().map_err(|e| anyhow!("{e}"))?;
+    let download_url = if photo_id.starts_with("https://") || photo_id.starts_with("http://") {
+        photo_id.to_string()
+    } else {
+        let assets = photos.list(200).await.map_err(|e| anyhow!("{e}"))?;
+        assets
+            .into_iter()
+            .find(|a| a.id == photo_id || a.filename == photo_id)
+            .and_then(|a| a.download_url)
+            .ok_or_else(|| anyhow!("No download URL found for iCloud photo '{photo_id}'"))?
+    };
+    photos
+        .download(&download_url, local_path)
         .await
         .map_err(|e| anyhow!("{e}"))?;
     Ok(local_path.to_path_buf())

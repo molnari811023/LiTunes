@@ -9,9 +9,9 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 
 use crate::util::{
-    ExportedFile, decode_attributed_body, fmt_apple_ts, has_table, image_extension, is_jpeg,
-    open_ro, resolve_attachment_path, safe_filename, table_columns, vcard_fold, write_binary,
-    write_csv, write_json, write_text,
+    ExportedFile, decode_attributed_body, fmt_apple_ts, has_table, html_escape, image_extension,
+    is_jpeg, open_ro, resolve_attachment_path, safe_filename, table_columns, vcard_fold,
+    write_binary, write_csv, write_json, write_text,
 };
 
 pub fn export_contacts(
@@ -519,8 +519,245 @@ pub fn export_messages(
             "{missing_attachments} attachment file(s) were not found in the extracted SMS tree"
         ));
     }
+    match export_recovered_messages(db_path, out_dir) {
+        Ok(rec_files) => files.extend(rec_files),
+        Err(e) => warnings.push(format!("recovered messages scan skipped: {e:#}")),
+    }
     files.extend(att_files);
     Ok((items.len(), warnings, files))
+}
+
+/// Scan `sms.db` for iOS 16+ "Recently Deleted" (`chat_recoverable_message_join`)
+/// and orphaned messages (`message` rows not referenced in `chat_message_join`).
+fn export_recovered_messages(db_path: &Path, out_dir: &Path) -> Result<Vec<ExportedFile>> {
+    let con = open_ro(db_path)?;
+    if !has_table(&con, "message") {
+        return Ok(Vec::new());
+    }
+    let mcols = table_columns(&con, "message");
+    let has_attr = mcols.contains("attributedBody");
+    let attr_sel = if has_attr { "m.attributedBody" } else { "NULL" };
+    let has_rec_table = has_table(&con, "chat_recoverable_message_join");
+    let has_cmj = has_table(&con, "chat_message_join");
+    let has_chat = has_table(&con, "chat");
+
+    let mut recovered_json = Vec::new();
+    let mut recovered_csv = Vec::new();
+    let mut recovered_txt = String::new();
+    let mut seen_ids = std::collections::HashSet::<i64>::new();
+
+    if has_rec_table {
+        let rcols = table_columns(&con, "chat_recoverable_message_join");
+        let del_sel = if rcols.contains("delete_date") {
+            "r.delete_date"
+        } else {
+            "NULL"
+        };
+        let chat_join = if has_chat {
+            "LEFT JOIN chat c ON c.ROWID = r.chat_id"
+        } else {
+            ""
+        };
+        let chat_sel = if has_chat {
+            "COALESCE(c.chat_identifier, h.id, '')"
+        } else {
+            "COALESCE(h.id, '')"
+        };
+        let sql = format!(
+            "SELECT m.ROWID, m.text, {attr_sel}, COALESCE(m.is_from_me, 0),
+                    COALESCE(m.service, ''), m.date, {del_sel}, {chat_sel}
+             FROM chat_recoverable_message_join r
+             JOIN message m ON m.ROWID = r.message_id
+             LEFT JOIN handle h ON h.ROWID = m.handle_id
+             {chat_join}
+             ORDER BY m.date ASC, m.ROWID ASC"
+        );
+        if let Ok(mut stmt) = con.prepare(&sql)
+            && let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<Vec<u8>>>(2)?,
+                    r.get::<_, i64>(3).unwrap_or(0),
+                    r.get::<_, String>(4).unwrap_or_default(),
+                    r.get::<_, Option<f64>>(5).ok().flatten(),
+                    r.get::<_, Option<f64>>(6).ok().flatten(),
+                    r.get::<_, String>(7).unwrap_or_default(),
+                ))
+            })
+        {
+            for row in rows.flatten() {
+                let (rowid, mut text, attr_body, is_from_me, service, date, del_date, peer) = row;
+                seen_ids.insert(rowid);
+                if text.is_none()
+                    && let Some(blob) = attr_body.as_deref()
+                {
+                    text = decode_attributed_body(blob);
+                }
+                let body = text.unwrap_or_else(|| "<non-text/attachment>".to_string());
+                let ts = fmt_apple_ts(date);
+                let deleted_at = fmt_apple_ts(del_date);
+                let direction = if is_from_me != 0 { "Me" } else { peer.as_str() };
+                recovered_json.push(json!({
+                    "id": rowid,
+                    "source": "recently_deleted",
+                    "timestamp": ts,
+                    "deleted_at": deleted_at,
+                    "peer": peer,
+                    "is_from_me": is_from_me != 0,
+                    "service": service,
+                    "text": body,
+                }));
+                recovered_csv.push(vec![
+                    rowid.to_string(),
+                    "recently_deleted".to_string(),
+                    ts.clone(),
+                    deleted_at.clone(),
+                    direction.to_string(),
+                    service.clone(),
+                    body.clone(),
+                ]);
+                recovered_txt.push_str(&format!(
+                    "[{ts}] [DELETED {deleted_at}] ({service}) {direction}: {body}\n"
+                ));
+            }
+        }
+    }
+
+    if has_cmj {
+        let sql = format!(
+            "SELECT m.ROWID, m.text, {attr_sel}, COALESCE(m.is_from_me, 0),
+                    COALESCE(m.service, ''), m.date, COALESCE(h.id, '')
+             FROM message m
+             LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+             LEFT JOIN handle h ON h.ROWID = m.handle_id
+             WHERE cmj.message_id IS NULL
+             ORDER BY m.date ASC, m.ROWID ASC"
+        );
+        if let Ok(mut stmt) = con.prepare(&sql)
+            && let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<Vec<u8>>>(2)?,
+                    r.get::<_, i64>(3).unwrap_or(0),
+                    r.get::<_, String>(4).unwrap_or_default(),
+                    r.get::<_, Option<f64>>(5).ok().flatten(),
+                    r.get::<_, String>(6).unwrap_or_default(),
+                ))
+            })
+        {
+            for row in rows.flatten() {
+                let (rowid, mut text, attr_body, is_from_me, service, date, peer) = row;
+                if !seen_ids.insert(rowid) {
+                    continue;
+                }
+                if text.is_none()
+                    && let Some(blob) = attr_body.as_deref()
+                {
+                    text = decode_attributed_body(blob);
+                }
+                let Some(body) = text.filter(|t| !t.trim().is_empty()) else {
+                    continue;
+                };
+                let ts = fmt_apple_ts(date);
+                let direction = if is_from_me != 0 { "Me" } else { peer.as_str() };
+                recovered_json.push(json!({
+                    "id": rowid,
+                    "source": "orphaned",
+                    "timestamp": ts,
+                    "deleted_at": "",
+                    "peer": peer,
+                    "is_from_me": is_from_me != 0,
+                    "service": service,
+                    "text": body,
+                }));
+                recovered_csv.push(vec![
+                    rowid.to_string(),
+                    "orphaned".to_string(),
+                    ts.clone(),
+                    String::new(),
+                    direction.to_string(),
+                    service.clone(),
+                    body.clone(),
+                ]);
+                recovered_txt.push_str(&format!(
+                    "[{ts}] [ORPHANED] ({service}) {direction}: {body}\n"
+                ));
+            }
+        }
+    }
+
+    if recovered_json.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut html = String::from(
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <title>Recovered Messages (LiTunes)</title>\
+         <style>body{font-family:system-ui,sans-serif;max-width:820px;margin:24px auto;padding:0 16px;background:#f7f7f9;color:#1d1d1f}\
+         .msg{margin:10px 0;padding:10px 14px;border-radius:14px;max-width:78%;line-height:1.4}\
+         .me{background:#007aff;color:#fff;margin-left:auto}\
+         .them{background:#e5e5ea;color:#1d1d1f;margin-right:auto}\
+         .meta{font-size:12px;opacity:.72;margin-bottom:4px}</style></head><body>\
+         <h1>Recovered Messages</h1>",
+    );
+    for row in &recovered_csv {
+        let source = &row[1];
+        let ts = &row[2];
+        let del = &row[3];
+        let dir = &row[4];
+        let svc = &row[5];
+        let body = &row[6];
+        let cls = if dir == "Me" { "msg me" } else { "msg them" };
+        let del_tag = if del.is_empty() {
+            String::new()
+        } else {
+            format!(" · deleted {del}")
+        };
+        html.push_str(&format!(
+            "<div class=\"{cls}\"><div class=\"meta\">{} · {} ({}){}</div><div>{}</div></div>\n",
+            html_escape(dir),
+            html_escape(ts),
+            html_escape(svc),
+            html_escape(&format!(" · {source}{del_tag}")),
+            html_escape(body).replace('\n', "<br>"),
+        ));
+    }
+    html.push_str("</body></html>\n");
+
+    Ok(vec![
+        write_json(
+            &out_dir.join("recovered_messages.json"),
+            &recovered_json,
+            Some(recovered_json.len()),
+        )?,
+        write_text(
+            &out_dir.join("recovered_messages.txt"),
+            &recovered_txt,
+            Some("txt"),
+            Some(recovered_json.len()),
+        )?,
+        write_text(
+            &out_dir.join("recovered_messages.html"),
+            &html,
+            Some("html"),
+            Some(recovered_json.len()),
+        )?,
+        write_csv(
+            &out_dir.join("recovered_messages.csv"),
+            &[
+                "id",
+                "source",
+                "timestamp",
+                "deleted_at",
+                "direction",
+                "service",
+                "text",
+            ],
+            &recovered_csv,
+        )?,
+    ])
 }
 
 pub fn export_calls(

@@ -311,8 +311,8 @@ pub async fn store_auth_login(
     let email = match email.map(str::trim).filter(|s| !s.is_empty()) {
         Some(e) => e.to_string(),
         None => {
-            print!("App Store Apple ID: ");
-            std::io::stdout().flush()?;
+            eprint!("App Store Apple ID: ");
+            std::io::stderr().flush()?;
             let mut buf = String::new();
             std::io::stdin().read_line(&mut buf)?;
             let trimmed = buf.trim().to_string();
@@ -353,8 +353,8 @@ pub async fn store_auth_login(
         Err(ipatool_core::error::ClientError::Store(
             ipatool_core::error::StoreError::AuthCodeRequired,
         )) if auth_code.is_none() => {
-            print!("Two-factor code (6 digits): ");
-            std::io::stdout().flush()?;
+            eprint!("Two-factor code (6 digits): ");
+            std::io::stderr().flush()?;
             let mut buf = String::new();
             std::io::stdin().read_line(&mut buf)?;
             let code = buf.trim();

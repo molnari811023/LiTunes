@@ -489,8 +489,8 @@ pub fn unmount_media(afc_mount: &Path, out_dir: &Path) -> Result<MountReport> {
 }
 
 /// Mounts the iPhone via `ifuse` and builds a categorized virtual symlink tree (Music, Audiobooks,
-/// Podcasts, Movies, Ringtones, Books, Camera, SyncedPhotos, VoiceMemos), or exports files with
-/// embedded cover art when `export_dir` is provided.
+/// Podcasts, Movies, Ringtones, Books, Camera, SyncedPhotos — Voice Memos are backup-only on iOS 26+
+/// and intentionally not mounted), or exports files with embedded cover art when `export_dir` is provided.
 pub fn mount_media(
     udid: Option<&str>,
     afc_mount: &Path,

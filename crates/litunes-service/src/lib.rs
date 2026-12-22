@@ -2,24 +2,34 @@
 
 pub mod airplay;
 pub mod backup_firmware;
+pub mod backup_history;
 pub mod diagnostics;
 pub mod extra_diag;
+pub mod pairing_files;
 pub mod springboard;
 
 pub use airplay::{
     AirPlayConfig, AirPlayEvent, AirPlayHandle, AirPlayPlayer, run_airplay_until_ctrl_c,
     start_airplay_receiver,
 };
+pub use backup_history::{
+    BackupSnapshotReport, SystemdScheduleReport, create_backup_snapshot,
+    generate_backup_systemd_units,
+};
 
 pub use backup_firmware::{
     BackupCategory, BackupDirInfo, FirmwareCatalog, IpswDeviceMatch, IpswRelease,
-    ServiceCommandResult, UdevRuleReport, backup_encryption, backup_file_id, dev_screenshot,
-    dev_set_location, discover_network_devices, download_ipsw_url_cancellable,
-    erase_device_factory_reset, export_backup_data, extract_backup, firmware_apply,
-    firmware_download, firmware_status, inspect_backup_dir, list_ipsw_firmwares, list_profiles,
-    pair_device, parse_backup_categories, run_backup, run_backup_filtered,
-    run_backup_restore_streaming, run_backup_streaming, run_backup_streaming_filtered,
-    run_idevicerestore_streaming, search_ipsw_device_catalog, udev_rule,
+    MultiFlashDeviceResult, MultiFlashReport, ServiceCommandResult, UdevRuleReport,
+    backup_encryption, backup_file_id, delete_backup_manifest_file, dev_screenshot,
+    dev_set_location, diff_backup_snapshots, discover_network_devices,
+    download_ipsw_url_cancellable, erase_device_factory_reset, export_backup_data,
+    export_backup_person, extract_backup, extract_backup_filtered, firmware_apply,
+    firmware_apply_multi, firmware_download, firmware_status, inspect_backup_dir,
+    list_backup_people, list_ipsw_firmwares, list_profiles, pair_device, parse_backup_categories,
+    replace_backup_manifest_file, run_backup, run_backup_filtered, run_backup_restore_streaming,
+    run_backup_streaming, run_backup_streaming_filtered, run_idevicerestore_streaming,
+    search_backup_export, search_backup_manifest_files, search_ipsw_device_catalog, udev_rule,
+    verify_backup_dir,
 };
 pub use diagnostics::{
     CrashlogsReport, DeviceDateInfo, PowerAction, PowerActionReport, SpeedtestReport,
@@ -31,6 +41,11 @@ pub use extra_diag::{
     PairCheckReport, TestAllReport, check_jailbreak, decode_signed_ma, get_wifi_connections,
     lockwatch, pair_check, read_cable_info, read_gallery_summary, reveal_developer_mode_menu,
     run_test_all, set_wifi_connections,
+};
+pub use pairing_files::{
+    KNOWN_PAIRING_APPS, PairingAppTarget, PairingExportReport, PairingPushReport,
+    export_pairing_file, known_pairing_target_path, list_pairing_target_apps,
+    push_pairing_file_to_app,
 };
 pub use springboard::{
     AppIconReport, PreviewMode, SpringBoardLayoutReport, WallpaperPreviewReport, export_app_icon,

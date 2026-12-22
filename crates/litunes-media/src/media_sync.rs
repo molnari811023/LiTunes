@@ -910,7 +910,18 @@ where
     .await
     .context("media preparation task panicked")??;
 
-    let (_dev, provider) = connect_provider(udid).await?;
+    let (dev, provider) = connect_provider(udid).await?;
+    let _wifi_assertion = if dev.transport == litunes_core::TransportKind::Network {
+        litunes_core::acquire_wireless_sync_assertion(
+            &*provider,
+            "LiTunesMediaSync",
+            "LiTunes wireless media sync power assertion",
+        )
+        .await
+        .ok()
+    } else {
+        None
+    };
     let mut afc = idevice::afc::AfcClient::connect(&*provider)
         .await
         .context("connecting AFC")?;
@@ -1163,7 +1174,18 @@ pub(crate) async fn run_media_metadata_mutation<F>(
 where
     F: FnOnce(u32, Option<(i64, i64)>) -> Result<Vec<u8>>,
 {
-    let (_dev, provider) = connect_provider(udid).await?;
+    let (dev, provider) = connect_provider(udid).await?;
+    let _wifi_assertion = if dev.transport == litunes_core::TransportKind::Network {
+        litunes_core::acquire_wireless_sync_assertion(
+            &*provider,
+            "LiTunesMediaSync",
+            "LiTunes wireless media sync power assertion",
+        )
+        .await
+        .ok()
+    } else {
+        None
+    };
     let mut afc = idevice::afc::AfcClient::connect(&*provider)
         .await
         .context("connecting AFC")?;

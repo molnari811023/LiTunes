@@ -249,6 +249,22 @@ pub fn write_text(
     })
 }
 
+/// Guard CSV cells against spreadsheet formula injection (`=`, `+`, `-`, `@`, `\t`, `\r`)
+/// while leaving pure signed numbers (e.g. GPS coordinates like `-12.345`) untouched.
+pub fn sanitize_csv_cell(s: &str) -> std::borrow::Cow<'_, str> {
+    let Some(first) = s.chars().next() else {
+        return std::borrow::Cow::Borrowed(s);
+    };
+    let risky = matches!(first, '=' | '+' | '-' | '@' | '\t' | '\r');
+    if !risky {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    if (first == '-' || first == '+') && s.trim().parse::<f64>().is_ok() {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    std::borrow::Cow::Owned(format!("'{s}"))
+}
+
 pub fn write_csv(path: &Path, header: &[&str], rows: &[Vec<String>]) -> Result<ExportedFile> {
     let mut buf = String::new();
     buf.push_str(
@@ -262,7 +278,7 @@ pub fn write_csv(path: &Path, header: &[&str], rows: &[Vec<String>]) -> Result<E
     for row in rows {
         buf.push_str(
             &row.iter()
-                .map(|c| csv_escape(c))
+                .map(|c| csv_escape(&sanitize_csv_cell(c)))
                 .collect::<Vec<_>>()
                 .join(","),
         );
@@ -833,5 +849,16 @@ mod tests {
         assert_eq!(lines[0].len(), 75);
         assert!(lines[1].starts_with(' '));
         assert_eq!(lines[1].len(), 75);
+    }
+
+    #[test]
+    fn sanitize_csv_cell_guards_formulas_and_preserves_signed_numbers() {
+        assert_eq!(sanitize_csv_cell("=HYPERLINK(\"x\")"), "'=HYPERLINK(\"x\")");
+        assert_eq!(sanitize_csv_cell("+cmd|' /C calc'!A0"), "'+cmd|' /C calc'!A0");
+        assert_eq!(sanitize_csv_cell("@SUM(1,2)"), "'@SUM(1,2)");
+        assert_eq!(sanitize_csv_cell("-2+3"), "'-2+3");
+        assert_eq!(sanitize_csv_cell("-12.345"), "-12.345");
+        assert_eq!(sanitize_csv_cell("+42"), "+42");
+        assert_eq!(sanitize_csv_cell("Normal text"), "Normal text");
     }
 }

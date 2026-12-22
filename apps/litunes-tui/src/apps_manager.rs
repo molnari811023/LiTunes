@@ -798,7 +798,7 @@ pub fn render_apps_pane(f: &mut Frame, area: Rect, sidebar_idx: usize, state: &A
                 if state.store_query.is_empty() { "-" } else { &state.store_query },
                 state.auth_summary
             ))
-            .block(Block::default().borders(Borders::ALL).title(" App Store (ipatool + iTunes Search) "));
+            .block(Block::default().borders(Borders::ALL).title(" App Store (built-in ipatool-core) "));
             f.render_widget(info, split[0]);
 
             let items: Vec<ListItem> = state

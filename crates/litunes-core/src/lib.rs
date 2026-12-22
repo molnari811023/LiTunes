@@ -1,6 +1,7 @@
 //! UI-agnostic core models, navigation layout, JSON response envelopes,
 //! and USB/Wi-Fi iPhone discovery for LiTunes.
 
+pub mod assertion;
 pub mod direct_usb;
 pub mod openroot;
 pub mod report;
@@ -17,6 +18,7 @@ use idevice::{
 };
 use serde::{Deserialize, Serialize};
 
+pub use assertion::{WirelessSyncAssertion, acquire_wireless_sync_assertion};
 pub use wifi::{LockdownDirStatus, WifiEndpoint, WifiSource};
 
 /// Top-level header sections shared by TUI and future GUI frontends.

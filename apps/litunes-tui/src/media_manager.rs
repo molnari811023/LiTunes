@@ -7,12 +7,13 @@
 use litunes_apps::InstalledApp;
 use litunes_core::Section;
 use litunes_media::{
-    GroupedMediaListing, MediaKind, MusicLibrary, PhoneBrowseItem,
+    GroupedMediaListing, MediaEditPatch, MediaKind, MusicLibrary, PhoneBrowseItem,
     PhoneItemCapabilities, PlaylistEntry, QrImportServer, SmartSendAssignment, SmartSendPlan,
-    browse_app_documents, browse_phone_category,
-    execute_smart_send_with_progress, list_app_documents, list_audiobooks, list_file_sharing_apps,
-    list_music, list_playlists, list_podcasts, plan_smart_send, pull_afc_file, pull_app_document,
-    remove_app_document, remove_dcim_gphoto2, remove_media_items, start_qr_import_server,
+    audit_media_category, browse_app_documents, browse_phone_category, clear_media_category,
+    edit_media_item, execute_smart_send_with_progress, list_app_documents, list_audiobooks,
+    list_file_sharing_apps, list_music, list_playlists, list_podcasts, plan_init, plan_smart_send,
+    pull_afc_file, pull_app_document, remove_app_document, remove_dcim_gphoto2,
+    remove_media_items, run_init, start_qr_import_server,
 };
 use ratatui::{
     Frame,
@@ -79,6 +80,24 @@ pub enum MediaModal {
         name: String,
         track_pids: Vec<i64>,
     },
+    EditMetadata {
+        kind: MediaKind,
+        item_id: String,
+        title: String,
+        artist: String,
+        album: String,
+        field: u8,
+    },
+    EditArtwork {
+        kind: MediaKind,
+        item_id: String,
+        item_title: String,
+        path_input: String,
+    },
+    ConfirmClearCategory {
+        kind: MediaKind,
+    },
+    ConfirmInitLibrary,
 }
 
 #[derive(Debug)]
@@ -932,6 +951,139 @@ pub fn spawn_qr_import(files: Vec<PathBuf>, tx: mpsc::UnboundedSender<MediaAsync
             .await
             .map_err(|e| format!("{e:#}"));
         let _ = tx.send(MediaAsyncMsg::QrServerStarted(res));
+    });
+}
+
+pub fn spawn_edit_metadata(
+    udid: Option<String>,
+    kind: MediaKind,
+    item_id: String,
+    title: String,
+    artist: String,
+    album: String,
+    tx: mpsc::UnboundedSender<MediaAsyncMsg>,
+) {
+    tokio::spawn(async move {
+        let patch = MediaEditPatch {
+            title: Some(title).filter(|s| !s.trim().is_empty()),
+            artist: Some(artist).filter(|s| !s.trim().is_empty()),
+            album: Some(album).filter(|s| !s.trim().is_empty()),
+            genre: None,
+            year: None,
+            track_number: None,
+            cover_image: None,
+        };
+        let res = edit_media_item(udid.as_deref(), kind, &item_id, patch, "litunes")
+            .await
+            .map(|r| {
+                format!(
+                    "Updated {} item {} ({})",
+                    r.category,
+                    r.item_id,
+                    r.updated_fields.join(", ")
+                )
+            })
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(MediaAsyncMsg::ActionDone {
+            msg: res,
+            refresh_after: true,
+        });
+    });
+}
+
+pub fn spawn_edit_artwork(
+    udid: Option<String>,
+    kind: MediaKind,
+    item_id: String,
+    cover_path: PathBuf,
+    tx: mpsc::UnboundedSender<MediaAsyncMsg>,
+) {
+    tokio::spawn(async move {
+        let patch = MediaEditPatch {
+            title: None,
+            artist: None,
+            album: None,
+            genre: None,
+            year: None,
+            track_number: None,
+            cover_image: Some(cover_path),
+        };
+        let res = edit_media_item(udid.as_deref(), kind, &item_id, patch, "litunes")
+            .await
+            .map(|r| format!("Updated artwork for {} item {}", r.category, r.item_id))
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(MediaAsyncMsg::ActionDone {
+            msg: res,
+            refresh_after: true,
+        });
+    });
+}
+
+pub fn spawn_verify_media_category(
+    udid: Option<String>,
+    kind: MediaKind,
+    tx: mpsc::UnboundedSender<MediaAsyncMsg>,
+) {
+    tokio::spawn(async move {
+        let res = audit_media_category(udid.as_deref(), kind)
+            .await
+            .map(|rep| {
+                if rep.all_ok {
+                    format!(
+                        "Verify {:?}: ALL OK ({} item(s) checked against MediaLibrary + AFC)",
+                        kind,
+                        rep.items.len()
+                    )
+                } else {
+                    let bad = rep.items.iter().filter(|i| !i.ok).count();
+                    format!(
+                        "Verify {:?}: {bad}/{} item(s) mismatched or missing!",
+                        kind,
+                        rep.items.len()
+                    )
+                }
+            })
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(MediaAsyncMsg::ActionDone {
+            msg: res,
+            refresh_after: false,
+        });
+    });
+}
+
+pub fn spawn_clear_media_category(
+    udid: Option<String>,
+    kind: MediaKind,
+    tx: mpsc::UnboundedSender<MediaAsyncMsg>,
+) {
+    tokio::spawn(async move {
+        let res = clear_media_category(udid.as_deref(), kind, true, "litunes")
+            .await
+            .map(|rep| format!("Cleared {} ({} item(s) removed)", rep.category, rep.removed_count))
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(MediaAsyncMsg::ActionDone {
+            msg: res,
+            refresh_after: true,
+        });
+    });
+}
+
+pub fn spawn_init_media_library(
+    udid: Option<String>,
+    tx: mpsc::UnboundedSender<MediaAsyncMsg>,
+) {
+    tokio::spawn(async move {
+        let res = match plan_init(udid.as_deref(), "litunes").await {
+            Ok(plan) => run_init(udid.as_deref(), &plan)
+                .await
+                .map(|rep| format!("Media library initialized ({:?})", rep))
+                .map_err(|e| format!("{e:#}")),
+            Err(e) => Err(format!("{e:#}")),
+        };
+        let _ = tx.send(MediaAsyncMsg::ActionDone {
+            msg: res,
+            refresh_after: true,
+        });
     });
 }
 
@@ -2126,6 +2278,95 @@ fn render_modal(f: &mut Frame, area: Rect, state: &MediaManagerState) {
                     .title(title),
             );
             f.render_widget(p, popup);
+        }
+        MediaModal::EditMetadata {
+            title,
+            artist,
+            album,
+            field,
+            ..
+        } => {
+            let popup = centered_rect(62, 34, area);
+            f.render_widget(Clear, popup);
+            let mk = |idx: u8, label: &str, val: &str| {
+                let marker = if *field == idx { ">" } else { " " };
+                let suffix = if *field == idx { "_" } else { "" };
+                format!("{marker} {label:<8}: {val}{suffix}")
+            };
+            let body = format!(
+                "\n{}\n{}\n{}\n\n[Tab / ↑↓: Field]  [Enter: Save]  [Esc: Cancel]",
+                mk(0, "Title", title),
+                mk(1, "Artist", artist),
+                mk(2, "Album", album),
+            );
+            f.render_widget(
+                Paragraph::new(body)
+                    .wrap(Wrap { trim: false })
+                    .block(
+                        Block::default()
+                            .borders(Borders::ALL)
+                            .style(Style::default().bg(Color::Black).fg(Color::Cyan))
+                            .title(" Edit Media Metadata (e) "),
+                    ),
+                popup,
+            );
+        }
+        MediaModal::EditArtwork {
+            item_title,
+            path_input,
+            ..
+        } => {
+            let popup = centered_rect(64, 28, area);
+            f.render_widget(Clear, popup);
+            let body = format!(
+                "\nItem: {item_title}\nLocal image path (JPG/PNG/WebP):\n\n> {path_input}_\n\n[Enter: Apply Cover]  [Esc: Cancel]"
+            );
+            f.render_widget(
+                Paragraph::new(body)
+                    .wrap(Wrap { trim: false })
+                    .block(
+                        Block::default()
+                            .borders(Borders::ALL)
+                            .style(Style::default().bg(Color::Black).fg(Color::Magenta))
+                            .title(" Replace Cover Artwork (c) "),
+                    ),
+                popup,
+            );
+        }
+        MediaModal::ConfirmClearCategory { kind } => {
+            let popup = centered_rect(58, 26, area);
+            f.render_widget(Clear, popup);
+            f.render_widget(
+                Paragraph::new(format!(
+                    "\nWARNING! Remove ALL items in category {:?} from the iPhone?\n\n[y / Enter]: Yes, clear all   |   [n / Esc]: Cancel",
+                    kind
+                ))
+                .wrap(Wrap { trim: true })
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .style(Style::default().bg(Color::Black).fg(Color::Red))
+                        .title(" Confirm Clear Category (C) "),
+                ),
+                popup,
+            );
+        }
+        MediaModal::ConfirmInitLibrary => {
+            let popup = centered_rect(62, 28, area);
+            f.render_widget(Clear, popup);
+            f.render_widget(
+                Paragraph::new(
+                    "\nInitialize a never-synced iPhone media library (`media init`)?\nWrites `iTunesPrefs` identity and creates the library playlist.\n\n[y / Enter]: Initialize   |   [n / Esc]: Cancel",
+                )
+                .wrap(Wrap { trim: true })
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .style(Style::default().bg(Color::Black).fg(Color::Yellow))
+                        .title(" First-Sync Library Init (I) "),
+                ),
+                popup,
+            );
         }
     }
 }
