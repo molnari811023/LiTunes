@@ -80,36 +80,7 @@ pub async fn pull_book(
         .with_context(|| format!("inspecting {remote_root}"))?;
 
     let bytes = if info.st_ifmt == "S_IFDIR" {
-        let mut collected = Vec::new();
-        let mut stack = vec![(remote_root.clone(), String::new())];
-        while let Some((dir_path, rel_prefix)) = stack.pop() {
-            let names = afc
-                .list_dir(&dir_path)
-                .await
-                .with_context(|| format!("listing directory {dir_path}"))?;
-            for name in names {
-                if name == "." || name == ".." {
-                    continue;
-                }
-                let child_remote = format!("{dir_path}/{name}");
-                let child_rel = if rel_prefix.is_empty() {
-                    name.clone()
-                } else {
-                    format!("{rel_prefix}/{name}")
-                };
-                let child_info = afc.get_file_info(&child_remote).await?;
-                if child_info.st_ifmt == "S_IFDIR" {
-                    stack.push((child_remote, child_rel));
-                } else if let Some(data) =
-                    read_afc_file_if_present(&mut afc, &child_remote, 256 * 1024 * 1024).await?
-                {
-                    collected.push(epub::EpubFileEntry {
-                        rel_path: child_rel,
-                        data,
-                    });
-                }
-            }
-        }
+        let collected = collect_book_dir(&mut afc, &remote_root).await?;
         epub::pack_epub_zip(&collected)?
     } else {
         read_afc_file_if_present(&mut afc, &remote_root, 512 * 1024 * 1024)
@@ -125,6 +96,128 @@ pub async fn pull_book(
     std::fs::write(dest_path, &bytes)
         .with_context(|| format!("writing exported book to {}", dest_path.display()))?;
     Ok((entry, bytes.len()))
+}
+
+/// Recursively read an unpacked EPUB directory from the device into memory entries.
+async fn collect_book_dir(
+    afc: &mut AfcClient,
+    remote_root: &str,
+) -> Result<Vec<epub::EpubFileEntry>> {
+    let mut collected = Vec::new();
+    let mut stack = vec![(remote_root.to_string(), String::new())];
+    while let Some((dir_path, rel_prefix)) = stack.pop() {
+        let names = afc
+            .list_dir(&dir_path)
+            .await
+            .with_context(|| format!("listing directory {dir_path}"))?;
+        for name in names {
+            if name == "." || name == ".." {
+                continue;
+            }
+            let child_remote = format!("{dir_path}/{name}");
+            let child_rel = if rel_prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            let child_info = afc.get_file_info(&child_remote).await?;
+            if child_info.st_ifmt == "S_IFDIR" {
+                stack.push((child_remote, child_rel));
+            } else if let Some(data) =
+                read_afc_file_if_present(afc, &child_remote, 256 * 1024 * 1024).await?
+            {
+                collected.push(epub::EpubFileEntry {
+                    rel_path: child_rel,
+                    data,
+                });
+            }
+        }
+    }
+    Ok(collected)
+}
+
+/// Join `rel` below `root` only if it contains plain forward-slash components
+/// (no `..`, no absolute prefix, no backslashes, no NUL).
+fn safe_join_rel(root: &Path, rel: &str) -> Option<std::path::PathBuf> {
+    if rel.is_empty() || rel.contains('\\') || rel.contains('\0') {
+        return None;
+    }
+    let mut out = root.to_path_buf();
+    for part in rel.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return None;
+        }
+        out.push(part);
+    }
+    Some(out)
+}
+
+/// Unpack a USB-synced EPUB into `dest_dir` as plain files (no re-zipping), so an
+/// in-app reader can serve `META-INF/container.xml`, the OPF and the XHTML chapters in place.
+///
+/// - Unzipped EPUB directory on the device (the normal Apple Books layout) -> copied file by file.
+/// - ZIP `.epub` file on the device -> unpacked with the bounded in-crate ZIP reader.
+///
+/// Returns the catalogue entry and the number of files written.
+pub async fn unpack_book(
+    provider: &dyn IdeviceProvider,
+    id_or_name: &str,
+    dest_dir: &Path,
+) -> Result<(BookEntry, usize)> {
+    let mut afc = AfcClient::connect(provider)
+        .await
+        .context("connecting AFC to unpack book")?;
+    let books = read_books_plist_if_present(&mut afc).await?;
+    let entry = books
+        .into_iter()
+        .find(|b| {
+            b.persistent_id.eq_ignore_ascii_case(id_or_name)
+                || b.name.eq_ignore_ascii_case(id_or_name)
+        })
+        .with_context(|| format!("book not found in /Books/Books.plist: {id_or_name}"))?;
+    ensure!(
+        !entry.path.is_empty(),
+        "book '{}' has empty Path in Books.plist",
+        entry.name
+    );
+
+    let remote_root = format!("/Books/{}", entry.path);
+    let info = afc
+        .get_file_info(&remote_root)
+        .await
+        .with_context(|| format!("inspecting {remote_root}"))?;
+
+    let entries = if info.st_ifmt == "S_IFDIR" {
+        collect_book_dir(&mut afc, &remote_root).await?
+    } else {
+        let bytes = read_afc_file_if_present(&mut afc, &remote_root, 512 * 1024 * 1024)
+            .await?
+            .with_context(|| format!("reading book file {remote_root}"))?;
+        ensure!(
+            bytes.starts_with(b"PK"),
+            "'{}' is not an EPUB container (use `media pull` to export it)",
+            entry.name
+        );
+        epub::parse_epub_bytes(&bytes, &entry.name)?.entries
+    };
+    ensure!(!entries.is_empty(), "book '{}' contains no files", entry.name);
+
+    std::fs::create_dir_all(dest_dir)
+        .with_context(|| format!("creating {}", dest_dir.display()))?;
+    let mut written = 0usize;
+    for e in &entries {
+        let Some(target) = safe_join_rel(dest_dir, &e.rel_path) else {
+            continue;
+        };
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&target, &e.data)
+            .with_context(|| format!("writing {}", target.display()))?;
+        written += 1;
+    }
+    ensure!(written > 0, "no safe file paths found in book '{}'", entry.name);
+    Ok((entry, written))
 }
 
 /// Add one or more `.epub` / `.pdf` files to the device's Apple Books library.
@@ -869,4 +962,40 @@ pub(crate) fn validate_host_name(host_name: &str) -> Result<()> {
         "host name must contain 1..=1024 bytes of non-control text"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod unpack_tests {
+    use super::safe_join_rel;
+    use std::path::Path;
+
+    #[test]
+    fn safe_join_rel_accepts_plain_nested_paths() {
+        let root = Path::new("/tmp/book");
+        assert_eq!(
+            safe_join_rel(root, "OEBPS/text/ch1.xhtml").unwrap(),
+            Path::new("/tmp/book/OEBPS/text/ch1.xhtml")
+        );
+        assert_eq!(
+            safe_join_rel(root, "mimetype").unwrap(),
+            Path::new("/tmp/book/mimetype")
+        );
+    }
+
+    #[test]
+    fn safe_join_rel_rejects_traversal_and_odd_paths() {
+        let root = Path::new("/tmp/book");
+        for bad in [
+            "",
+            "../evil",
+            "a/../../evil",
+            "/etc/passwd",
+            "a//b",
+            "a/./b",
+            "a\\b",
+            "a\0b",
+        ] {
+            assert!(safe_join_rel(root, bad).is_none(), "should reject {bad:?}");
+        }
+    }
 }

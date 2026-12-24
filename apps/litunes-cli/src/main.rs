@@ -160,11 +160,17 @@ enum MediaCommand {
     },
     /// List iPhone Camera Roll albums (Recents, Favorites, Videos, Hidden, Recently Deleted, and user/app albums from Photos.sqlite).
     CameraAlbums,
-    /// Download any AFC media file to local disk.
+    /// Download any AFC media file to local disk (`/Books/...` unpacked EPUB directories are re-packed into a valid `.epub`).
     Pull {
         remote_path: String,
         #[arg(short, long)]
         output: std::path::PathBuf,
+    },
+    /// Unpack a USB-synced EPUB (by Persistent ID or name) into a local directory so it can be read in place.
+    BookUnpack {
+        id_or_name: String,
+        #[arg(long)]
+        out_dir: std::path::PathBuf,
     },
     /// Upload one or more files (Music, Audiobook, Book, Movie, Podcast, Ringtone, Photo).
     Add {
@@ -475,7 +481,7 @@ enum ServiceCommand {
     BackupExtract {
         backup_dir: std::path::PathBuf,
         output_dir: std::path::PathBuf,
-        /// Category to extract: all, messages, contacts, contacts-images, calls, voicememos, notes, whatsapp, safari-bookmarks, safari-history, safari-tabs, calendar, health, journal, books-annotations, preview-documents, podcasts
+        /// Category to extract: all, messages, contacts, contacts-images, calls, voicememos, notes, whatsapp, safari-bookmarks, safari-history, safari-tabs, calendar, health, journal, books-annotations, preview-documents, iwork, podcasts
         #[arg(short, long)]
         category: Option<String>,
         /// Extract arbitrary files whose relativePath contains this substring (case-insensitive, e.g. `sms.db`).
@@ -512,7 +518,7 @@ enum ServiceCommand {
         #[arg(long)]
         password_stdin: bool,
     },
-    /// Search across all exported backup categories (SMS, recovered SMS, WhatsApp, Notes, Contacts, Calls, Safari, Podcasts).
+    /// Search across all exported backup categories (SMS, recovered SMS, WhatsApp, Notes, Contacts, Calls, Safari, Podcasts, iWork).
     BackupSearch {
         export_dir: std::path::PathBuf,
         query: String,
@@ -613,6 +619,20 @@ enum ServiceCommand {
         /// Read backup encryption password from stdin (or set LITUNES_BACKUP_PASSWORD).
         #[arg(long)]
         password_stdin: bool,
+    },
+    /// Restore a local backup onto the connected iOS device (overwrites device data; requires --yes).
+    BackupRestore {
+        backup_dir: std::path::PathBuf,
+        /// Read backup encryption password from stdin (or set LITUNES_BACKUP_PASSWORD).
+        #[arg(long)]
+        password_stdin: bool,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Factory reset (Erase All Content & Settings) on the connected iOS device (requires --yes).
+    Erase {
+        #[arg(long)]
+        yes: bool,
     },
     /// Detect Normal / Recovery / DFU mode + marketing device name.
     FirmwareStatus,
@@ -1344,19 +1364,75 @@ async fn run(cli: Cli) -> Result<()> {
                 remote_path,
                 output,
             } => {
-                let bytes = litunes_media::pull_afc_file(udid, &remote_path, &output).await?;
                 #[derive(Debug, Serialize)]
                 struct PullReport {
                     remote_path: String,
                     output: String,
                     bytes: usize,
                 }
+                // `/Books/<name>.epub` is an *unpacked directory* on iOS: re-pack it into a real `.epub`.
+                if let Some(rel) = remote_path.strip_prefix("/Books/") {
+                    let (_dev, provider) = litunes_core::connect_provider(udid).await?;
+                    let books = litunes_media::books::list_books(&*provider).await?;
+                    let rel_trim = rel.trim_matches('/');
+                    if let Some(b) = books
+                        .iter()
+                        .find(|b| b.path.trim_matches('/') == rel_trim)
+                    {
+                        let (_entry, bytes) = litunes_media::books::pull_book(
+                            &*provider,
+                            &b.persistent_id,
+                            &output,
+                        )
+                        .await?;
+                        print_out(
+                            "litunes.media.pull",
+                            &PullReport {
+                                remote_path,
+                                output: output.display().to_string(),
+                                bytes,
+                            },
+                            cli.json,
+                        )?;
+                        return Ok(());
+                    }
+                }
+                let bytes = litunes_media::pull_afc_file(udid, &remote_path, &output).await?;
                 print_out(
                     "litunes.media.pull",
                     &PullReport {
                         remote_path,
                         output: output.display().to_string(),
                         bytes,
+                    },
+                    cli.json,
+                )?;
+            }
+            MediaCommand::BookUnpack {
+                id_or_name,
+                out_dir,
+            } => {
+                let (_dev, provider) = litunes_core::connect_provider(udid).await?;
+                let (entry, files) =
+                    litunes_media::books::unpack_book(&*provider, &id_or_name, &out_dir).await?;
+                #[derive(Debug, Serialize)]
+                struct BookUnpackReport {
+                    persistent_id: String,
+                    name: String,
+                    artist: String,
+                    extension: String,
+                    out_dir: String,
+                    files: usize,
+                }
+                print_out(
+                    "litunes.media.book.unpack",
+                    &BookUnpackReport {
+                        persistent_id: entry.persistent_id,
+                        name: entry.name,
+                        artist: entry.artist,
+                        extension: entry.extension,
+                        out_dir: out_dir.display().to_string(),
+                        files,
                     },
                     cli.json,
                 )?;
@@ -2005,7 +2081,20 @@ async fn run(cli: Cli) -> Result<()> {
                 print_out("litunes.service.test_all", &rep, cli.json)?;
             }
             ServiceCommand::Backup { dir, full, only } => {
-                let rep = litunes_service::run_backup_filtered(udid, &dir, full, only.as_deref()).await?;
+                let cats = match only.as_deref() {
+                    Some(spec) => Some(litunes_service::parse_backup_categories(spec)?),
+                    None => None,
+                };
+                let rep = litunes_service::run_backup_streaming_filtered(
+                    udid,
+                    &dir,
+                    full,
+                    cats.as_deref(),
+                    |line| {
+                        eprintln!("{line}");
+                    },
+                )
+                .await?;
                 print_out("litunes.service.backup", &rep, cli.json)?;
             }
             ServiceCommand::BackupExtract {
@@ -2216,6 +2305,36 @@ async fn run(cli: Cli) -> Result<()> {
                 )
                 .await?;
                 print_out("litunes.service.backup_verify", &rep, cli.json)?;
+            }
+            ServiceCommand::BackupRestore {
+                backup_dir,
+                password_stdin,
+                yes,
+            } => {
+                anyhow::ensure!(yes, "pass --yes to confirm restoring backup to device");
+                let password = resolve_secret(
+                    password_stdin,
+                    "LITUNES_BACKUP_PASSWORD",
+                    "Backup password: ",
+                    false,
+                )?;
+                let rep = litunes_service::run_backup_restore_streaming(
+                    udid,
+                    &backup_dir,
+                    password.as_deref(),
+                    true,
+                    true,
+                    |line| {
+                        eprintln!("{line}");
+                    },
+                )
+                .await?;
+                print_out("litunes.service.backup_restore", &rep, cli.json)?;
+            }
+            ServiceCommand::Erase { yes } => {
+                anyhow::ensure!(yes, "pass --yes to confirm factory reset (erase all data)");
+                let rep = litunes_service::erase_device_factory_reset(udid, yes).await?;
+                print_out("litunes.service.erase", &rep, cli.json)?;
             }
             ServiceCommand::FirmwareStatus => {
                 let rep = litunes_service::firmware_status().await?;

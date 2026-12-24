@@ -2097,7 +2097,20 @@ pub async fn firmware_download(version: &str, output_dir: &Path) -> Result<Servi
     })?;
 
     let cancel = Arc::new(AtomicBool::new(false));
-    let dest = download_ipsw_url_cancellable(&chosen.url, output_dir, cancel, |_, _| {}).await?;
+    let last_pct = Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+    let last_pct_cb = Arc::clone(&last_pct);
+    let dest = download_ipsw_url_cancellable(&chosen.url, output_dir, cancel, move |dl, total| {
+        if total > 0 {
+            let pct = (dl.saturating_mul(100)) / total;
+            let prev = last_pct_cb.swap(pct, Ordering::Relaxed);
+            if prev != pct {
+                let dl_mb = dl as f64 / (1024.0 * 1024.0);
+                let tot_mb = total as f64 / (1024.0 * 1024.0);
+                eprintln!("IPSW download: {pct}% ({dl_mb:.1} / {tot_mb:.1} MB)");
+            }
+        }
+    })
+    .await?;
     Ok(ServiceCommandResult {
         report: None,
         command: "firmware-download".into(),

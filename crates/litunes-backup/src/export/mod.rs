@@ -1,6 +1,7 @@
 //! Multi-category offline iOS backup exporter (pure Rust).
 
 pub mod comms;
+pub mod iwork;
 pub mod productivity;
 pub mod web_health;
 
@@ -28,6 +29,7 @@ pub const EXPORT_CATEGORIES: &[&str] = &[
     "journal",
     "books-annotations",
     "preview-documents",
+    "iwork",
     "podcasts",
 ];
 
@@ -188,6 +190,7 @@ pub fn export_backup(
             "preview-documents",
             productivity::export_preview_documents,
         ),
+        ("iwork", "iwork", iwork::export_iwork),
         (
             "podcasts",
             "podcasts/MTLibrary.sqlite",

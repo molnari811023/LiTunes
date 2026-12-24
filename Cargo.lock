@@ -3171,7 +3171,7 @@ checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
 name = "litunes-apps"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "idevice",
@@ -3187,7 +3187,7 @@ dependencies = [
 
 [[package]]
 name = "litunes-backup"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3201,11 +3201,13 @@ dependencies = [
  "serde_json",
  "sha1 0.10.6",
  "sha2 0.10.9",
+ "unicode-normalization",
+ "zip 2.4.2",
 ]
 
 [[package]]
 name = "litunes-cli"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -3223,7 +3225,7 @@ dependencies = [
 
 [[package]]
 name = "litunes-core"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "idevice",
@@ -3237,7 +3239,7 @@ dependencies = [
 
 [[package]]
 name = "litunes-icloud"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3252,7 +3254,7 @@ dependencies = [
 
 [[package]]
 name = "litunes-media"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "aes 0.8.4",
  "anyhow",
@@ -3280,7 +3282,7 @@ dependencies = [
 
 [[package]]
 name = "litunes-service"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3301,7 +3303,7 @@ dependencies = [
 
 [[package]]
 name = "litunes-tui"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "arboard",

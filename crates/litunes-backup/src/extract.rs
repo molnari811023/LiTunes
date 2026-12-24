@@ -74,6 +74,11 @@ pub const CATEGORY_TARGETS: &[(&str, &str, &str)] = &[
         "Library/Mobile Documents/com~apple~Preview/Documents/",
     ),
     (
+        "iwork",
+        "HomeDomain",
+        "Library/Mobile Documents/com~apple~Pages/Documents/",
+    ),
+    (
         "podcasts",
         "AppDomainGroup-group.com.apple.podcasts",
         "Documents/MTLibrary.sqlite",
@@ -121,6 +126,27 @@ const PREVIEW_DOC_SOURCES: &[(&str, &str, &str)] = &[
         "OnMyiPhone",
     ),
     ("AppDomain-com.apple.Preview", "Documents/", "LocalPreview"),
+];
+
+const IWORK_DOC_SOURCES: &[(&str, &str, &str)] = &[
+    (
+        "HomeDomain",
+        "Library/Mobile Documents/com~apple~Pages/Documents/",
+        "Pages",
+    ),
+    (
+        "HomeDomain",
+        "Library/Mobile Documents/com~apple~Numbers/Documents/",
+        "Numbers",
+    ),
+    (
+        "HomeDomain",
+        "Library/Mobile Documents/com~apple~Keynote/Documents/",
+        "Keynote",
+    ),
+    ("AppDomain-com.apple.Pages", "Documents/", "LocalPages"),
+    ("AppDomain-com.apple.Numbers", "Documents/", "LocalNumbers"),
+    ("AppDomain-com.apple.Keynote", "Documents/", "LocalKeynote"),
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -450,27 +476,29 @@ fn summarize_extracted(out_dir: &Path, log: &mut Vec<String>) {
         }
     }
 
-    let pdir = out_dir.join("preview-documents");
-    if pdir.is_dir() {
-        let mut count = 0usize;
-        let mut stack = vec![pdir.clone()];
-        while let Some(d) = stack.pop() {
-            if let Ok(rd) = fs::read_dir(&d) {
-                for ent in rd.flatten() {
-                    let p = ent.path();
-                    if p.is_dir() {
-                        stack.push(p);
-                    } else if p.is_file() {
-                        count += 1;
+    for dir_cat in ["preview-documents", "iwork"] {
+        let pdir = out_dir.join(dir_cat);
+        if pdir.is_dir() {
+            let mut count = 0usize;
+            let mut stack = vec![pdir.clone()];
+            while let Some(d) = stack.pop() {
+                if let Ok(rd) = fs::read_dir(&d) {
+                    for ent in rd.flatten() {
+                        let p = ent.path();
+                        if p.is_dir() {
+                            stack.push(p);
+                        } else if p.is_file() {
+                            count += 1;
+                        }
                     }
                 }
             }
-        }
-        if count > 0 {
-            log.push(format!(
-                "  [preview-documents] {count} file(s) -> {}",
-                pdir.display()
-            ));
+            if count > 0 {
+                log.push(format!(
+                    "  [{dir_cat}] {count} file(s) -> {}",
+                    pdir.display()
+                ));
+            }
         }
     }
 }
@@ -586,10 +614,15 @@ pub fn extract_backup(
             continue;
         }
 
-        if cat == "preview-documents" {
+        if cat == "preview-documents" || cat == "iwork" {
+            let sources = if cat == "iwork" {
+                IWORK_DOC_SOURCES
+            } else {
+                PREVIEW_DOC_SOURCES
+            };
             let mut copied_docs = 0usize;
             let mut skipped_stubs = 0usize;
-            for (pdomain, prefix, subdir) in PREVIEW_DOC_SOURCES {
+            for (pdomain, prefix, subdir) in sources {
                 for (fid, child) in list_domain_file_ids(&conn, pdomain, prefix)? {
                     let rel_after = child.strip_prefix(prefix).unwrap_or(&child);
                     if rel_after.is_empty()
@@ -618,16 +651,24 @@ pub fn extract_backup(
             }
             if copied_docs > 0 {
                 entry_rep.present = true;
-                log.push(format!("    + {copied_docs} preview/document file(s)"));
+                let label = if cat == "iwork" {
+                    "iWork (Pages/Numbers/Keynote)"
+                } else {
+                    "preview/document"
+                };
+                log.push(format!("    + {copied_docs} {label} file(s)"));
                 if skipped_stubs > 0 {
                     entry_rep.warnings.push(format!(
                         "skipped {skipped_stubs} 0-byte iCloud-only stub file(s)"
                     ));
                 }
             } else {
-                entry_rep
-                    .warnings
-                    .push("no Preview or local document files found in backup".into());
+                let msg = if cat == "iwork" {
+                    "no Pages, Numbers, or Keynote files found in backup"
+                } else {
+                    "no Preview or local document files found in backup"
+                };
+                entry_rep.warnings.push(msg.into());
                 log.push(format!("  [{cat}] not present in backup"));
             }
             manifest.categories.push(entry_rep);

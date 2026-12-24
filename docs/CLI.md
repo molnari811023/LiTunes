@@ -648,7 +648,7 @@ $ printf '%s\n' "my-password" | litunes service backup-extract ~/iphone-backup/<
 Available categories: `all`, `messages`, `contacts`, `contacts-images`,
 `calls`, `voicememos`, `notes`, `whatsapp`, `safari-bookmarks`, `safari-history`,
 `safari-tabs`, `calendar`, `health`, `journal`, `podcasts`, `books-annotations`,
-`preview-documents`. You can also extract arbitrary files/domains with
+`preview-documents`, `iwork`. You can also extract arbitrary files/domains with
 `--file <substring>`, `--domain <name>`, `--relative`, and `--workers <N>`.
 
 Then export readable files (VCF/CSV/JSON/TXT/ICS/HTML/MD/OPML/PDF/PNG):
@@ -662,6 +662,7 @@ $ litunes service backup-export ./extracted ./notes -k notes
 $ litunes service backup-export ./extracted ./journal -k journal
 $ litunes service backup-export ./extracted ./podcasts -k podcasts
 $ litunes service backup-export ./extracted ./preview -k preview-documents
+$ litunes service backup-export ./extracted ./iwork -k iwork
 
 # Compare two Manifest.db snapshots, search across exports, or build a Person timeline
 $ litunes service backup-diff ~/iphone-backup-old/<UDID> ~/iphone-backup-new/<UDID>

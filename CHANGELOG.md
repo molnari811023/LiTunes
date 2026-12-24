@@ -2,6 +2,14 @@
 
 All notable changes to **LiTunes** are documented in this file.
 
+## [0.3.3] - 2026-12-24
+
+### Added
+- **16th Backup Export Category — iWork (`crates/litunes-backup/src/export/iwork.rs`):** Extracts both iCloud Drive Mobile Documents (`com~apple~Pages/Numbers/Keynote`) and local App Documents (`Pages`, `Numbers`, `Keynote`), exports embedded `preview.jpg`, plist metadata, and pure-Rust `.iwa` text, and integrates `iwork` into `backup-search` and the TUI backup menu (`30` items).
+- **Music Album & Track Artwork Lookup (`crates/litunes-media/src/library_db.rs`):** Queries `artwork_token JOIN artwork` in `MediaLibrary.sqlitedb` to populate `artwork_path` on `MediaItemEntry` and `AlbumGroup`.
+- **EPUB Book Unpack & Automatic Re-Pack (`crates/litunes-media/src/books/session.rs`, `litunes media book-unpack`):** Added `litunes media book-unpack <id_or_name> --out-dir <dir>` and updated `litunes media pull /Books/...` to automatically re-pack unpacked iOS EPUB directories into valid `.epub` ZIP files.
+- **CLI Backup Restore, Factory Erase & Streaming Progress (`apps/litunes-cli`, `crates/litunes-service/src/backup_firmware.rs`):** Added `litunes service backup-restore <dir> [--password-stdin] --yes` and `litunes service erase --yes`, plus live stderr streaming progress for `service backup` and `service firmware-download`.
+
 ## [0.3.2] - 2026-12-22
 
 ### Added

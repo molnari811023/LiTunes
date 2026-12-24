@@ -21,6 +21,8 @@ pub struct MediaItemEntry {
     pub total_time_ms: u64,
     pub file_size: u64,
     pub location: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artwork_path: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -29,6 +31,8 @@ pub struct AlbumGroup {
     pub track_count: usize,
     pub total_bytes: u64,
     pub total_time_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artwork_path: Option<String>,
     pub pids: Vec<i64>,
     pub track_ids_hex: Vec<String>,
     pub tracks: Vec<MediaItemEntry>,
@@ -152,7 +156,21 @@ where
     res.map(Some)
 }
 
+fn has_table(conn: &Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1",
+        [table],
+        |_| Ok(()),
+    )
+    .is_ok()
+}
+
 fn query_by_media_types(conn: &Connection, types_sql: &str) -> Result<Vec<MediaItemEntry>> {
+    let artwork_col = if has_table(conn, "artwork_token") && has_table(conn, "artwork") {
+        "(SELECT a.relative_path FROM artwork_token t JOIN artwork a ON a.artwork_token = t.artwork_token WHERE t.entity_pid = i.item_pid AND t.artwork_type = 1 LIMIT 1)"
+    } else {
+        "NULL"
+    };
     let sql = format!(
         "SELECT COALESCE(NULLIF(s.sync_id, 0), i.item_pid),
                 COALESCE(e.title, ''),
@@ -164,7 +182,8 @@ fn query_by_media_types(conn: &Connection, types_sql: &str) -> Result<Vec<MediaI
                 CAST(COALESCE(e.total_time_ms, 0) AS INTEGER),
                 COALESCE(e.file_size, 0),
                 COALESCE(b.path, ''),
-                COALESCE(e.location, '')
+                COALESCE(e.location, ''),
+                {artwork_col}
          FROM item i
          JOIN item_store s USING(item_pid)
          JOIN item_extra e USING(item_pid)
@@ -180,6 +199,7 @@ fn query_by_media_types(conn: &Connection, types_sql: &str) -> Result<Vec<MediaI
         let pid: i64 = row.get(0)?;
         let base_path: String = row.get(9)?;
         let leaf: String = row.get(10)?;
+        let art_rel: Option<String> = row.get(11)?;
         let location = if leaf.is_empty() {
             String::new()
         } else if base_path.is_empty() {
@@ -191,6 +211,15 @@ fn query_by_media_types(conn: &Connection, types_sql: &str) -> Result<Vec<MediaI
                 leaf.trim_start_matches('/')
             )
         };
+        let artwork_path = art_rel
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty())
+            .map(|r| {
+                format!(
+                    "/iTunes_Control/iTunes/Artwork/Originals/{}",
+                    r.trim_start_matches('/')
+                )
+            });
         Ok(MediaItemEntry {
             pid,
             track_id_hex: format!("{:016x}", pid as u64),
@@ -203,6 +232,7 @@ fn query_by_media_types(conn: &Connection, types_sql: &str) -> Result<Vec<MediaI
             total_time_ms: row.get::<_, i64>(7)?.max(0) as u64,
             file_size: row.get::<_, i64>(8)?.max(0) as u64,
             location,
+            artwork_path,
         })
     })?;
     let mut out = Vec::new();
@@ -243,6 +273,9 @@ pub async fn list_music(udid: Option<&str>) -> Result<MusicLibrary> {
                     let track_count = album_tracks.len();
                     let bytes: u64 = album_tracks.iter().map(|t| t.file_size).sum();
                     let time_ms: u64 = album_tracks.iter().map(|t| t.total_time_ms).sum();
+                    let artwork_path = album_tracks
+                        .iter()
+                        .find_map(|t| t.artwork_path.clone());
                     let pids = album_tracks.iter().map(|t| t.pid).collect();
                     let track_ids_hex = album_tracks.iter().map(|t| t.track_id_hex.clone()).collect();
                     artist_tracks += track_count;
@@ -253,6 +286,7 @@ pub async fn list_music(udid: Option<&str>) -> Result<MusicLibrary> {
                         track_count,
                         total_bytes: bytes,
                         total_time_ms: time_ms,
+                        artwork_path,
                         pids,
                         track_ids_hex,
                         tracks: album_tracks,
@@ -391,6 +425,7 @@ pub async fn list_ringtones(udid: Option<&str>) -> Result<GroupedMediaListing> {
                 total_time_ms,
                 file_size,
                 location,
+                artwork_path: None,
             });
         }
     } else if let Ok(names) = afc.list_dir("/iTunes_Control/Ringtones").await {
@@ -426,6 +461,7 @@ pub async fn list_ringtones(udid: Option<&str>) -> Result<GroupedMediaListing> {
                 total_time_ms: 0,
                 file_size,
                 location,
+                artwork_path: None,
             });
         }
     }

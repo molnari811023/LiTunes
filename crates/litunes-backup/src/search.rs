@@ -210,6 +210,16 @@ pub fn search_exported_backup(
         &mut hits,
         limit,
     );
+    scan_json_array(
+        &export_dir.join("iwork/iwork.json"),
+        "iwork",
+        &needle,
+        "",
+        &["title", "filename", "app"],
+        &["text", "template"],
+        &mut hits,
+        limit,
+    );
 
     Ok(BackupSearchReport {
         export_dir: export_dir.display().to_string(),

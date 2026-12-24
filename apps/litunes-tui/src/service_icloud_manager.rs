@@ -69,7 +69,7 @@ pub enum ServiceAsyncMsg {
     WifiSync(Result<bool, String>),
 }
 
-pub const BACKUP_MENU_ITEMS: [(&str, Option<&str>, Option<&str>); 29] = [
+pub const BACKUP_MENU_ITEMS: [(&str, Option<&str>, Option<&str>); 30] = [
     ("💾 Start Incremental Backup (XDG_DOCUMENTS_DIR/iPhone_Backup)", None, None),
     ("🎯 Selective Streaming Backup (--only sms,contacts,calls,notes...)", None, None),
     ("👤 Contacts (Contacts → VCF + CSV) — Extract + Export", Some("contacts"), Some("contacts")),
@@ -87,6 +87,7 @@ pub const BACKUP_MENU_ITEMS: [(&str, Option<&str>, Option<&str>); 29] = [
     ("🎧 Podcasts (Subscriptions → OPML + CSV + JSON) — Extract + Export", Some("podcasts"), Some("podcasts")),
     ("📚 Books Highlights & Notes — Extract + Export", Some("books-annotations"), Some("books-annotations")),
     ("📄 Preview Documents (PDF/PNG/Files) — Extract + Export", Some("preview-documents"), Some("preview-documents")),
+    ("📑 iWork (Pages/Numbers/Keynote → Previews + Text + HTML) — Extract + Export", Some("iwork"), Some("iwork")),
     ("📦 All Categories — Full Extract + Export", Some("all"), Some("all")),
     ("✅ Verify Backup Integrity (Blobs + SHA-1 + Orphans)", None, None),
     ("📊 Largest Backup Files & LIKE Search (Manifest.db)", None, None),
