@@ -23,6 +23,9 @@ depends=(
   'avahi'
   'icloud-rs-bin'
 )
+optdepends=(
+  'litunes-gui-bin: Desktop GUI frontend (Tauri v2 + React)'
+)
 makedepends=(
   'cargo'
   'git'
